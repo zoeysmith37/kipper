@@ -40,6 +40,15 @@ impl PlayMethod {
     }
 }
 
+/// How to ask for a stream (all off: the server's own choice, from the start or where it was left).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StreamOptions {
+    pub audio: Option<i32>,
+    pub start: Option<f64>,
+    pub server_side: bool,
+    pub max_bitrate: Option<u64>,
+}
+
 /// A part of an item: "Intro", "Recap", "Outro" (credits), "Preview", "Commercial".
 #[derive(Clone, Debug, PartialEq)]
 pub struct Segment {
@@ -182,13 +191,17 @@ impl Client {
 
     /// How to play `item_id` (video or a song), with its tracks, from where it was left.
     /// `start`: where a transcode should begin (seeking in one restarts it there, as Jellyfin's own clients do).
-    pub async fn stream(&self, item_id: &str, profile: Profile, audio_index: Option<i32>, start: Option<f64>) -> Result<Stream> {
+    /// `server_side`: no direct play: the server streams it (copying what it can), for a file the TV can't seek in
+    /// or an audio track it can't switch to. `max_bitrate`: a quality cap, which the server meets by transcoding.
+    pub async fn stream(&self, item_id: &str, profile: Profile, options: StreamOptions) -> Result<Stream> {
+        let StreamOptions { audio: audio_index, start, server_side, max_bitrate } = options;
+        let direct = !server_side && max_bitrate.is_none();
         let user_id = self.user_id()?.to_string();
         let mut body = json!({
             "UserId": user_id,
             "DeviceProfile": device_profile(profile),
-            "EnableDirectPlay": true,
-            "EnableDirectStream": true,
+            "EnableDirectPlay": direct,
+            "EnableDirectStream": direct,
             "EnableTranscoding": true,
             "AllowVideoStreamCopy": true,
             "AllowAudioStreamCopy": true,
@@ -196,6 +209,10 @@ impl Client {
         });
         if let Some(index) = audio_index {
             body["AudioStreamIndex"] = index.into();
+        }
+        if let Some(bitrate) = max_bitrate {
+            body["MaxStreamingBitrate"] = bitrate.into();
+            body["DeviceProfile"]["MaxStreamingBitrate"] = bitrate.into();
         }
         let start_ticks = start.map_or(0, |s| (s.max(0.0) * TICKS) as i64);
         if start_ticks > 0 {
@@ -209,7 +226,7 @@ impl Client {
         let source = info.media_sources.into_iter().next().context("the server has no media for this")?;
         let session = info.play_session_id.unwrap_or_default();
         let video = source.media_streams.iter().any(|s| s.kind == "Video");
-        let (url, method) = if source.supports_direct_play || source.supports_direct_stream {
+        let (url, method) = if direct && (source.supports_direct_play || source.supports_direct_stream) {
             let path = if video { "Videos" } else { "Audio" };
             let container = source.container.clone().unwrap_or_default();
             let ext = container.split(',').next().unwrap_or("");

@@ -74,7 +74,7 @@ pub struct Server {
 #[derive(Debug)]
 pub enum Command {
     /// how to play an item (with this audio track, else the default)
-    Stream { key: u64, item_id: String, audio: Option<i32>, start: Option<f64> },
+    Stream { key: u64, item_id: String, options: kipper_jf::playback::StreamOptions },
     /// songs like this one (a song, album or artist), to play
     InstantMix(String),
     /// a song's lyrics
@@ -590,10 +590,10 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
             };
             let _ = shared.events.send(Event::NextEpisode { key, card });
         }
-        Command::Stream { key, item_id, audio, start } => {
+        Command::Stream { key, item_id, options } => {
             let profile = if cfg!(webos) { kipper_jf::playback::Profile::LgTv } else { kipper_jf::playback::Profile::Desktop };
             let stream = match backend(shared).await? {
-                Backend::Server(client) => client.stream(&item_id, profile, audio, start).await.map(Box::new).map_err(|e| short_error(&e)),
+                Backend::Server(client) => client.stream(&item_id, profile, options).await.map(Box::new).map_err(|e| short_error(&e)),
                 // for trying the players out: a local file stands in for every demo item
                 Backend::Demo => match std::env::var("KIPPER_DEMO_AUDIO") {
                     Ok(path) => Ok(Box::new(kipper_jf::playback::Stream {

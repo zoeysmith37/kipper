@@ -85,6 +85,17 @@ impl Mpv {
         self.send(serde_json::json!(["set_property", "pause", false]));
     }
 
+    /// The file's `n`th audio track (from 1).
+    pub fn audio(&self, n: usize) {
+        self.send(serde_json::json!(["set_property", "aid", n]));
+    }
+
+    /// Subtitle size (1.0 normal) and timing (ms, later when positive).
+    pub fn style(&self, scale: f32, delay_ms: i32) {
+        self.send(serde_json::json!(["set_property", "sub-scale", scale]));
+        self.send(serde_json::json!(["set_property", "sub-delay", delay_ms as f64 / 1000.0]));
+    }
+
     /// The file's `n`th subtitle track (from 1), or none.
     pub fn subtitle(&self, n: Option<usize>) {
         let value = n.map_or(serde_json::json!("no"), |n| serde_json::json!(n));

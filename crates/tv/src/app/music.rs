@@ -104,7 +104,7 @@ impl Music {
         self.state = Some(PlayState::Loading);
         self.failed = None;
         self.key = next_key();
-        worker.send(Command::Stream { key: self.key, item_id: self.queue[self.at].id.clone(), audio: None, start: None });
+        worker.send(Command::Stream { key: self.key, item_id: self.queue[self.at].id.clone(), options: Default::default() });
     }
 
     fn report(&mut self, worker: &Worker, phase: Phase) {

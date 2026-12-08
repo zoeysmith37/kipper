@@ -3,8 +3,9 @@
 //! controls on top), and the desktop through mpv. Where playback is goes back to the server as it goes, so Continue
 //! Watching and watched marks follow.
 //!
-//! Keys: OK plays and pauses, Left and Right skip back 10 s and on 30 s, Up picks subtitles, Down picks the audio
-//! track, Back stops. Songs move on to the next by themselves, and an episode to the next after a 10 s "Up next".
+//! The controls: with nothing shown, Left and Right skip back 10 s and on 30 s and OK brings the control row (skip
+//! back, play/pause, skip on, next episode, subtitles, subtitle style, audio, quality). Up from the row is the
+//! playhead: the arrows choose where (speeding up when held) and OK goes there. Back hides the controls, then stops. Songs move on to the next by themselves, and an episode to the next after a 10 s "Up next".
 //! While the server's media segments say an intro, recap or credits are on, a skip button shows and OK takes it.
 //!
 //! A transcode can't be seeked in (the server makes it as it goes): it's started again at the new time, as
@@ -17,11 +18,12 @@ use kipper_jf::playback::{PlayMethod, Segment, Stream};
 use kipper_jf::subtitles::Track;
 use kipper_player::State as PlayState;
 
-use crate::gfx::{Color, Font, Rect};
+use crate::gfx::{Color, Font, Icon, Rect};
 use crate::platform::Key;
 
 use super::i18n::{Text, t, tr};
 use super::theme::*;
+use super::pointer::Spot;
 use super::ui::Ui;
 use super::worker::{Command, Event, Phase, next_key};
 use super::{Env, Nav, Page, State};
@@ -84,12 +86,47 @@ impl Engine {
     }
 }
 
-/// A list open over the picture: subtitles or audio tracks.
-#[derive(Clone, Copy, PartialEq)]
+/// A list open over the picture.
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Menu {
     Subtitles(usize),
+    /// subtitle size, then timing
+    SubtitleStyle(usize),
     Audio(usize),
+    Quality(usize),
 }
+
+/// The control row's buttons.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Button {
+    Back,
+    PlayPause,
+    Forward,
+    NextEpisode,
+    Subtitles,
+    SubtitleStyle,
+    Audio,
+    Quality,
+}
+
+/// Where the remote is: nothing shown, on the control row, or on the playhead (choosing where to go).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Zone {
+    Hidden,
+    Controls(usize),
+    Scrub { to: f64 },
+}
+
+/// The quality menu: the server's choice (as it is, where it can), or a cap it transcodes down to.
+const QUALITIES: [(&str, Option<u64>); 5] =
+    [("Original", None), ("20 Mbps", Some(20_000_000)), ("10 Mbps", Some(10_000_000)), ("4 Mbps", Some(4_000_000)), ("1.5 Mbps", Some(1_500_000))];
+
+const BUTTON_AREA: u8 = 80;
+const PLAYHEAD_AREA: u8 = 81;
+const MENU_AREA: u8 = 82;
+const BAR_X: f32 = PAD;
+const BAR_W: f32 = 1920.0 - 2.0 * PAD;
+const BAR_Y: f32 = 900.0;
 
 pub struct PlayerPage {
     queue: Vec<Card>,
@@ -104,14 +141,20 @@ pub struct PlayerPage {
     /// where to start the next engine (a track change starts the stream again from here)
     start_at: Option<Duration>,
     controls_until: Instant,
+    zone: Zone,
     menu: Option<Menu>,
     reported: Option<Instant>,
     last: kipper_player::Status,
     done: bool,
     /// the audio track asked for (kept when the stream starts again)
     audio: Option<i32>,
-    /// a seek just sent, to load again at if the TV refuses it
+    /// the server streams it (copying what it can), once the TV couldn't seek in the file or switch its audio
+    server_side: bool,
+    quality: usize,
+    /// a seek just sent (or a start part-way in), to hand to the server if the TV refuses it
     seek_retry: Option<(Instant, Duration)>,
+    /// the last scrub step, to speed up held arrows
+    scrub_step: Option<(Instant, f64)>,
     segments: Vec<Segment>,
     /// the episode after this one, once the server said
     next_card: Option<Card>,
@@ -119,7 +162,7 @@ pub struct PlayerPage {
     up_next_until: Option<Instant>,
 }
 
-const CONTROLS_FOR: Duration = Duration::from_secs(4);
+const CONTROLS_FOR: Duration = Duration::from_secs(5);
 const REPORT_EVERY: Duration = Duration::from_secs(10);
 
 impl PlayerPage {
@@ -135,12 +178,16 @@ impl PlayerPage {
             cues: None,
             start_at: None,
             controls_until: Instant::now() + CONTROLS_FOR,
+            zone: Zone::Controls(1),
             menu: None,
             reported: None,
             last: kipper_player::Status { state: PlayState::Loading, position: Duration::ZERO },
             done: false,
             audio: None,
+            server_side: false,
+            quality: 0,
             seek_retry: None,
+            scrub_step: None,
             segments: Vec::new(),
             next_card: None,
             up_next_until: None,
@@ -151,43 +198,155 @@ impl PlayerPage {
         &self.queue[self.at.min(self.queue.len() - 1)]
     }
 
-    fn music(&self) -> bool {
-        self.card().kind == Kind::Song
-    }
-
-    fn ask(&mut self, env: &mut Env, audio: Option<i32>) {
-        self.ask_from(env.worker, audio, None);
-    }
-
-    fn ask_from(&mut self, worker: &super::worker::Worker, audio: Option<i32>, start: Option<f64>) {
+    fn ask(&mut self, worker: &super::worker::Worker, start: Option<f64>) {
         self.key = next_key();
-        self.audio = audio;
-        worker.send(Command::Stream { key: self.key, item_id: self.card().id.clone(), audio, start });
+        let options = kipper_jf::playback::StreamOptions { audio: self.audio, start, server_side: self.server_side, max_bitrate: QUALITIES[self.quality].1 };
+        worker.send(Command::Stream { key: self.key, item_id: self.card().id.clone(), options });
     }
 
     fn transcoded(&self) -> bool {
         self.stream.as_ref().is_some_and(|s| s.method == PlayMethod::Transcode)
     }
 
-    /// Goes to `to`: a seek, or for a transcode the stream started again there.
+    fn buttons(&self) -> Vec<Button> {
+        let mut out = vec![Button::Back, Button::PlayPause, Button::Forward];
+        if self.next_card.is_some() {
+            out.push(Button::NextEpisode);
+        }
+        let stream = self.stream.as_ref();
+        if stream.is_some_and(|s| !s.subtitles.is_empty()) {
+            out.extend([Button::Subtitles, Button::SubtitleStyle]);
+        }
+        if stream.is_some_and(|s| s.audio.len() > 1) {
+            out.push(Button::Audio);
+        }
+        out.push(Button::Quality);
+        out
+    }
+
+    fn show_controls(&mut self) {
+        self.controls_until = Instant::now() + CONTROLS_FOR;
+        if self.zone == Zone::Hidden {
+            let play = self.buttons().iter().position(|b| *b == Button::PlayPause).unwrap_or(0);
+            self.zone = Zone::Controls(play);
+        }
+    }
+
+    fn report(&mut self, worker: &super::worker::Worker, phase: Phase) {
+        if let Some(stream) = &self.stream {
+            let paused = self.last.state == PlayState::Paused;
+            worker.send(Command::Report { stream: Box::new(stream.clone()), position: self.last.position.as_secs_f64(), paused, phase });
+            self.reported = Some(Instant::now());
+        }
+    }
+
+    /// Stops what's playing (telling the server where it got to), and lets the video window go.
+    fn stop(&mut self, env: &mut Env) {
+        if self.engine.take().is_some() {
+            self.report(env.worker, Phase::Stopped);
+            env.state.watched += 1;
+        }
+        crate::platform::want_video_window(false);
+    }
+
+    /// Starts the stream again at `at`, as the server sends it now (another audio track, quality, or server-side
+    /// after the TV refused a seek). The video window stays for the new one.
+    fn restart(&mut self, at: Duration, worker: &super::worker::Worker) {
+        if self.engine.take().is_some() {
+            self.report(worker, Phase::Stopped);
+        }
+        self.stream = None;
+        self.error = None;
+        self.seek_retry = None;
+        // remembered so the answer isn't taken for a fresh start (which would go to the resume point)
+        self.start_at = Some(at);
+        self.last.position = at;
+        self.last.state = PlayState::Loading;
+        self.ask(worker, Some(at.as_secs_f64()));
+    }
+
+    /// Goes to `to`: a seek, or for a stream the server makes as it goes, that stream started again there.
     fn seek_to(&mut self, to: Duration, worker: &super::worker::Worker) {
         let to = Duration::from_secs_f64(to.as_secs_f64().clamp(0.0, (self.duration() - 1.0).max(0.0)));
         if self.transcoded() {
-            if let Some(stream) = &self.stream {
-                worker.send(Command::Report { stream: Box::new(stream.clone()), position: self.last.position.as_secs_f64(), paused: false, phase: Phase::Stopped });
-            }
-            // the old engine unloads as it's dropped; the video window stays for the new one
-            self.engine = None;
-            self.stream = None;
-            // remembered so the answer isn't taken for a fresh start (which would go to the resume point)
-            self.start_at = Some(to);
-            let audio = self.audio;
-            self.ask_from(worker, audio, Some(to.as_secs_f64()));
+            self.restart(to, worker);
         } else if let Some(engine) = &self.engine {
             engine.seek(to);
             self.seek_retry = Some((Instant::now(), to));
+            self.last.position = to;
         }
-        self.last.position = to;
+    }
+
+    /// Opens the engine once the stream is known (and on the TV, once the video window has an id).
+    fn start_engine(&mut self) {
+        let Some(stream) = &self.stream else { return };
+        if self.engine.is_some() || self.error.is_some() {
+            return;
+        }
+        // a transcode begins where it was asked to: from its own start
+        let from = if stream.method == PlayMethod::Transcode { Some(Duration::ZERO) } else { self.start_at };
+        let from = from.unwrap_or_else(|| {
+            // near the end counts as watched: from the start again
+            let resume = stream.resume_secs;
+            Duration::from_secs_f64(if resume > 0.0 && resume < stream.duration_secs * 0.95 { resume } else { 0.0 })
+        });
+        let window = if cfg!(webos) && stream.video {
+            crate::platform::want_video_window(true);
+            match crate::platform::video_window() {
+                Some(id) => Some(id),
+                None => return, // asked for; it comes a frame or two later
+            }
+        } else {
+            None
+        };
+        // a transcode carries no subtitles of its own: the chosen one goes beside it (for mpv)
+        let subs: Vec<String> = match stream.method {
+            PlayMethod::Transcode => self.subtitle.and_then(|i| stream.subtitles.get(i)).and_then(|s| s.url.clone()).into_iter().collect(),
+            _ => Vec::new(),
+        };
+        let (url, video, offset) = (stream.url.clone(), stream.video, stream.offset_secs);
+        let title = self.title();
+        match Engine::open(&url, &title, from, video, window.as_deref(), &subs) {
+            Ok(engine) => {
+                self.engine = Some(engine);
+                // a start part-way into a direct play is a seek the TV may refuse too
+                if from > Duration::from_secs(1) && !self.transcoded() {
+                    self.seek_retry = Some((Instant::now(), from));
+                }
+            }
+            Err(error) => self.error = Some(Text::Plain(error)),
+        }
+        self.last.position = from + Duration::from_secs_f64(offset);
+    }
+
+    fn title(&self) -> String {
+        let card = self.card();
+        match &card.episode {
+            Some(ep) if card.kind == Kind::Episode && !ep.name.is_empty() && ep.name != card.title => format!("{} · {}", card.title, ep.name),
+            _ => card.title.clone(),
+        }
+    }
+
+    fn subtitle_line(&self) -> String {
+        let card = self.card();
+        match (card.episode.as_ref().filter(|_| card.kind == Kind::Episode), &card.artist) {
+            (Some(ep), _) => tr!("S{} · E{}", ep.season, ep.number),
+            (None, Some(artist)) => artist.clone(),
+            _ => card.year.map(|y| y.to_string()).unwrap_or_default(),
+        }
+    }
+
+    /// Picks the subtitle track `index` (or none) and, on the TV, reads its cues.
+    fn choose_subtitle(&mut self, index: Option<usize>, worker: &super::worker::Worker) {
+        self.subtitle = index;
+        self.cues = None;
+        let Some(stream) = &self.stream else { return };
+        let Some(track) = index.and_then(|i| stream.subtitles.get(i)) else { return };
+        if cfg!(webos)
+            && let Some(url) = &track.url
+        {
+            worker.send(Command::Subtitle { key: self.key, url: url.clone(), format: track.format.clone() });
+        }
     }
 
     /// The segment on now worth a skip button, and what the button says.
@@ -205,110 +364,6 @@ impl PlayerPage {
         Some((label, segment.end_secs))
     }
 
-    /// Moves on to the episode after this one.
-    fn play_next_episode(&mut self, env: &mut Env) {
-        if let Some(card) = self.next_card.take() {
-            self.queue.truncate(self.at + 1);
-            self.queue.push(card);
-            self.next(env);
-        }
-    }
-
-    fn report(&mut self, env: &mut Env, phase: Phase) {
-        if let Some(stream) = &self.stream {
-            let paused = self.last.state == PlayState::Paused;
-            env.worker.send(Command::Report { stream: Box::new(stream.clone()), position: self.last.position.as_secs_f64(), paused, phase });
-            self.reported = Some(Instant::now());
-        }
-    }
-
-    /// Stops what's playing (telling the server where it got to).
-    fn stop(&mut self, env: &mut Env) {
-        if self.engine.take().is_some() {
-            self.report(env, Phase::Stopped);
-            env.state.watched += 1;
-        }
-        crate::platform::want_video_window(false);
-    }
-
-    /// Opens the engine once the stream is known (and on the TV, once the video window has an id).
-    fn start_engine(&mut self) {
-        let Some(stream) = &self.stream else { return };
-        if self.engine.is_some() || self.error.is_some() {
-            return;
-        }
-        // a transcode begins where it was asked to: from its own start
-        let from = if stream.method == PlayMethod::Transcode { Some(Duration::ZERO) } else { self.start_at };
-        let from = from.unwrap_or_else(|| {
-            // near the end counts as watched: from the start again
-            let resume = stream.resume_secs;
-            Duration::from_secs_f64(if resume > 0.0 && resume < stream.duration_secs * 0.95 { resume } else { 0.0 })
-        });
-        #[cfg(webos)]
-        {
-            let window = if stream.video {
-                crate::platform::want_video_window(true);
-                match crate::platform::video_window() {
-                    Some(id) => Some(id),
-                    None => return, // asked for; it comes a frame or two later
-                }
-            } else {
-                None
-            };
-            match kipper_player::uri::UriPlayer::start(&stream.url, &crate::platform::app_id(), window.as_deref(), from) {
-                Ok(player) => self.engine = Some(Engine::Tv(player)),
-                Err(error) => self.error = Some(Text::Plain(format!("{error:#}"))),
-            }
-        }
-        #[cfg(not(webos))]
-        {
-            let title = self.title();
-            // a transcode carries no subtitles of its own: the chosen one goes beside it
-            let subs: Vec<String> = match stream.method {
-                kipper_jf::playback::PlayMethod::Transcode => {
-                    self.subtitle.and_then(|i| stream.subtitles.get(i)).and_then(|s| s.url.clone()).into_iter().collect()
-                }
-                _ => Vec::new(),
-            };
-            let options = super::mpv::Options { url: &stream.url, title: &title, from, video: stream.video, subtitles: &subs };
-            match super::mpv::Mpv::start(options) {
-                Ok(mpv) => self.engine = Some(Engine::Mpv(mpv)),
-                Err(error) => self.error = Some(Text::Plain(format!("{error:#}"))),
-            }
-        }
-        self.last.position = from + Duration::from_secs_f64(stream.offset_secs);
-    }
-
-    fn title(&self) -> String {
-        let card = self.card();
-        match &card.episode {
-            Some(ep) if !ep.name.is_empty() => format!("{} · {}", card.title, ep.name),
-            _ => card.title.clone(),
-        }
-    }
-
-    fn subtitle_line(&self) -> String {
-        let card = self.card();
-        match (&card.episode, &card.artist) {
-            (Some(ep), _) => tr!("S{} · E{}", ep.season, ep.number),
-            (None, Some(artist)) => artist.clone(),
-            _ => card.year.map(|y| y.to_string()).unwrap_or_default(),
-        }
-    }
-
-    /// Picks the subtitle track `index` (or none) and, on the TV, reads its cues.
-    fn choose_subtitle(&mut self, index: Option<usize>, env: &mut Env) {
-        self.subtitle = index;
-        self.cues = None;
-        let Some(stream) = &self.stream else { return };
-        let Some(track) = index.and_then(|i| stream.subtitles.get(i)) else { return };
-        if cfg!(webos) {
-            if let Some(url) = &track.url {
-                env.worker.send(Command::Subtitle { key: self.key, url: url.clone(), format: track.format.clone() });
-            }
-        }
-    }
-
     fn next(&mut self, env: &mut Env) {
         self.stop(env);
         if self.at + 1 < self.queue.len() {
@@ -322,14 +377,144 @@ impl PlayerPage {
             self.seek_retry = None;
             self.cues = None;
             self.subtitle = None;
-            self.ask(env, None);
+            self.server_side = false;
+            self.ask(env.worker, None);
         } else {
             self.done = true;
         }
     }
 
+    /// Moves on to the episode after this one.
+    fn play_next_episode(&mut self, env: &mut Env) {
+        if let Some(card) = self.next_card.take() {
+            self.queue.truncate(self.at + 1);
+            self.queue.push(card);
+            self.next(env);
+        }
+    }
+
     fn duration(&self) -> f64 {
         self.stream.as_ref().map_or(0.0, |s| s.duration_secs)
+    }
+
+    fn toggle_pause(&mut self) {
+        if let Some(engine) = &self.engine {
+            if self.last.state == PlayState::Paused {
+                engine.resume();
+            } else {
+                engine.pause();
+            }
+        }
+    }
+
+    fn press(&mut self, button: Button, env: &mut Env) {
+        let now = self.last.position.as_secs_f64();
+        match button {
+            Button::Back => self.seek_to(Duration::from_secs_f64((now - 10.0).max(0.0)), env.worker),
+            Button::Forward => self.seek_to(Duration::from_secs_f64(now + 30.0), env.worker),
+            Button::PlayPause => self.toggle_pause(),
+            Button::NextEpisode => self.play_next_episode(env),
+            Button::Subtitles => self.menu = Some(Menu::Subtitles(self.subtitle.map_or(0, |i| i + 1))),
+            Button::SubtitleStyle => self.menu = Some(Menu::SubtitleStyle(0)),
+            Button::Audio => {
+                let current = self.stream.as_ref().and_then(|s| s.audio.iter().position(|a| Some(a.index) == self.audio).or(s.audio.iter().position(|a| a.default)));
+                self.menu = Some(Menu::Audio(current.unwrap_or(0)));
+            }
+            Button::Quality => self.menu = Some(Menu::Quality(self.quality)),
+        }
+    }
+
+    /// The open menu's title and lines (the chosen one ticked).
+    fn menu_lines(&self, menu: Menu, state: &State) -> (&'static str, Vec<(String, bool)>) {
+        let Some(stream) = &self.stream else { return ("", Vec::new()) };
+        match menu {
+            Menu::Subtitles(_) => {
+                let mut lines = vec![(t("Off").to_string(), self.subtitle.is_none())];
+                lines.extend(stream.subtitles.iter().enumerate().map(|(i, s)| (s.title.clone(), self.subtitle == Some(i))));
+                (t("Subtitles"), lines)
+            }
+            Menu::SubtitleStyle(_) => {
+                let settings = &state.settings;
+                let mut lines: Vec<(String, bool)> = super::settings::subtitle_sizes()
+                    .into_iter()
+                    .map(|(value, label)| (tr!("Size · {}", label), settings.subtitle_size == value))
+                    .collect();
+                lines.extend(
+                    super::settings::subtitle_delays()
+                        .into_iter()
+                        .map(|(value, label)| (tr!("Timing · {}", label), settings.subtitle_delay_ms.to_string() == value)),
+                );
+                (t("Subtitle style"), lines)
+            }
+            Menu::Audio(_) => {
+                let chosen = |i: usize, a: &kipper_jf::playback::AudioTrack| self.audio.map_or(a.default, |c| c == a.index) || (self.audio.is_none() && i == 0 && !stream.audio.iter().any(|a| a.default));
+                (t("Audio"), stream.audio.iter().enumerate().map(|(i, a)| (a.title.clone(), chosen(i, a))).collect())
+            }
+            Menu::Quality(_) => {
+                let lines = QUALITIES.iter().enumerate().map(|(i, (label, _))| (if i == 0 { t("Original").to_string() } else { label.to_string() }, self.quality == i)).collect();
+                (t("Quality"), lines)
+            }
+        }
+    }
+
+    /// OK on line `i` of the open menu.
+    fn choose(&mut self, menu: Menu, i: usize, env: &mut Env) -> Nav {
+        self.menu = None;
+        let Some(stream) = self.stream.clone() else { return Nav::Stay };
+        let at = self.last.position;
+        match menu {
+            Menu::Subtitles(_) => {
+                let index = i.checked_sub(1);
+                self.choose_subtitle(index, env.worker);
+                #[cfg(not(webos))]
+                match &self.engine {
+                    // mpv shows the file's own subtitles: it's told which, counting the file's subtitle tracks
+                    Some(Engine::Mpv(mpv)) if stream.method != PlayMethod::Transcode => mpv.subtitle(index.map(|i| i + 1)),
+                    // a transcode's subtitles go beside it: start again from here with the new one
+                    Some(_) => self.restart(at, env.worker),
+                    None => {}
+                }
+                let _ = (&stream, at);
+            }
+            Menu::SubtitleStyle(_) => {
+                let sizes = super::settings::subtitle_sizes();
+                let settings = &mut env.state.settings;
+                match sizes.get(i) {
+                    Some((value, _)) => settings.subtitle_size = value.clone(),
+                    None => {
+                        if let Some((value, _)) = super::settings::subtitle_delays().get(i - sizes.len()) {
+                            settings.subtitle_delay_ms = value.parse().unwrap_or(0);
+                        }
+                    }
+                }
+                settings.save();
+                #[cfg(not(webos))]
+                if let Some(Engine::Mpv(mpv)) = &self.engine {
+                    mpv.style(settings.subtitle_scale(), settings.subtitle_delay_ms);
+                }
+            }
+            Menu::Audio(_) => {
+                let Some(track) = stream.audio.get(i) else { return Nav::Stay };
+                self.audio = Some(track.index);
+                // mpv switches by itself; the TV gets the stream with that track from the server
+                #[cfg(not(webos))]
+                if let Some(Engine::Mpv(mpv)) = &self.engine
+                    && stream.method != PlayMethod::Transcode
+                {
+                    mpv.audio(i + 1);
+                    return Nav::Stay;
+                }
+                self.server_side = true;
+                self.restart(at, env.worker);
+            }
+            Menu::Quality(_) => {
+                if i != self.quality {
+                    self.quality = i.min(QUALITIES.len() - 1);
+                    self.restart(at, env.worker);
+                }
+            }
+        }
+        Nav::Stay
     }
 }
 
@@ -338,10 +523,37 @@ fn clock(secs: f64) -> String {
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
+fn button_icon(button: Button, paused: bool) -> Icon {
+    match button {
+        Button::Back => Icon::Rewind,
+        Button::PlayPause if paused => Icon::Play,
+        Button::PlayPause => Icon::Pause,
+        Button::Forward => Icon::Skip,
+        Button::NextEpisode => Icon::NextEpisode,
+        Button::Subtitles => Icon::Bubble,
+        Button::SubtitleStyle => Icon::TextSize,
+        Button::Audio => Icon::Speaker,
+        Button::Quality => Icon::Gear,
+    }
+}
+
+fn button_label(button: Button) -> &'static str {
+    match button {
+        Button::Back => t("Back 10 s"),
+        Button::PlayPause => t("Play / pause"),
+        Button::Forward => t("Forward 30 s"),
+        Button::NextEpisode => t("Next episode"),
+        Button::Subtitles => t("Subtitles"),
+        Button::SubtitleStyle => t("Subtitle style"),
+        Button::Audio => t("Audio"),
+        Button::Quality => t("Quality"),
+    }
+}
+
 impl Page for PlayerPage {
     fn shown(&mut self, env: &mut Env) {
         if self.stream.is_none() {
-            self.ask(env, None);
+            self.ask(env.worker, None);
         }
     }
 
@@ -364,7 +576,7 @@ impl Page for PlayerPage {
                     // a transcode starts where it's wanted rather than seeking there: ask again from that time
                     let wanted = self.start_at.map(|d| d.as_secs_f64()).unwrap_or(if stream.resume_secs < stream.duration_secs * 0.95 { stream.resume_secs } else { 0.0 });
                     if stream.method == PlayMethod::Transcode && stream.offset_secs == 0.0 && wanted > 1.0 {
-                        self.ask_from(env.worker, self.audio, Some(wanted));
+                        self.ask(env.worker, Some(wanted));
                         return;
                     }
                     let first = self.segments.is_empty() && self.next_card.is_none();
@@ -374,12 +586,17 @@ impl Page for PlayerPage {
                             env.worker.send(Command::NextEpisode { key: self.key, series_id: series, item_id: stream.item_id.clone() });
                         }
                     }
-                    // default subtitles: forced, else the one marked default (an anime's English track)
-                    let pick = stream.subtitles.iter().position(|s| s.forced).or_else(|| stream.subtitles.iter().position(|s| s.default));
+                    let had = self.stream.is_some() || self.subtitle.is_some();
                     self.stream = Some((**stream).clone());
-                    self.choose_subtitle(pick, env);
+                    // default subtitles (forced, else the one marked default), or the one already chosen
+                    let pick = if had || self.start_at.is_some() {
+                        self.subtitle
+                    } else {
+                        stream.subtitles.iter().position(|s| s.forced).or_else(|| stream.subtitles.iter().position(|s| s.default))
+                    };
+                    self.choose_subtitle(pick, env.worker);
                     self.start_engine();
-                    self.report(env, Phase::Start);
+                    self.report(env.worker, Phase::Start);
                 }
                 Err(message) => self.error = Some(message.clone()),
             },
@@ -390,54 +607,33 @@ impl Page for PlayerPage {
         }
     }
 
-    fn key(&mut self, key: Key, env: &mut Env) -> Nav {
+    fn hover(&mut self, spot: Spot) {
         self.controls_until = Instant::now() + CONTROLS_FOR;
-        if let Some(menu) = self.menu {
-            let Some(stream) = self.stream.clone() else { return Nav::Stay };
-            let count = match menu {
-                Menu::Subtitles(_) => stream.subtitles.len() + 1,
-                Menu::Audio(_) => stream.audio.len(),
-            };
-            match (menu, key) {
-                (_, Key::Back) => self.menu = None,
-                (Menu::Subtitles(i), Key::Up) => self.menu = Some(Menu::Subtitles(i.saturating_sub(1))),
-                (Menu::Subtitles(i), Key::Down) => self.menu = Some(Menu::Subtitles((i + 1).min(count - 1))),
-                (Menu::Audio(i), Key::Up) => self.menu = Some(Menu::Audio(i.saturating_sub(1))),
-                (Menu::Audio(i), Key::Down) => self.menu = Some(Menu::Audio((i + 1).min(count.saturating_sub(1)))),
-                (Menu::Subtitles(i), Key::Ok) => {
-                    self.menu = None;
-                    let index = i.checked_sub(1);
-                    self.choose_subtitle(index, env);
-                    let transcoded = stream.method == kipper_jf::playback::PlayMethod::Transcode;
-                    match &self.engine {
-                        // mpv shows the file's own subtitles: it's told which, counting the file's subtitle tracks
-                        #[cfg(not(webos))]
-                        Some(Engine::Mpv(mpv)) if !transcoded => mpv.subtitle(index.map(|i| i + 1)),
-                        // a transcode's subtitles go beside it: start again from here with the new one
-                        #[cfg(not(webos))]
-                        Some(_) => {
-                            self.start_at = Some(self.last.position);
-                            self.engine = None;
-                            self.start_engine();
-                        }
-                        _ => {}
-                    }
-                    let _ = transcoded;
-                }
-                (Menu::Audio(i), Key::Ok) => {
-                    self.menu = None;
-                    if let Some(track) = stream.audio.get(i) {
-                        // another audio track is another stream: start again from here
-                        self.start_at = Some(self.last.position);
-                        self.stop(env);
-                        self.stream = None;
-                        self.ask(env, Some(track.index));
-                    }
-                }
-                _ => {}
+        match (spot.area, self.menu) {
+            (MENU_AREA, Some(menu)) => {
+                self.menu = Some(match menu {
+                    Menu::Subtitles(_) => Menu::Subtitles(spot.index),
+                    Menu::SubtitleStyle(_) => Menu::SubtitleStyle(spot.index),
+                    Menu::Audio(_) => Menu::Audio(spot.index),
+                    Menu::Quality(_) => Menu::Quality(spot.index),
+                })
             }
-            return Nav::Stay;
+            (BUTTON_AREA, None) => self.zone = Zone::Controls(spot.index),
+            _ => {}
         }
+    }
+
+    fn click(&mut self, spot: Spot, at: (f32, f32), env: &mut Env) -> Option<Nav> {
+        self.controls_until = Instant::now() + CONTROLS_FOR;
+        if spot.area == PLAYHEAD_AREA && self.menu.is_none() {
+            let fraction = ((at.0 - BAR_X) / BAR_W).clamp(0.0, 1.0) as f64;
+            self.seek_to(Duration::from_secs_f64(fraction * self.duration()), env.worker);
+            return Some(Nav::Stay);
+        }
+        None
+    }
+
+    fn key(&mut self, key: Key, env: &mut Env) -> Nav {
         if self.up_next_until.is_some() {
             match key {
                 Key::Ok => self.play_next_episode(env),
@@ -446,52 +642,86 @@ impl Page for PlayerPage {
             }
             return Nav::Stay;
         }
-        if key == Key::Ok
-            && self.error.is_none()
-            && let Some((_, end)) = self.skippable()
-        {
-            if self.skippable().is_some_and(|(label, _)| label == t("Next episode")) {
-                self.play_next_episode(env);
-            } else {
-                self.seek_to(Duration::from_secs_f64(end), env.worker);
+        if self.error.is_some() {
+            if matches!(key, Key::Ok | Key::Back) {
+                self.stop(env);
+                return Nav::Back;
             }
             return Nav::Stay;
         }
-        match key {
-            Key::Back => {
+        self.controls_until = Instant::now() + CONTROLS_FOR;
+        if let Some(menu) = self.menu {
+            let (_, lines) = self.menu_lines(menu, env.state);
+            let count = lines.len().max(1);
+            let at = match menu {
+                Menu::Subtitles(i) | Menu::SubtitleStyle(i) | Menu::Audio(i) | Menu::Quality(i) => i,
+            };
+            let moved = match key {
+                Key::Up => Some(at.saturating_sub(1)),
+                Key::Down => Some((at + 1).min(count - 1)),
+                _ => None,
+            };
+            if let Some(i) = moved {
+                self.menu = Some(match menu {
+                    Menu::Subtitles(_) => Menu::Subtitles(i),
+                    Menu::SubtitleStyle(_) => Menu::SubtitleStyle(i),
+                    Menu::Audio(_) => Menu::Audio(i),
+                    Menu::Quality(_) => Menu::Quality(i),
+                });
+            }
+            match key {
+                Key::Back | Key::Left => self.menu = None,
+                Key::Ok => return self.choose(menu, at, env),
+                _ => {}
+            }
+            return Nav::Stay;
+        }
+        let buttons = self.buttons();
+        match (self.zone, key) {
+            (_, Key::Back) if self.zone != Zone::Hidden => self.zone = Zone::Hidden,
+            (_, Key::Back) => {
                 self.stop(env);
                 return Nav::Back;
             }
-            Key::Ok if self.error.is_some() => {
-                self.stop(env);
-                return Nav::Back;
-            }
-            Key::Ok => {
-                if let Some(engine) = &self.engine {
-                    if self.last.state == PlayState::Paused {
-                        engine.resume();
-                    } else {
-                        engine.pause();
-                    }
+            // nothing shown: OK takes a skip button or brings the controls, the arrows skip straight away
+            (Zone::Hidden, Key::Ok) => match self.skippable() {
+                Some((label, _)) if label == t("Next episode") => self.play_next_episode(env),
+                Some((_, end)) => self.seek_to(Duration::from_secs_f64(end), env.worker),
+                None => self.show_controls(),
+            },
+            (Zone::Hidden, Key::Left) => self.press(Button::Back, env),
+            (Zone::Hidden, Key::Right) => self.press(Button::Forward, env),
+            (Zone::Hidden, _) => self.show_controls(),
+            (Zone::Controls(i), Key::Left) => self.zone = Zone::Controls(i.saturating_sub(1)),
+            (Zone::Controls(i), Key::Right) => self.zone = Zone::Controls((i + 1).min(buttons.len() - 1)),
+            (Zone::Controls(i), Key::Ok) => {
+                if let Some(button) = buttons.get(i) {
+                    self.press(*button, env);
                 }
             }
-            Key::Left | Key::Right if self.engine.is_some() => {
-                let now = self.last.position.as_secs_f64();
-                let to = if key == Key::Left { now - 10.0 } else { now + 30.0 };
-                self.seek_to(Duration::from_secs_f64(to.max(0.0)), env.worker);
+            (Zone::Controls(_), Key::Up) => self.zone = Zone::Scrub { to: self.last.position.as_secs_f64() },
+            (Zone::Controls(_), Key::Down) => self.zone = Zone::Hidden,
+            // on the playhead: the arrows choose where (held, they speed up), OK goes there
+            (Zone::Scrub { to }, Key::Left | Key::Right) => {
+                let step = match self.scrub_step {
+                    Some((at, step)) if at.elapsed() < Duration::from_millis(450) => (step * 1.5).min(120.0),
+                    _ => 10.0,
+                };
+                self.scrub_step = Some((Instant::now(), step));
+                let to = if key == Key::Left { to - step } else { to + step };
+                self.zone = Zone::Scrub { to: to.clamp(0.0, (self.duration() - 1.0).max(0.0)) };
             }
-            Key::Up if self.stream.as_ref().is_some_and(|s| !s.subtitles.is_empty()) => {
-                self.menu = Some(Menu::Subtitles(self.subtitle.map_or(0, |i| i + 1)));
+            (Zone::Scrub { to }, Key::Ok) => {
+                self.seek_to(Duration::from_secs_f64(to), env.worker);
+                self.zone = Zone::Controls(buttons.iter().position(|b| *b == Button::PlayPause).unwrap_or(0));
             }
-            Key::Down if self.stream.as_ref().is_some_and(|s| s.audio.len() > 1) => {
-                self.menu = Some(Menu::Audio(0));
-            }
+            (Zone::Scrub { .. }, Key::Down) => self.zone = Zone::Controls(buttons.iter().position(|b| *b == Button::PlayPause).unwrap_or(0)),
             _ => {}
         }
         Nav::Stay
     }
 
-    fn draw(&mut self, ui: &mut Ui, _state: &State, _focused: bool) {
+    fn draw(&mut self, ui: &mut Ui, state: &State, _focused: bool) {
         // the engine starts here too: on the TV it waits for the video window
         self.start_engine();
         let was = self.last.state.clone();
@@ -499,94 +729,80 @@ impl Page for PlayerPage {
             let mut status = engine.status();
             status.position += Duration::from_secs_f64(self.stream.as_ref().map_or(0.0, |s| s.offset_secs));
             match (&status.state, self.seek_retry) {
-                // the TV refused a seek: load the file again at that time, once
-                (PlayState::Failed(message), Some((at, to))) if at.elapsed() < Duration::from_secs(8) => {
-                    eprintln!("player: the seek failed ({message}); loading again at {to:?}");
-                    self.seek_retry = None;
-                    self.engine = None;
-                    self.start_at = Some(to);
-                    self.start_engine();
-                    status.state = PlayState::Loading;
-                    status.position = to;
+                // the TV refused a seek in this file: the server streams it from there instead
+                (PlayState::Failed(message), Some((at, to))) if at.elapsed() < Duration::from_secs(10) && !self.server_side => {
+                    eprintln!("player: the TV couldn't seek ({message}); the server streams it from {to:?}");
+                    self.server_side = true;
+                    self.restart(to, ui.worker);
+                    return;
                 }
                 (PlayState::Failed(message), _) => self.error = Some(Text::Plain(message.clone())),
                 _ => {}
             }
+            if self.seek_retry.is_some_and(|(at, _)| at.elapsed() >= Duration::from_secs(10)) {
+                self.seek_retry = None;
+            }
             self.last = status;
         }
         let video = self.stream.as_ref().is_some_and(|s| s.video);
-        if !video || self.error.is_some() || !cfg!(webos) {
-            // music, an error, or the desktop (mpv has its own window): the art behind
+        if !video || self.error.is_some() || !cfg!(webos) || self.engine.is_none() {
+            // the art behind: while loading, on an error, or on the desktop (mpv has its own window)
             let card = self.card().clone();
             ui.gfx.rect(Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, BG);
             ui.picture_blurred(card.backdrop.as_deref().or(card.poster.as_deref()), card.blur.as_deref(), Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, 0.35, 1280);
             ui.gfx.gradient(Rect::new(0.0, 0.0, 1920.0, 1080.0), Color(0.0, 0.0, 0.0, 0.2), Color(0.0, 0.0, 0.0, 0.85), true);
-            if let Some(poster) = card.poster.as_deref().or(card.image.as_deref()) {
-                let side = if card.kind == Kind::Song { 520.0 } else { 440.0 };
-                let h = if card.kind == Kind::Song { side } else { side * 1.5 };
-                ui.picture(Some(poster), Rect::new(960.0 - side / 2.0, 420.0 - h / 2.0, side, h), RADIUS, 1.0, 640);
-            }
         }
         if let Some(message) = &self.error {
-            ui.text_centered(Font::SemiBold, 34.0, 960.0, 820.0, &message.get(), TEXT);
-            ui.text_centered(Font::Regular, 24.0, 960.0, 880.0, t("Press OK or Back to go back."), MUTED);
+            ui.text_centered(Font::SemiBold, 34.0, 960.0, 500.0, &message.get(), TEXT);
+            ui.text_centered(Font::Regular, 24.0, 960.0, 560.0, t("Press OK or Back to go back."), MUTED);
             return;
         }
-        // subtitles (the TV draws them; mpv draws its own)
+        // subtitles (the TV draws them; mpv draws its own), at the size and timing chosen
         if let Some(cues) = &self.cues {
-            let mut bottom = 1000.0;
+            let scale = state.settings.subtitle_scale();
+            let size = 46.0 * scale;
+            let at = self.last.position.saturating_sub(Duration::from_millis(state.settings.subtitle_delay_ms.max(0) as u64))
+                + Duration::from_millis((-state.settings.subtitle_delay_ms).max(0) as u64);
+            let mut bottom = if self.zone == Zone::Hidden { 1000.0 } else { 760.0 };
             let mut top = 60.0;
-            for cue in cues.at(self.last.position) {
+            for cue in cues.at(at) {
                 for line in cue.text.lines().rev().filter(|l| !l.trim().is_empty()) {
-                    let y = if cue.top { top } else { bottom - 52.0 };
-                    let w = ui.gfx.measure(Font::SemiBold, 46.0, line);
+                    let y = if cue.top { top } else { bottom - size - 6.0 };
+                    let w = ui.gfx.measure(Font::SemiBold, size, line);
                     let x = 960.0 - w / 2.0;
                     for (dx, dy) in [(-2.0, 0.0), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0), (2.0, 2.0)] {
-                        ui.gfx.text(Font::SemiBold, 46.0, x + dx, y + dy, line, Color(0.0, 0.0, 0.0, 0.85), None);
+                        ui.gfx.text(Font::SemiBold, size, x + dx, y + dy, line, Color(0.0, 0.0, 0.0, 0.85), None);
                     }
-                    ui.gfx.text(Font::SemiBold, 46.0, x, y, line, TEXT, None);
-                    if cue.top { top += 56.0 } else { bottom -= 56.0 }
+                    ui.gfx.text(Font::SemiBold, size, x, y, line, TEXT, None);
+                    if cue.top { top += size + 10.0 } else { bottom -= size + 10.0 }
                 }
             }
         }
-        let state = self.last.state.clone();
+        let state_now = self.last.state.clone();
         // the server hears where it's got to
-        let due = self.reported.is_some_and(|at| at.elapsed() >= REPORT_EVERY) || (was != state && matches!(state, PlayState::Paused | PlayState::Playing));
+        let due = self.reported.is_some_and(|at| at.elapsed() >= REPORT_EVERY) || (was != state_now && matches!(state_now, PlayState::Paused | PlayState::Playing));
         if due && let Some(stream) = &self.stream {
             self.reported = Some(Instant::now());
             ui.worker.send(Command::Report {
                 stream: Box::new(stream.clone()),
                 position: self.last.position.as_secs_f64(),
-                paused: state == PlayState::Paused,
+                paused: state_now == PlayState::Paused,
                 phase: Phase::Progress,
             });
         }
-        let show = self.menu.is_some() || state != PlayState::Playing || Instant::now() < self.controls_until || !video || !cfg!(webos);
+        // the controls hide by themselves while it plays
+        if self.zone != Zone::Hidden && self.menu.is_none() && state_now == PlayState::Playing && Instant::now() >= self.controls_until && video {
+            self.zone = Zone::Hidden;
+        }
+        let show = self.zone != Zone::Hidden || self.menu.is_some() || state_now != PlayState::Playing || !video;
         if show {
-            ui.gfx.gradient(Rect::new(0.0, 700.0, 1920.0, 380.0), Color(0.0, 0.0, 0.0, 0.0), Color(0.0, 0.0, 0.0, 0.8), true);
-            ui.gfx.text(Font::Bold, 44.0, PAD, 850.0, &self.title(), TEXT, Some(1500.0));
-            ui.gfx.text(Font::Regular, 26.0, PAD, 908.0, &self.subtitle_line(), MUTED, None);
+            self.draw_controls(ui, &state_now);
+        } else if Instant::now() < self.controls_until {
+            // a skip with the controls hidden: just the playhead, thin, for a moment
             let (pos, dur) = (self.last.position.as_secs_f64(), self.duration());
-            let bar = Rect::new(PAD, 970.0, 1920.0 - 2.0 * PAD, 8.0);
-            ui.gfx.rect(bar, 4.0, VEIL_STRONG);
             if dur > 0.0 {
-                ui.gfx.rect(Rect::new(bar.x, bar.y, bar.w * (pos / dur).clamp(0.0, 1.0) as f32, bar.h), 4.0, ACCENT);
-            }
-            ui.gfx.text(Font::Regular, 24.0, PAD, 994.0, &clock(pos), MUTED, None);
-            let total = clock(dur);
-            let w = ui.gfx.measure(Font::Regular, 24.0, &total);
-            ui.gfx.text(Font::Regular, 24.0, 1920.0 - PAD - w, 994.0, &total, MUTED, None);
-            let status = match state {
-                PlayState::Loading => t("Loading…"),
-                PlayState::Paused => t("Paused"),
-                PlayState::Ended => t("Finished"),
-                _ => "",
-            };
-            if !status.is_empty() {
-                ui.text_centered(Font::SemiBold, 28.0, 960.0, 994.0, status, TEXT);
-            }
-            if !cfg!(webos) && video {
-                ui.text_centered(Font::Regular, 24.0, 960.0, 760.0, t("Playing in mpv. Back stops it."), MUTED);
+                ui.gfx.rect(Rect::new(0.0, 1074.0, 1920.0, 6.0), 0.0, Color(1.0, 1.0, 1.0, 0.2));
+                ui.gfx.rect(Rect::new(0.0, 1074.0, 1920.0 * (pos / dur).clamp(0.0, 1.0) as f32, 6.0), 0.0, ACCENT);
             }
         }
         // the skip button, while an intro, recap or the credits are on
@@ -594,7 +810,8 @@ impl Page for PlayerPage {
             && let Some((label, _)) = self.skippable()
         {
             let w = ui.gfx.measure(Font::SemiBold, 28.0, label) + 64.0;
-            let r = Rect::new(1920.0 - PAD - w, 860.0, w, 64.0);
+            let y = if show { 640.0 } else { 900.0 };
+            let r = Rect::new(1920.0 - PAD - w, y, w, 64.0);
             ui.gfx.rect(r, 32.0, TEXT);
             ui.gfx.text(Font::SemiBold, 28.0, r.x + 32.0, r.y + 16.0, label, BG, None);
         }
@@ -604,42 +821,45 @@ impl Page for PlayerPage {
             ui.gfx.rect(Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, Color(0.0, 0.0, 0.0, 0.55));
             ui.gfx.rect(panel, RADIUS, Color(0.08, 0.08, 0.1, 0.94));
             ui.picture(next.image.as_deref(), Rect::new(panel.x + 24.0, panel.y + 24.0, 300.0, 169.0), 10.0, 1.0, 420);
-            ui.gfx.text(Font::SemiBold, 22.0, panel.x + 348.0, panel.y + 28.0, &t("UP NEXT").to_string(), ACCENT, None);
+            ui.gfx.text(Font::SemiBold, 22.0, panel.x + 348.0, panel.y + 28.0, t("UP NEXT"), ACCENT, None);
             let name = next.episode.as_ref().map_or(next.title.clone(), |ep| tr!("S{} · E{}", ep.season, ep.number) + " · " + &ep.name);
             ui.gfx.text(Font::Bold, 28.0, panel.x + 348.0, panel.y + 64.0, &name, TEXT, Some(350.0));
             ui.gfx.text(Font::Regular, 24.0, panel.x + 24.0, panel.y + 220.0, &tr!("Starting in {} s · OK to play now · Back to stop", left), MUTED, Some(672.0));
         }
-        if let (Some(menu), Some(stream)) = (self.menu, &self.stream) {
-            let (title, items, focus): (&str, Vec<String>, usize) = match menu {
-                Menu::Subtitles(i) => {
-                    let mut items = vec![t("Off").to_string()];
-                    items.extend(stream.subtitles.iter().map(|s| s.title.clone()));
-                    (t("Subtitles"), items, i)
-                }
-                Menu::Audio(i) => (t("Audio"), stream.audio.iter().map(|a| a.title.clone()).collect(), i),
+        if let Some(menu) = self.menu {
+            let (title, lines) = self.menu_lines(menu, state);
+            let focus = match menu {
+                Menu::Subtitles(i) | Menu::SubtitleStyle(i) | Menu::Audio(i) | Menu::Quality(i) => i,
             };
-            let h = 70.0 + items.len().min(10) as f32 * 56.0;
-            let panel = Rect::new(1920.0 - PAD - 620.0, 820.0 - h, 620.0, h);
-            ui.gfx.rect(panel, RADIUS, Color(0.08, 0.08, 0.1, 0.94));
+            let shown = lines.len().min(10);
+            let h = 76.0 + shown as f32 * 56.0;
+            let panel = Rect::new(1920.0 - PAD - 620.0, BAR_Y - 40.0 - h, 620.0, h);
+            ui.gfx.rect(panel, RADIUS, Color(0.08, 0.08, 0.1, 0.96));
             ui.gfx.text(Font::Bold, 28.0, panel.x + 28.0, panel.y + 20.0, title, TEXT, None);
             let first = focus.saturating_sub(9);
-            for (row, item) in items.iter().enumerate().skip(first).take(10) {
+            for (row, (label, chosen)) in lines.iter().enumerate().skip(first).take(10) {
                 let y = panel.y + 66.0 + (row - first) as f32 * 56.0;
+                let r = Rect::new(panel.x + 12.0, y - 6.0, panel.w - 24.0, 50.0);
+                ui.hit(r, Spot::new(MENU_AREA, 0, row));
                 if row == focus {
-                    ui.gfx.rect(Rect::new(panel.x + 12.0, y - 6.0, panel.w - 24.0, 50.0), 12.0, VEIL_STRONG);
+                    ui.gfx.rect(r, 12.0, TEXT);
                 }
-                ui.gfx.text(Font::Regular, 26.0, panel.x + 28.0, y + 4.0, item, TEXT, Some(panel.w - 56.0));
+                let ink = if row == focus { BG } else { TEXT };
+                ui.gfx.text(Font::Regular, 26.0, panel.x + 28.0, y + 4.0, label, ink, Some(panel.w - 110.0));
+                if *chosen {
+                    ui.gfx.icon(Icon::Check, panel.x + panel.w - 64.0, y + 6.0, 26.0, if row == focus { BG } else { ACCENT });
+                }
             }
         }
     }
 
     fn tick(&mut self, env: &mut Env) {
         if self.last.state == PlayState::Ended && self.engine.is_some() {
-            if self.music() {
-                self.next(env);
-            } else if self.next_card.is_some() {
+            if self.next_card.is_some() {
                 self.stop(env);
                 self.up_next_until = Some(Instant::now() + Duration::from_secs(10));
+            } else if self.at + 1 < self.queue.len() {
+                self.next(env);
             } else {
                 self.stop(env);
                 self.done = true;
@@ -647,6 +867,91 @@ impl Page for PlayerPage {
         }
         if self.up_next_until.is_some_and(|until| Instant::now() >= until) {
             self.play_next_episode(env);
+        }
+    }
+}
+
+impl PlayerPage {
+    fn draw_controls(&mut self, ui: &mut Ui, state_now: &PlayState) {
+        ui.gfx.gradient(Rect::new(0.0, 0.0, 1920.0, 220.0), Color(0.0, 0.0, 0.0, 0.7), Color(0.0, 0.0, 0.0, 0.0), true);
+        ui.gfx.gradient(Rect::new(0.0, 640.0, 1920.0, 440.0), Color(0.0, 0.0, 0.0, 0.0), Color(0.0, 0.0, 0.0, 0.85), true);
+        // what's playing, top left
+        ui.gfx.text(Font::Bold, 40.0, PAD, 56.0, &self.title(), TEXT, Some(1400.0));
+        ui.gfx.text(Font::Regular, 26.0, PAD, 110.0, &self.subtitle_line(), MUTED, None);
+        if let Some(stream) = &self.stream {
+            let method = match stream.method {
+                PlayMethod::DirectPlay => t("Direct play"),
+                PlayMethod::DirectStream => t("Direct stream"),
+                PlayMethod::Transcode => t("Transcoded"),
+            };
+            let w = ui.gfx.measure(Font::SemiBold, 18.0, method) + 28.0;
+            let r = Rect::new(1920.0 - PAD - w, 60.0, w, 34.0);
+            ui.gfx.rect(r, 17.0, Color(1.0, 1.0, 1.0, 0.14));
+            ui.gfx.text(Font::SemiBold, 18.0, r.x + 14.0, r.y + 6.0, method, TEXT, None);
+        }
+        // the playhead
+        let (pos, dur) = (self.last.position.as_secs_f64(), self.duration());
+        let bar = Rect::new(BAR_X, BAR_Y, BAR_W, 8.0);
+        ui.hit(Rect::new(bar.x, bar.y - 20.0, bar.w, 48.0), Spot::new(PLAYHEAD_AREA, 0, 0));
+        ui.gfx.rect(bar, 4.0, Color(1.0, 1.0, 1.0, 0.25));
+        let frac = |secs: f64| if dur > 0.0 { (secs / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        ui.gfx.rect(Rect::new(bar.x, bar.y, bar.w * frac(pos), bar.h), 4.0, ACCENT);
+        // where the segments are, marked on the bar
+        for segment in &self.segments {
+            let r = Rect::new(bar.x + bar.w * frac(segment.start_secs), bar.y + 10.0, (bar.w * (frac(segment.end_secs) - frac(segment.start_secs))).max(4.0), 4.0);
+            ui.gfx.rect(r, 2.0, Color(1.0, 1.0, 1.0, 0.35));
+        }
+        let scrubbing = if let Zone::Scrub { to } = self.zone { Some(to) } else { None };
+        let knob_x = bar.x + bar.w * frac(pos);
+        let knob = if scrubbing.is_some() { 14.0 } else { 11.0 };
+        ui.gfx.rect(Rect::new(knob_x - knob, bar.y + 4.0 - knob, knob * 2.0, knob * 2.0), knob, TEXT);
+        if let Some(to) = scrubbing {
+            // where OK would go: a ring on the bar and the time above it
+            let x = bar.x + bar.w * frac(to);
+            ui.gfx.rect(Rect::new(x - 18.0, bar.y + 4.0 - 18.0, 36.0, 36.0), 18.0, TEXT);
+            ui.gfx.rect(Rect::new(x - 13.0, bar.y + 4.0 - 13.0, 26.0, 26.0), 13.0, ACCENT);
+            let label = clock(to);
+            let w = ui.gfx.measure(Font::SemiBold, 26.0, &label) + 32.0;
+            let r = Rect::new((x - w / 2.0).clamp(PAD, 1920.0 - PAD - w), bar.y - 74.0, w, 48.0);
+            ui.gfx.rect(r, 24.0, TEXT);
+            ui.gfx.text(Font::SemiBold, 26.0, r.x + 16.0, r.y + 10.0, &label, BG, None);
+        }
+        ui.gfx.text(Font::Regular, 24.0, bar.x, bar.y + 24.0, &clock(pos), MUTED, None);
+        let left = format!("-{}", clock((dur - pos).max(0.0)));
+        let lw = ui.gfx.measure(Font::Regular, 24.0, &left);
+        ui.gfx.text(Font::Regular, 24.0, bar.x + bar.w - lw, bar.y + 24.0, &left, MUTED, None);
+        let status = match state_now {
+            PlayState::Loading => t("Loading…"),
+            PlayState::Paused => t("Paused"),
+            _ => "",
+        };
+        if !status.is_empty() {
+            ui.text_centered(Font::SemiBold, 26.0, 960.0, bar.y + 22.0, status, TEXT);
+        }
+        // the control row
+        let buttons = self.buttons();
+        let paused = *state_now == PlayState::Paused;
+        let d = 72.0;
+        let gap = 24.0;
+        let total = buttons.len() as f32 * d + (buttons.len() - 1) as f32 * gap;
+        let mut x = 960.0 - total / 2.0;
+        let y = 980.0;
+        for (index, button) in buttons.iter().enumerate() {
+            let focused = self.menu.is_none() && self.zone == Zone::Controls(index);
+            let big = *button == Button::PlayPause;
+            let r = Rect::new(x, y, d, d);
+            let r = if focused { r.scaled(1.12) } else { r };
+            let (fill, ink) = if focused { (TEXT, BG) } else if big { (Color(1.0, 1.0, 1.0, 0.9), BG) } else { (Color(1.0, 1.0, 1.0, 0.14), TEXT) };
+            ui.gfx.rect(r, r.w / 2.0, fill);
+            ui.gfx.icon_centered(button_icon(*button, paused), x + d / 2.0, y + d / 2.0, 30.0, ink);
+            ui.hit(Rect::new(x, y, d, d), Spot::new(BUTTON_AREA, 0, index));
+            if focused {
+                ui.text_centered(Font::SemiBold, 20.0, x + d / 2.0, y - 34.0, button_label(*button), TEXT);
+            }
+            x += d + gap;
+        }
+        if !cfg!(webos) && self.stream.as_ref().is_some_and(|s| s.video) {
+            ui.text_centered(Font::Regular, 22.0, 960.0, 180.0, t("Playing in mpv. Back stops it."), MUTED);
         }
     }
 }
@@ -699,7 +1004,7 @@ mod tests {
         while let Ok(command) = commands.try_recv() {
             sent.push(command);
         }
-        assert!(sent.iter().any(|c| matches!(c, Command::Stream { start: Some(s), .. } if (s - 300.0).abs() < 0.01)), "a new stream from 300 s");
+        assert!(sent.iter().any(|c| matches!(c, Command::Stream { options, .. } if options.start.is_some_and(|s| (s - 300.0).abs() < 0.01))), "a new stream from 300 s");
         assert!(page.stream.is_none());
         assert_eq!(page.start_at, Some(Duration::from_secs(300)));
     }
