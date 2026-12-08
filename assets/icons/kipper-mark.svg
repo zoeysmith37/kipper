@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-  <!-- Kipper "Koi": a play button that's a fish, in Jellyfin's purple to blue -->
+  <!-- Kipper: a play button that's a fish, in Jellyfin's purple to blue -->
   <defs>
     <linearGradient id="jf" x1="30" y1="0" x2="175" y2="0" gradientUnits="userSpaceOnUse">
       <stop offset="0" stop-color="#AA5CC3"/>
@@ -9,8 +9,6 @@
   <g transform="translate(512,512) scale(6.2) translate(-97,-100)">
     <path d="M78,100 L40,72 L50,100 L40,128 Z" fill="url(#jf)" stroke="url(#jf)" stroke-width="10" stroke-linejoin="round"/>
     <polygon points="80,50 80,150 156,100" fill="url(#jf)" stroke="url(#jf)" stroke-width="22" stroke-linejoin="round"/>
-    <path d="M98,56 Q88,100 98,144" fill="none" stroke="#ffffff" stroke-opacity="0.32" stroke-width="7" stroke-linecap="round"/>
-    <path d="M122,70 Q113,100 122,130" fill="none" stroke="#ffffff" stroke-opacity="0.32" stroke-width="7" stroke-linecap="round"/>
-    <circle cx="134" cy="92" r="7" fill="#0b0b0e"/>
+    <circle cx="122" cy="90" r="7.5" fill="#0b0b0e"/>
   </g>
 </svg>

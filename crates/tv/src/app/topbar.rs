@@ -310,9 +310,12 @@ impl TopBar {
         let avatar_focus = focused && self.items[self.focus] == Item::Avatar && self.menu.is_none();
         let name = state.account.as_ref().map(|a| a.user_name.clone()).unwrap_or_default();
         let name_w = ui.gfx.measure(Font::SemiBold, 26.0, &name).min(280.0);
-        let open = if (avatar_focus || self.menu.is_some()) && !name.is_empty() { name_w + 16.0 + 22.0 } else { 0.0 };
-        self.unfurl = approach(self.unfurl, open, ui.dt, 16.0);
         let avatar = Rect::new(1872.0 - TRACK_PAD - AVATAR_D, BAND_Y + TRACK_PAD, AVATAR_D, AVATAR_D);
+        // the name never runs into the tabs: with a full bar it gets what room there is (cut short), or none
+        let room = (avatar.x - TRACK_PAD - (track.x + track.w) - 24.0).max(0.0);
+        let open = if (avatar_focus || self.menu.is_some()) && !name.is_empty() { (name_w + 16.0 + 22.0).min(room) } else { 0.0 };
+        let open = if open < 80.0 { 0.0 } else { open };
+        self.unfurl = approach(self.unfurl, open, ui.dt, 16.0);
         let chip = Rect::new(avatar.x - TRACK_PAD - self.unfurl, BAND_Y, AVATAR_D + 2.0 * TRACK_PAD + self.unfurl, BAND_H);
         material(ui, chip, avatar_focus);
         ui.hit(chip, Spot::new(0, 0, self.items.len() - 1));
@@ -320,7 +323,8 @@ impl TopBar {
             let shown = ((self.unfurl / (name_w + 38.0) - 0.4) / 0.6).clamp(0.0, 1.0);
             ui.gfx.clip(Some(chip));
             let ink = TEXT.alpha(shown);
-            ui.gfx.text(Font::SemiBold, 26.0, avatar.x - 16.0 - name_w, mid - 15.0, &name, ink, Some(280.0));
+            let shown_w = name_w.min(self.unfurl - 38.0).max(0.0);
+            ui.gfx.text(Font::SemiBold, 26.0, avatar.x - 16.0 - shown_w, mid - 15.0, &name, ink, Some(shown_w));
             ui.gfx.clip(None);
         }
         let url = state.account.as_ref().and_then(|a| a.avatar.clone());
@@ -334,8 +338,12 @@ impl TopBar {
         let suffix_w = if suffix.is_empty() { 0.0 } else { ui.gfx.measure(Font::SemiBold, 20.0, suffix) + 6.0 };
         let w = ui.gfx.measure(Font::Regular, 28.0, &clock);
         let x = clock_right - suffix_w - w;
-        ui.gfx.text(Font::Regular, 28.0, x, mid - 17.0, &clock, TEXT, None);
-        if !suffix.is_empty() {
+        // pushed into the tabs by the name: the clock steps aside until it's folded away again
+        let clock_fits = x >= track.x + track.w + 20.0;
+        if clock_fits {
+            ui.gfx.text(Font::Regular, 28.0, x, mid - 17.0, &clock, TEXT, None);
+        }
+        if clock_fits && !suffix.is_empty() {
             ui.gfx.text(Font::SemiBold, 20.0, x + w + 6.0, mid - 10.0, suffix, TEXT, None);
         }
 

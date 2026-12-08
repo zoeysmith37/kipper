@@ -114,6 +114,11 @@ pub trait Page {
     fn shown(&mut self, _env: &mut Env) {}
     /// The settings changed.
     fn settings_changed(&mut self, _env: &mut Env) {}
+
+    /// A page there's only ever one of on top (Now Playing): opening it again from the bar just goes back to it.
+    fn single(&self) -> Option<&'static str> {
+        None
+    }
     /// Asked each frame while the top bar has the focus: the page wants it (its content just arrived).
     fn take_focus(&mut self) -> bool {
         false
@@ -445,6 +450,9 @@ impl KipperApp {
             Nav::Push(mut page) => {
                 if let Screen::Main(main) = &mut self.screen {
                     main.in_bar = false;
+                }
+                if page.single().is_some() && self.stack.last().and_then(|top| top.single()) == page.single() {
+                    return;
                 }
                 page.shown(&mut Env { worker: &self.worker, state: &mut self.state });
                 self.stack.push(page);

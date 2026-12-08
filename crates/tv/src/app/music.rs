@@ -364,6 +364,14 @@ impl NowPlayingPage {
 }
 
 impl Page for NowPlayingPage {
+    fn wants_bar(&self) -> bool {
+        true
+    }
+
+    fn single(&self) -> Option<&'static str> {
+        Some("now-playing")
+    }
+
     fn event(&mut self, event: &Event, _env: &mut Env) {
         if let Event::Playlists { key, cards } = event
             && *key == self.playlists_key
@@ -382,6 +390,7 @@ impl Page for NowPlayingPage {
         let Some(now) = env.state.music.clone() else { return Nav::Back };
         match (self.zone, key) {
             (_, Key::Back) => return Nav::Back,
+            (Zone::Controls, Key::Up) => return Nav::Bar,
             (Zone::Controls, Key::Left) => self.control = self.control.saturating_sub(1),
             (Zone::Controls, Key::Right) => self.control = (self.control + 1).min(CONTROLS.len() - 1),
             (Zone::Controls, Key::Down) if self.panel == Panel::Queue => {
