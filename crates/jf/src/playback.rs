@@ -89,6 +89,66 @@ pub struct StreamOptions {
     pub max_bitrate: Option<u64>,
 }
 
+/// A chapter of a file, as the server lists it.
+#[derive(Deserialize, Default, Clone, Debug)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Chapter {
+    pub start_position_ticks: i64,
+    pub name: Option<String>,
+}
+
+/// One media segment from the server, whichever way its type is written (Jellyfin sends the name; some providers
+/// and versions the number).
+fn segment_of(value: &serde_json::Value) -> Option<Segment> {
+    let kind = match value.get("Type")? {
+        serde_json::Value::String(name) => name.clone(),
+        serde_json::Value::Number(n) => match n.as_u64()? {
+            1 => "Commercial",
+            2 => "Preview",
+            3 => "Recap",
+            4 => "Outro",
+            5 => "Intro",
+            _ => "Unknown",
+        }
+        .to_string(),
+        _ => return None,
+    };
+    let start = value.get("StartTicks")?.as_f64()?;
+    let end = value.get("EndTicks")?.as_f64()?;
+    (end > start).then(|| Segment { kind, start_secs: start / TICKS, end_secs: end / TICKS })
+}
+
+/// What the chapter names say is skippable: an opening, a recap, the credits, a preview of the next one. Each runs
+/// to the next chapter (the last to the end).
+pub fn chapter_segments(chapters: &[Chapter], duration_secs: f64) -> Vec<Segment> {
+    let kind_of = |name: &str| -> Option<&'static str> {
+        let name = name.trim().to_lowercase();
+        let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        let has = |w: &str| words.contains(&w);
+        if has("op") || has("opening") || has("intro") || has("introduction") || name.contains("opening") {
+            Some("Intro")
+        } else if has("ed") || has("ending") || has("credits") || has("outro") || name.contains("ending") {
+            Some("Outro")
+        } else if has("recap") || has("previously") {
+            Some("Recap")
+        } else if has("preview") || name.contains("next episode") || name.contains("next time") {
+            Some("Preview")
+        } else {
+            None
+        }
+    };
+    let mut out = Vec::new();
+    for (i, chapter) in chapters.iter().enumerate() {
+        let Some(kind) = chapter.name.as_deref().and_then(kind_of) else { continue };
+        let start = chapter.start_position_ticks as f64 / TICKS;
+        let end = chapters.get(i + 1).map_or(duration_secs, |next| next.start_position_ticks as f64 / TICKS);
+        if end > start + 1.0 {
+            out.push(Segment { kind: kind.into(), start_secs: start, end_secs: end });
+        }
+    }
+    out
+}
+
 /// A part of an item: "Intro", "Recap", "Outro" (credits), "Preview", "Commercial".
 #[derive(Clone, Debug, PartialEq)]
 pub struct Segment {
@@ -419,27 +479,32 @@ impl Client {
 
     /// The parts of an item the server knows (intro, recap, credits…), from `/MediaSegments` (10.10 and later; the
     /// intro-skipper plugin fills it too). Older servers have none.
+    /// The skippable parts of an item: its media segments (from the server's segment providers), else what the
+    /// file's chapter names say ("Opening", "ED", "Credits"…).
     pub async fn segments(&self, item_id: &str) -> Vec<Segment> {
         #[derive(Deserialize, Default)]
         #[serde(rename_all = "PascalCase", default)]
-        struct Wire {
-            #[serde(rename = "Type")]
-            kind: String,
-            start_ticks: i64,
-            end_ticks: i64,
+        struct Reply {
+            items: Vec<serde_json::Value>,
+        }
+        let reply: Result<Reply> = self.get(&format!("/MediaSegments/{item_id}"), &[]).await;
+        if let Err(error) = &reply {
+            eprintln!("kipper: media segments for {item_id}: {error:#}");
+        }
+        let segments: Vec<Segment> = reply.unwrap_or_default().items.iter().filter_map(segment_of).collect();
+        if !segments.is_empty() {
+            return segments;
         }
         #[derive(Deserialize, Default)]
         #[serde(rename_all = "PascalCase", default)]
-        struct Reply {
-            items: Vec<Wire>,
+        struct WithChapters {
+            chapters: Vec<Chapter>,
+            run_time_ticks: Option<i64>,
         }
-        let reply: Reply = self.get(&format!("/MediaSegments/{item_id}"), &[]).await.unwrap_or_default();
-        reply
-            .items
-            .into_iter()
-            .filter(|s| s.end_ticks > s.start_ticks)
-            .map(|s| Segment { kind: s.kind, start_secs: s.start_ticks as f64 / TICKS, end_secs: s.end_ticks as f64 / TICKS })
-            .collect()
+        let Ok(user_id) = self.user_id() else { return Vec::new() };
+        let params = [("userId", user_id.to_string()), ("fields", "Chapters".to_string())];
+        let item: WithChapters = self.get(&format!("/Items/{item_id}"), &params).await.unwrap_or_default();
+        chapter_segments(&item.chapters, item.run_time_ticks.unwrap_or(0) as f64 / TICKS)
     }
 
     /// The episode after `item_id` in its series (across seasons), if there's one.
@@ -545,4 +610,22 @@ mod tests {
         assert_eq!(profile["TranscodingProfiles"][0]["Protocol"], "hls");
         assert!(!profile["DirectPlayProfiles"][0]["AudioCodec"].as_str().unwrap().contains("dts"), "the B3 has no DTS");
     }
+
+    #[test]
+    fn segments_are_read_with_their_type_as_a_name_or_a_number() {
+        let named = serde_json::json!({"Type": "Intro", "StartTicks": 600_000_000i64, "EndTicks": 1_500_000_000i64});
+        let numbered = serde_json::json!({"Type": 4, "StartTicks": 13_000_000_000i64, "EndTicks": 14_000_000_000i64});
+        assert_eq!(segment_of(&named).map(|s| (s.kind, s.start_secs, s.end_secs)), Some(("Intro".into(), 60.0, 150.0)));
+        assert_eq!(segment_of(&numbered).map(|s| s.kind), Some("Outro".into()));
+    }
+
+    #[test]
+    fn chapter_names_mark_openings_and_credits() {
+        let ch = |secs: i64, name: &str| Chapter { start_position_ticks: secs * 10_000_000, name: Some(name.into()) };
+        let chapters = [ch(0, "Prologue"), ch(90, "Opening"), ch(180, "Part A"), ch(1200, "ED"), ch(1290, "Preview")];
+        let found: Vec<(String, f64, f64)> = chapter_segments(&chapters, 1320.0).into_iter().map(|s| (s.kind, s.start_secs, s.end_secs)).collect();
+        assert_eq!(found, vec![("Intro".into(), 90.0, 180.0), ("Outro".into(), 1200.0, 1290.0), ("Preview".into(), 1290.0, 1320.0)]);
+        assert!(chapter_segments(&[ch(0, "Chapter 1"), ch(300, "Chapter 2")], 600.0).is_empty(), "plain chapters skip nothing");
+    }
 }
+

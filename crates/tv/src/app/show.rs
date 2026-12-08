@@ -663,6 +663,8 @@ impl Page for ShowPage {
             size: HeroSize::Detail,
             lines: 3,
             width: 980.0,
+            // the genres and the actions keep their place under it, however long the description
+            max_bottom: SHELF_TOP - 64.0 - 24.0 - 52.0 - if hero_card.genres.is_empty() { 0.0 } else { 6.0 },
         };
         let bottom = ui.hero(PAD, TOP, &hero, 1.0);
         if !hero_card.genres.is_empty() {

@@ -203,6 +203,10 @@ fn as_ass(url: &str) -> String {
     if query.is_empty() { path } else { format!("{path}?{query}") }
 }
 
+/// How long after a seek a failure is taken as the TV refusing it (a large file over the network can take a
+/// while to give up).
+const SEEK_PROBATION: Duration = Duration::from_secs(30);
+
 /// How long an ended episode waits to hear whether there's one after it.
 const NEXT_WAIT: Duration = Duration::from_secs(15);
 
@@ -405,6 +409,19 @@ impl PlayerPage {
             self.seek_retry = Some((Instant::now(), to));
             self.last.position = to;
         }
+    }
+
+    /// Where to go on from, server-side, when the engine fails at `position`: only for a file the TV was playing
+    /// itself, once (server-side is the last resort). A seek asked for in the last half a minute is where the
+    /// person wanted to be.
+    fn fallback_from(&self, position: Duration) -> Option<Duration> {
+        if self.server_side || self.transcoded() || self.stream.is_none() {
+            return None;
+        }
+        Some(match self.seek_retry {
+            Some((at, to)) if at.elapsed() < SEEK_PROBATION => to,
+            _ => position,
+        })
     }
 
     /// Opens the engine once the stream is known (and on the TV, once the video window has an id).
@@ -788,7 +805,10 @@ impl Page for PlayerPage {
                     }
                 }
             }
-            Event::Segments { key, segments } if *key == self.key => self.segments = segments.clone(),
+            Event::Segments { key, segments } if *key == self.key => {
+                eprintln!("player: {} skippable part(s): {:?}", segments.len(), segments.iter().map(|s| s.kind.as_str()).collect::<Vec<_>>());
+                self.segments = segments.clone();
+            }
             Event::NextEpisode { key, card } if *key == self.key => {
                 self.next_card = card.as_deref().cloned();
                 self.next_asked = None;
@@ -918,18 +938,21 @@ impl Page for PlayerPage {
         if let Some(engine) = self.engine.as_mut() {
             let mut status = engine.status();
             status.position += Duration::from_secs_f64(self.stream.as_ref().map_or(0.0, |s| s.offset_secs));
-            match (&status.state, self.seek_retry) {
-                // the TV refused a seek in this file: the server streams it from there instead
-                (PlayState::Failed(message), Some((at, to))) if at.elapsed() < Duration::from_secs(10) && !self.server_side => {
-                    eprintln!("player: the TV couldn't seek ({message}); the server streams it from {to:?}");
-                    self.server_side = true;
-                    self.restart(to, ui.worker);
-                    return;
+            if let PlayState::Failed(message) = &status.state {
+                let message = message.clone();
+                match self.fallback_from(status.position) {
+                    Some(at) => {
+                        // the TV gave up on the file (a refused seek, often long after it was asked for, or a part it
+                        // can't decode): the server streams it from there instead
+                        eprintln!("player: the TV couldn't go on ({message}); the server streams it from {at:?}");
+                        self.server_side = true;
+                        self.restart(at, ui.worker);
+                        return;
+                    }
+                    None => self.error = Some(Text::Plain(message)),
                 }
-                (PlayState::Failed(message), _) => self.error = Some(Text::Plain(message.clone())),
-                _ => {}
             }
-            if self.seek_retry.is_some_and(|(at, _)| at.elapsed() >= Duration::from_secs(10)) {
+            if self.seek_retry.is_some_and(|(at, _)| at.elapsed() >= SEEK_PROBATION) {
                 self.seek_retry = None;
             }
             self.last = status;
@@ -1343,5 +1366,23 @@ mod tests {
         page.event(&Event::NextEpisode { key, card: Some(Box::new(next)) }, &mut env);
         page.tick(&mut env);
         assert!(page.up_next_until.is_some(), "Up next counts down");
+    }
+
+    #[test]
+    fn a_direct_play_the_tv_gives_up_on_goes_server_side_from_the_seek() {
+        let mut page = PlayerPage::new(vec![Card { id: "e1".into(), kind: Kind::Episode, ..Default::default() }], 0);
+        page.stream = Some(stream(PlayMethod::DirectPlay));
+        // refused 20 s after the seek (past the old 10 s window)
+        page.seek_retry = Some((Instant::now() - Duration::from_secs(20), Duration::from_secs(600)));
+        assert_eq!(page.fallback_from(Duration::from_secs(5)), Some(Duration::from_secs(600)));
+        // a failure with no seek: from where it stopped
+        page.seek_retry = None;
+        assert_eq!(page.fallback_from(Duration::from_secs(42)), Some(Duration::from_secs(42)));
+        // once server-side, an error is an error
+        page.server_side = true;
+        assert_eq!(page.fallback_from(Duration::from_secs(42)), None);
+        page.server_side = false;
+        page.stream = Some(stream(PlayMethod::Transcode));
+        assert_eq!(page.fallback_from(Duration::from_secs(42)), None, "a transcode is server-side already");
     }
 }

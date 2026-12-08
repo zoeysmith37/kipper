@@ -242,6 +242,7 @@ impl Feed {
                     size: HeroSize::Home,
                     lines: 3,
                     width: 940.0,
+                    max_bottom: f32::MAX,
                 };
                 let bottom = ui.hero(PAD, self.hero_top, &view, 1.0);
                 ui.resume_line(card, PAD, bottom + 22.0, 220.0, 1.0);

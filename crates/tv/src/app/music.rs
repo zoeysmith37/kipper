@@ -482,10 +482,11 @@ impl Page for NowPlayingPage {
         ui.picture_blurred(card.backdrop.as_deref().or(card.poster.as_deref()), card.blur.as_deref(), Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, 0.5, 1280);
         ui.gfx.gradient(Rect::new(0.0, 0.0, 1920.0, 1080.0), Color(0.043, 0.043, 0.055, 0.75), Color(0.043, 0.043, 0.055, 0.96), false);
         // left: cover and the song
-        let cover = Rect::new(PAD + 40.0, 120.0, 560.0, 560.0);
+        // clear of the top bar (it ends at 116)
+        let cover = Rect::new(PAD + 40.0, 168.0, 520.0, 520.0);
         ui.picture_blurred(card.poster.as_deref(), card.blur.as_deref(), cover, RADIUS, 1.0, 640);
         let x = cover.x;
-        ui.gfx.text(Font::SemiBold, 20.0, x, 712.0, &t("NOW PLAYING").to_string(), ACCENT, None);
+        ui.gfx.text(Font::SemiBold, 20.0, x, 716.0, &t("NOW PLAYING").to_string(), ACCENT, None);
         ui.gfx.text(Font::Bold, 44.0, x, 744.0, &card.title, TEXT, Some(cover.w));
         let artist = now.failed.clone().unwrap_or_else(|| card.artist.clone().unwrap_or_default());
         ui.gfx.text(Font::Regular, 26.0, x, 804.0, &artist, MUTED, Some(cover.w));
@@ -516,7 +517,7 @@ impl Page for NowPlayingPage {
             cx += 84.0;
         }
         // right: the queue or the lyrics
-        let panel = Rect::new(760.0, 120.0, 1920.0 - 760.0 - PAD - 40.0, 920.0);
+        let panel = Rect::new(760.0, 168.0, 1920.0 - 760.0 - PAD - 40.0, 872.0);
         let title = match self.panel {
             Panel::Queue => t("Queue"),
             Panel::Lyrics => t("Lyrics"),

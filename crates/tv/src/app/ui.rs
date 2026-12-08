@@ -439,6 +439,8 @@ pub struct HeroView<'a> {
     pub size: HeroSize,
     pub lines: usize,
     pub width: f32,
+    /// the description stops short of this (fewer lines), so what comes under the hero has its room
+    pub max_bottom: f32,
 }
 
 impl Ui<'_> {
@@ -518,8 +520,12 @@ impl Ui<'_> {
         if !card.description.is_empty() && lines > 0 {
             let (size, line_h) = if compact { (22.0, 31.0) } else { (25.0, 36.0) };
             y += if compact { 14.0 } else { 20.0 };
-            let text = card.description.replace('\n', " ");
-            y += self.gfx.paragraph(Font::Regular, size, x, y, &text, MUTED.alpha(alpha), view.width, lines, line_h);
+            let room = ((view.max_bottom - y) / line_h).floor().max(0.0) as usize;
+            let lines = lines.min(room);
+            if lines > 0 {
+                let text = card.description.replace('\n', " ");
+                y += self.gfx.paragraph(Font::Regular, size, x, y, &text, MUTED.alpha(alpha), view.width, lines, line_h);
+            }
         }
         y
     }
