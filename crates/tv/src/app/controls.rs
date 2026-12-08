@@ -92,6 +92,37 @@ impl Dropdown {
     }
 
     /// The open list, drawn last so it covers what's under it.
+    /// The open list beside the control (to its right), from `y` down as far as the screen allows; a list taller
+    /// than that shows a window of it that follows the focus.
+    pub fn draw_list_beside(&self, ui: &mut Ui, x: f32, y: f32, which: usize) {
+        let Some(focus) = self.open else { return };
+        let row_h: f32 = 60.0;
+        let (top_limit, bottom_limit): (f32, f32) = (130.0, 1050.0);
+        let fits = (((bottom_limit - top_limit - 24.0) / row_h).floor() as usize).max(1);
+        let shown = self.options.len().min(fits);
+        let first = focus.saturating_sub(shown.saturating_sub(1)).min(self.options.len() - shown);
+        let h = 24.0 + shown as f32 * row_h;
+        let panel = Rect::new(x, y.min(bottom_limit - h).max(top_limit), 420.0, h);
+        ui.hit_as(panel, Spot::new(OPTION_AREA, which, usize::MAX), pointer::Act::Nothing);
+        ui.gfx.rect(panel.inset(-1.0), 25.0, Color(1.0, 1.0, 1.0, 0.10));
+        ui.gfx.rect(panel, 24.0, Color(0.141, 0.141, 0.165, 0.98));
+        for (row, index) in (first..first + shown).enumerate() {
+            let option = &self.options[index];
+            let r = Rect::new(panel.x + 12.0, panel.y + 12.0 + row as f32 * row_h, panel.w - 24.0, row_h - 4.0);
+            ui.hit(r, Spot::new(OPTION_AREA, which, index));
+            let focused = index == focus;
+            if focused {
+                ui.gfx.rect(r, 14.0, TEXT);
+            }
+            let ink = if focused { BG } else { TEXT };
+            ui.gfx.text(Font::Regular, 27.0, r.x + 18.0, r.y + 12.0, &option.get(), ink, Some(r.w - 70.0));
+            if index == self.selected {
+                ui.gfx.icon(Icon::Check, r.x + r.w - 44.0, r.y + 16.0, 24.0, ink);
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn draw_list(&self, ui: &mut Ui, x: f32, y: f32, which: usize) {
         let Some(focus) = self.open else { return };
         let row_h = 60.0;
@@ -257,6 +288,7 @@ pub struct PillRow {
     pub labels: Vec<Text>,
     pub selected: usize,
     pub focus: usize,
+    #[allow(dead_code)]
     scroll: f32,
 }
 
@@ -265,6 +297,7 @@ impl PillRow {
         PillRow { labels, selected: 0, focus: 0, scroll: 0.0 }
     }
 
+    #[allow(dead_code)]
     pub fn draw(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32, focused: bool) {
         let h = 48.0;
         let labels: Vec<_> = self.labels.iter().map(Text::get).collect();

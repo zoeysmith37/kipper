@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use kipper_jf::api::{Browse, Sort};
 use kipper_jf::model::{Card, Kind};
 
-use crate::gfx::{Color, Font, Rect};
+use crate::gfx::{Color, Font, Rect, Icon};
 use crate::platform::Key;
 
 use super::controls::{DROPDOWN_AREA, DropNav, Dropdown, FIELD_AREA, FieldNav, OPTION_AREA, PILL_AREA, PillRow, SearchField};
@@ -23,9 +23,16 @@ use super::{Env, Nav, Page, State};
 
 /// Cards asked for at once.
 pub const PAGE: usize = 50;
-const COLS: usize = 7;
+const COLS: usize = 6;
 const GAP: f32 = 32.0;
-const ART_W: f32 = (1920.0 - 2.0 * PAD - (COLS as f32 - 1.0) * GAP) / COLS as f32;
+/// The side bar: the page's title, its filters and its sort, always a Left away from the grid.
+pub const SIDE_W: f32 = 340.0;
+/// Where the grid starts, right of the side bar.
+const GRID_X: f32 = PAD + SIDE_W + 36.0;
+const ART_W: f32 = (1920.0 - GRID_X - PAD - (COLS as f32 - 1.0) * GAP) / COLS as f32;
+/// The side bar's controls: their height and the space between them.
+const SIDE_ROW: f32 = 56.0;
+const SIDE_GAP: f32 = 12.0;
 /// Room under the art for the title and its line.
 const TEXT_H: f32 = 84.0;
 
@@ -57,6 +64,8 @@ pub enum GridNav {
     Stay,
     /// Up from the first row
     Up,
+    /// Left from the first column: to the side bar
+    Left,
     Open(Card),
 }
 
@@ -184,6 +193,7 @@ impl CardGrid {
         }
         match key {
             Key::Left if self.focus % COLS > 0 => self.focus -= 1,
+            Key::Left => return GridNav::Left,
             Key::Right if self.focus % COLS < COLS - 1 && self.focus + 1 < len => self.focus += 1,
             Key::Up => {
                 if self.focus < COLS {
@@ -211,7 +221,7 @@ impl CardGrid {
     /// Draws the grid between `top` and `bottom`, with soft edges.
     pub fn draw(&mut self, ui: &mut Ui, top: f32, bottom: f32, focused: bool) {
         let cell_h = self.shape.cell_h();
-        let x_of = |col: usize| PAD + col as f32 * (ART_W + GAP);
+        let x_of = |col: usize| GRID_X + col as f32 * (ART_W + GAP);
         if self.total.is_none() {
             self.ask(ui.worker, 0);
             for row in 0..2 {
@@ -235,7 +245,7 @@ impl CardGrid {
         let target = focus_row.saturating_sub(visible_rows.saturating_sub(1)) as f32 * cell_h;
         self.scroll = approach(self.scroll, pointer::follow(self.scroll, target), ui.dt, 14.0);
         let first_row = (self.scroll / cell_h).floor() as usize;
-        ui.gfx.clip(Some(Rect::new(0.0, top, 1920.0, height)));
+        ui.gfx.clip(Some(Rect::new(GRID_X - 24.0, top, 1920.0 - GRID_X + 24.0, height)));
         for row in first_row..=(first_row + visible_rows + 1) {
             for col in 0..COLS {
                 let index = row * COLS + col;
@@ -268,8 +278,8 @@ impl CardGrid {
             }
         }
         ui.gfx.clip(None);
-        ui.gfx.gradient(Rect::new(0.0, top, 1920.0, 24.0), BG, BG.alpha(0.0), true);
-        ui.gfx.gradient(Rect::new(0.0, bottom - 32.0, 1920.0, 32.0), BG.alpha(0.0), BG, true);
+        ui.gfx.gradient(Rect::new(GRID_X - 24.0, top, 1920.0 - GRID_X + 24.0, 24.0), BG, BG.alpha(0.0), true);
+        ui.gfx.gradient(Rect::new(GRID_X - 24.0, bottom - 32.0, 1920.0 - GRID_X + 24.0, 32.0), BG.alpha(0.0), BG, true);
     }
 }
 
@@ -328,6 +338,8 @@ pub struct GridPage {
     started: bool,
     /// focus moves into the grid once the first page arrives
     grab: bool,
+    /// the side bar's place the focus left it from, to go back to
+    side_return: usize,
 }
 
 const SORTS: [(Text, Sort); 4] = [
@@ -368,6 +380,7 @@ impl GridPage {
         let mut page = GridPage {
             kind,
             zone: Zone::Grid,
+            side_return: 0,
             grid: CardGrid::new(Query::Browse(Browse::default()), Shape::Poster),
             field: SearchField::new(900.0),
             sort: Dropdown::new(SORTS.iter().map(|(name, _)| name.clone()).collect(), 0, 300.0),
@@ -524,6 +537,23 @@ impl GridPage {
         [&mut self.sort, &mut self.library, &mut self.genre, &mut self.jump].into_iter().find(|d| d.open.is_some())
     }
 
+    /// Up and Down along the side bar (Up from the top to the bar), Right to the grid.
+    fn key_side(&mut self, key: Key, place: usize) -> Nav {
+        let len = self.side_len();
+        match key {
+            Key::Up if place == 0 => return Nav::Bar,
+            Key::Up => self.zone = self.side_zone(place - 1),
+            Key::Down if place + 1 < len => self.zone = self.side_zone(place + 1),
+            Key::Down | Key::Right => {
+                self.side_return = place;
+                self.zone = Zone::Grid;
+            }
+            Key::Back => return Nav::Back,
+            _ => {}
+        }
+        Nav::Stay
+    }
+
     fn title(&self) -> String {
         match &self.kind {
             Kind2::Catalog { types: "Movie", .. } => t("Films").into(),
@@ -537,8 +567,26 @@ impl GridPage {
     }
 
     fn grid_top(&self) -> f32 {
-        if self.has_pills() { 296.0 } else { 226.0 }
+        // the controls are on the side: the grid has the page's whole height under the bar
+        130.0
     }
+
+    /// The side bar's places, top to bottom: the header's items, then the pills.
+    fn side_len(&self) -> usize {
+        self.header_len() + if self.has_pills() { self.pills.labels.len() } else { 0 }
+    }
+
+    /// The zone at a place in the side bar.
+    fn side_zone(&mut self, place: usize) -> Zone {
+        let header = self.header_len();
+        if place < header {
+            Zone::Header(place)
+        } else {
+            self.pills.focus = (place - header).min(self.pills.labels.len().saturating_sub(1));
+            Zone::Pills
+        }
+    }
+
 
     /// Searching an empty field shows nothing: a hint instead of the whole library.
     fn waiting_for_search(&self) -> bool {
@@ -695,44 +743,21 @@ impl Page for GridPage {
                     }
                     return Nav::Stay;
                 }
-                match key {
-                    Key::Left => self.zone = Zone::Header(i.saturating_sub(1)),
-                    Key::Right => self.zone = Zone::Header((i + 1).min(self.header_len() - 1)),
-                    Key::Up => return Nav::Bar,
-                    Key::Down => {
-                        self.zone = if self.has_pills() {
-                            self.pills.focus = self.pills.selected;
-                            Zone::Pills
-                        } else {
-                            Zone::Grid
-                        };
-                    }
-                    Key::Back => return Nav::Back,
-                    _ => {}
-                }
+                return self.key_side(key, i);
             }
-            Zone::Pills => match key {
-                Key::Left => self.pills.focus = self.pills.focus.saturating_sub(1),
-                Key::Right => self.pills.focus = (self.pills.focus + 1).min(self.pills.labels.len() - 1),
-                Key::Ok => {
+            Zone::Pills => {
+                if key == Key::Ok {
                     self.pills.selected = self.pills.focus;
                     self.refresh();
+                    return Nav::Stay;
                 }
-                Key::Up => self.zone = Zone::Header(0),
-                Key::Down => self.zone = Zone::Grid,
-                Key::Back => return Nav::Back,
-                _ => {}
-            },
+                return self.key_side(key, self.header_len() + self.pills.focus);
+            }
             Zone::Grid if key == Key::Down && self.grid.len() > 0 && self.grid.focus / COLS == (self.grid.len() - 1) / COLS => return Nav::Below,
             Zone::Grid => match self.grid.key(key) {
-                GridNav::Up => {
-                    self.zone = if self.has_pills() {
-                        self.pills.focus = self.pills.selected;
-                        Zone::Pills
-                    } else {
-                        Zone::Header(0)
-                    };
-                }
+                // the side bar is a Left away from anywhere in the grid's first column, however far down
+                GridNav::Left => self.zone = self.side_zone(self.side_return.min(self.side_len().saturating_sub(1))),
+                GridNav::Up => return Nav::Bar,
                 GridNav::Open(card) => return Nav::Open(card),
                 GridNav::Stay => {
                     if key == Key::Back {
@@ -781,19 +806,22 @@ impl Page for GridPage {
                 ui.gfx.gradient(Rect::new(0.0, 200.0, 1920.0, 320.0), Color(BG.0, BG.1, BG.2, 0.0), BG, true);
             }
         }
-        // every grid sits under the top bar, a library opened from a row too
-        let header_y = 136.0;
+        // the side bar: title and count, then the controls, one under the other
+        let x = PAD;
+        let mut y = 136.0;
         let focus = |zone| focused && self.zone == zone;
-        let mut lists: Vec<(&Dropdown, f32, usize)> = Vec::new();
+        let mut lists: Vec<(HeaderItem, f32, usize)> = Vec::new();
         if self.kind == Kind2::Search {
-            self.field.draw(ui, PAD, header_y, focus(Zone::Header(0)));
+            self.field.width = SIDE_W;
+            self.field.draw(ui, x, y, focus(Zone::Header(0)));
+            y += 64.0 + 16.0;
             if self.grid.arrived && !self.waiting_for_search() {
                 let count = tr!("{} results", self.grid.len());
-                ui.gfx.text(Font::Regular, 26.0, PAD + 900.0 + 28.0, header_y + 17.0, &count, MUTED, None);
+                ui.gfx.text(Font::Regular, 24.0, x + 4.0, y, &count, MUTED, Some(SIDE_W));
             }
         } else {
             let title = self.title();
-            let w = ui.gfx.text(Font::Bold, 52.0, PAD, header_y - 2.0, &title, TEXT, Some(560.0));
+            y += ui.gfx.paragraph(Font::Bold, 44.0, x, y - 2.0, &title, TEXT, SIDE_W, 2, 52.0) + 4.0;
             // "Anime · 214 titles · 31 unwatched"
             let mut summary = Vec::new();
             if let Some(library) = self.library.selected.checked_sub(1).and_then(|i| self.libraries.get(i)) {
@@ -805,28 +833,16 @@ impl Page for GridPage {
             if let Some(count) = self.unwatched_count.filter(|_| matches!(self.kind, Kind2::Catalog { .. })) {
                 summary.push(tr!("{} unwatched", count));
             }
-            ui.gfx.text(Font::Regular, 24.0, PAD + w + 22.0, header_y + 22.0, &summary.join(" · "), MUTED, Some(1920.0 - PAD - (PAD + w + 22.0) - 1150.0));
-            // the controls on the right, laid out from the right edge
+            if !summary.is_empty() {
+                y += ui.gfx.paragraph(Font::Regular, 22.0, x, y, &summary.join(" · "), MUTED, SIDE_W, 2, 30.0);
+            }
+            y += 24.0;
             let items = self.header_items();
-            let width = |page: &GridPage, item: HeaderItem| match item {
-                HeaderItem::Library => page.library.width,
-                HeaderItem::Sort => page.sort.width,
-                HeaderItem::Genre => page.genre.width,
-                HeaderItem::Jump => page.jump.width,
-                HeaderItem::Unwatched => 200.0,
-                HeaderItem::PlayAll => 190.0,
-                HeaderItem::Shuffle => 170.0,
-                HeaderItem::Mix => 210.0,
-                HeaderItem::Field => 0.0,
-            };
-            let total: f32 = items.iter().map(|i| width(self, *i)).sum::<f32>() + 12.0 * (items.len().saturating_sub(1)) as f32;
-            let mut x = 1920.0 - PAD - total;
             for (index, item) in items.iter().enumerate() {
-                let w = width(self, *item);
                 let focus = focus(Zone::Header(index));
+                let r = Rect::new(x, y, SIDE_W, SIDE_ROW);
                 match item {
                     HeaderItem::Unwatched => {
-                        let r = Rect::new(x, header_y, w, 56.0);
                         ui.hit(r, Spot::new(DROPDOWN_AREA, index, 0));
                         let (fill, ink) = if focus { (TEXT, BG) } else if self.unwatched { (Color(0.0, 0.0, 0.0, 0.0), ACCENT) } else { (Color::rgb(0x2c2c31), TEXT) };
                         if self.unwatched && !focus {
@@ -835,54 +851,75 @@ impl Page for GridPage {
                         } else {
                             ui.gfx.rect(r, 28.0, fill);
                         }
-                        let label = t("Unwatched");
-                        let lw = ui.gfx.measure(Font::SemiBold, 26.0, label);
-                        ui.gfx.text(Font::SemiBold, 26.0, r.x + (w - lw) / 2.0, r.y + 14.0, label, ink, None);
+                        ui.gfx.icon(if self.unwatched { Icon::CheckCircle } else { Icon::Check }, r.x + 22.0, r.y + 15.0, 26.0, ink);
+                        ui.gfx.text(Font::SemiBold, 26.0, r.x + 62.0, r.y + 14.0, t("Unwatched"), ink, Some(SIDE_W - 80.0));
                     }
                     HeaderItem::Field => {}
                     HeaderItem::PlayAll | HeaderItem::Shuffle | HeaderItem::Mix => {
-                        let r = Rect::new(x, header_y, w, 56.0);
                         ui.hit(r, Spot::new(DROPDOWN_AREA, index, 0));
                         let primary = *item == HeaderItem::PlayAll;
                         let (fill, ink) = if focus || primary { (TEXT, BG) } else { (Color::rgb(0x2c2c31), TEXT) };
                         ui.gfx.rect(r, 28.0, fill);
                         if focus && primary {
-                            ui.gfx.rect(r.inset(-4.0), 32.0, Color(1.0, 1.0, 1.0, 0.0));
+                            ui.gfx.ring(r.inset(-5.0), 33.0, 3.0, TEXT);
                         }
-                        let label = match item {
-                            HeaderItem::PlayAll => t("Play all"),
-                            HeaderItem::Shuffle => t("Shuffle"),
-                            _ => t("Instant mix"),
+                        let (icon, label) = match item {
+                            HeaderItem::PlayAll => (Icon::Play, t("Play all")),
+                            HeaderItem::Shuffle => (Icon::Rows, t("Shuffle")),
+                            _ => (Icon::Sparkles, t("Instant mix")),
                         };
-                        let lw = ui.gfx.measure(Font::SemiBold, 26.0, label);
-                        ui.gfx.text(Font::SemiBold, 26.0, r.x + (w - lw) / 2.0, r.y + 14.0, label, ink, None);
+                        ui.gfx.icon(icon, r.x + 22.0, r.y + 15.0, 26.0, ink);
+                        ui.gfx.text(Font::SemiBold, 26.0, r.x + 62.0, r.y + 14.0, label, ink, Some(SIDE_W - 80.0));
                     }
                     other => {
                         let dropdown = match other {
-                            HeaderItem::Library => &self.library,
-                            HeaderItem::Genre => &self.genre,
-                            HeaderItem::Jump => &self.jump,
-                            _ => &self.sort,
+                            HeaderItem::Library => &mut self.library,
+                            HeaderItem::Genre => &mut self.genre,
+                            HeaderItem::Jump => &mut self.jump,
+                            _ => &mut self.sort,
                         };
-                        dropdown.draw(ui, x, header_y, focus, index);
-                        lists.push((dropdown, x, index));
+                        dropdown.width = SIDE_W;
+                        dropdown.draw(ui, x, y, focus, index);
+                        lists.push((*other, y, index));
                     }
                 }
-                x += w + 12.0;
+                y += SIDE_ROW + SIDE_GAP;
             }
         }
         if self.has_pills() {
-            self.pills.draw(ui, PAD, header_y + 90.0, 1824.0, focus(Zone::Pills));
+            // what the page shows (albums, artists, playlists…), as a list
+            y += 18.0;
+            for (index, label) in self.pills.labels.iter().enumerate() {
+                let r = Rect::new(x, y, SIDE_W, 52.0);
+                ui.hit(r, Spot::new(PILL_AREA, 0, index));
+                let is_focus = focus(Zone::Pills) && self.pills.focus == index;
+                let selected = self.pills.selected == index;
+                if is_focus {
+                    ui.gfx.rect(r, 26.0, TEXT);
+                } else if selected {
+                    ui.gfx.rect(r, 26.0, Color(1.0, 1.0, 1.0, 0.12));
+                }
+                let ink = if is_focus { BG } else if selected { TEXT } else { MUTED };
+                ui.gfx.text(if selected { Font::SemiBold } else { Font::Regular }, 25.0, r.x + 22.0, r.y + 13.0, &label.get(), ink, Some(SIDE_W - 44.0));
+                y += 52.0 + 6.0;
+            }
         }
         let top = self.grid_top();
         if self.waiting_for_search() {
-            ui.text_centered(Font::SemiBold, 30.0, 960.0, top + 140.0, t("Films, series, episodes, albums, artists and songs"), DIM);
-            ui.text_centered(Font::Regular, 24.0, 960.0, top + 190.0, t("Press OK on the field, or just start typing."), DIM);
+            let mid = GRID_X + (1920.0 - GRID_X - PAD) / 2.0;
+            ui.text_centered(Font::SemiBold, 30.0, mid, top + 160.0, t("Films, series, episodes, albums, artists and songs"), DIM);
+            ui.text_centered(Font::Regular, 24.0, mid, top + 210.0, t("Press OK on the field, or just start typing."), DIM);
         } else {
             self.grid.draw(ui, top, 1080.0, focus(Zone::Grid));
         }
-        for (dropdown, x, which) in lists {
-            dropdown.draw_list(ui, x, header_y, which);
+        for (item, y, which) in lists {
+            let dropdown = match item {
+                HeaderItem::Library => &self.library,
+                HeaderItem::Genre => &self.genre,
+                HeaderItem::Jump => &self.jump,
+                _ => &self.sort,
+            };
+            dropdown.draw_list_beside(ui, x + SIDE_W + 16.0, y, which);
         }
         self.field.draw_keyboard(ui);
     }
@@ -903,8 +940,10 @@ mod tests {
     }
 
     #[test]
-    fn arrows_move_seven_across() {
-        let mut grid = grid(20);
+    fn arrows_move_across_the_rows() {
+        // two full rows and a short third
+        let len = 2 * COLS + 3;
+        let mut grid = grid(len);
         assert!(matches!(grid.key(Key::Up), GridNav::Up), "up from the top row leaves the grid");
         grid.key(Key::Down);
         assert_eq!(grid.focus, COLS);
@@ -913,13 +952,13 @@ mod tests {
         }
         assert_eq!(grid.focus, 2 * COLS - 1, "right stops at the row's end");
         grid.key(Key::Down);
-        assert_eq!(grid.focus, 19, "down onto a short last row lands on its last card");
+        assert_eq!(grid.focus, len - 1, "down onto a short last row lands on its last card");
         grid.key(Key::Down);
-        assert_eq!(grid.focus, 19, "down from the last row stays");
+        assert_eq!(grid.focus, len - 1, "down from the last row stays");
         for _ in 0..10 {
             grid.key(Key::Right);
         }
-        assert_eq!(grid.focus, 19);
+        assert_eq!(grid.focus, len - 1);
     }
 
     #[test]
@@ -944,4 +983,15 @@ mod tests {
         let (Query::Browse(browse), _) = GridPage::folder(&artist).query() else { panic!() };
         assert_eq!((browse.artist.as_deref(), browse.parent), (Some("ar"), None));
     }
+
+    #[test]
+    fn left_from_the_first_column_reaches_the_side_bar_from_any_row() {
+        let mut grid = grid(COLS * 40);
+        grid.focus = COLS * 30;
+        assert!(matches!(grid.key(Key::Left), GridNav::Left), "a long way down, the filters are one press away");
+        grid.focus = COLS * 30 + 2;
+        assert!(matches!(grid.key(Key::Left), GridNav::Stay));
+        assert_eq!(grid.focus, COLS * 30 + 1);
+    }
 }
+
