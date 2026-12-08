@@ -2,6 +2,8 @@
 //! demuxers and decoders do the work and the picture goes to the app's video window.
 
 #[cfg(target_os = "linux")]
+pub mod ass;
+#[cfg(target_os = "linux")]
 mod dl;
 #[cfg(target_os = "linux")]
 pub mod uri;

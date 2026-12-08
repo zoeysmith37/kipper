@@ -47,9 +47,16 @@ jobs:
           node-version: "20"
       - name: Tools (zig, cargo-zigbuild, ares-package)
         run: |
-          pip install "ziglang==$ZIG_VERSION"
+          pip install "ziglang==$ZIG_VERSION" meson ninja
           cargo install cargo-zigbuild --version "$ZIGBUILD_VERSION" --locked
           npm install -g "@webos-tools/cli@$ARES_CLI_VERSION"
+      # libass and its kin take a few minutes: kept until the build script changes
+      - uses: actions/cache@v4
+        with:
+          path: |
+            build/libass/libass.so
+            build/libass/libfribidi.so.0
+          key: libass-${{ hashFiles('tools/build-libass.sh') }}
       - name: Build the IPK
         run: |
           export ARES="$(npm prefix -g)/bin"

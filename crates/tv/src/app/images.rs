@@ -154,6 +154,25 @@ impl Images {
         texture
     }
 
+    /// The layer libass's subtitles are drawn into: one, kept for good, the size of the frame. `clear` wipes it
+    /// (a new track: nothing of the last one stays).
+    pub fn subtitle_layer(&mut self, gfx: &mut Renderer, clear: bool) -> Option<Texture> {
+        const KEY: &str = "kipper:subtitles";
+        let (w, h) = (super::player::SUBTITLE_W, super::player::SUBTITLE_H);
+        let texture = match self.blurs.get(KEY) {
+            Some(texture) => *texture,
+            None => {
+                let texture = gfx.create_texture(w, h, PixelFormat::Rgba).ok();
+                self.blurs.insert(KEY.to_string(), texture);
+                return texture.inspect(|t| gfx.upload_rows(t, 0, h, PixelFormat::Rgba, &vec![0u8; (w * h * 4) as usize]));
+            }
+        };
+        if clear && let Some(t) = &texture {
+            gfx.upload_rows(t, 0, h, PixelFormat::Rgba, &vec![0u8; (w * h * 4) as usize]);
+        }
+        texture
+    }
+
     /// Kipper's own mark, in colour, for the top bar (decoded and uploaded once).
     pub fn logo(&mut self, gfx: &mut Renderer) -> Option<Texture> {
         const KEY: &str = "kipper:logo";

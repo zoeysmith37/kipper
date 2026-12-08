@@ -91,7 +91,8 @@ pub enum Command {
     /// the episode after this one
     NextEpisode { key: u64, series_id: String, item_id: String },
     /// a subtitle file, read into cues
-    Subtitle { key: u64, url: String, format: String },
+    /// with the fonts to fetch for libass (name, URL)
+    Subtitle { key: u64, url: String, format: String, fonts: Vec<(String, String)> },
     /// where playback is, for the server: `start`, progress, or `stopped`
     Report { stream: Box<kipper_jf::playback::Stream>, position: f64, paused: bool, phase: Phase },
     /// the saved session, if there's one (else the server screen)
@@ -139,7 +140,8 @@ pub enum Event {
     InstantMix(Vec<Card>),
     Lyrics { key: u64, lines: Vec<(Option<f64>, String)> },
     NextEpisode { key: u64, card: Option<Box<Card>> },
-    Subtitle { key: u64, track: Option<kipper_jf::subtitles::Track> },
+    /// the cues (for drawing plainly), the file itself and its fonts (for libass)
+    Subtitle { key: u64, track: Option<kipper_jf::subtitles::Track>, raw: Option<std::sync::Arc<Vec<u8>>>, fonts: std::sync::Arc<Vec<(String, Vec<u8>)>> },
     /// no session: the server screen (with the last server's address, if there was one)
     NeedsServer { last: Option<String> },
     /// the saved session couldn't be checked (no network, server down): it's kept, and starting goes again
@@ -629,6 +631,7 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
                     Ok(path) => Ok(Box::new(kipper_jf::playback::Stream {
                         trickplay: None,
                         default_subtitle: None,
+                        fonts: Vec::new(),
                         offset_secs: 0.0,
                         item_id: item_id.clone(),
                         media_source_id: item_id.clone(),
@@ -637,7 +640,19 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
                         method: kipper_jf::playback::PlayMethod::DirectPlay,
                         duration_secs: 240.0,
                         resume_secs: 0.0,
-                        subtitles: Vec::new(),
+                        // and a local subtitle file, to try the subtitle drawing (KIPPER_DEMO_SUBS)
+                        subtitles: std::env::var("KIPPER_DEMO_SUBS")
+                            .map(|path| {
+                                vec![kipper_jf::playback::SubtitleTrack {
+                                    index: 0,
+                                    title: "Demo".into(),
+                                    format: "ass".into(),
+                                    default: true,
+                                    forced: false,
+                                    url: Some(format!("file:{path}")),
+                                }]
+                            })
+                            .unwrap_or_default(),
                         audio: Vec::new(),
                         video: false,
                     })),
@@ -646,12 +661,29 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
             };
             let _ = shared.events.send(Event::Stream { key, stream });
         }
-        Command::Subtitle { key, url, format } => {
-            let track = match backend(shared).await? {
-                Backend::Server(client) => client.fetch(&url).await.ok().and_then(|data| kipper_jf::subtitles::parse(&data, &format).ok()),
-                Backend::Demo => None,
-            };
-            let _ = shared.events.send(Event::Subtitle { key, track });
+        Command::Subtitle { key, url, format, fonts } => {
+            let (mut track, mut raw, mut loaded) = (None, None, Vec::new());
+            if let Some(path) = url.strip_prefix("file:").map(|p| p.split('?').next().unwrap_or(p).trim_end_matches("/Stream.ass").to_string()) {
+                // the demo's local file
+                if let Ok(data) = std::fs::read(&path) {
+                    track = kipper_jf::subtitles::parse(&data, &format).ok();
+                    raw = Some(std::sync::Arc::new(data));
+                }
+            } else if let Backend::Server(client) = backend(shared).await? {
+                if let Ok(data) = client.fetch(&url).await {
+                    track = kipper_jf::subtitles::parse(&data, &format).ok();
+                    raw = Some(std::sync::Arc::new(data));
+                }
+                // the file's own fonts, for libass to draw it as written
+                if raw.is_some() && kipper_player::ass::available() {
+                    for (name, url) in fonts {
+                        if let Ok(data) = client.fetch(&url).await {
+                            loaded.push((name, data));
+                        }
+                    }
+                }
+            }
+            let _ = shared.events.send(Event::Subtitle { key, track, raw, fonts: std::sync::Arc::new(loaded) });
         }
         Command::Report { stream, position, paused, phase } => {
             if let Backend::Server(client) = backend(shared).await? {

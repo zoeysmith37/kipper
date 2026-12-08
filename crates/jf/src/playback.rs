@@ -138,6 +138,8 @@ pub struct Stream {
     /// the subtitle track the user's preferences pick (index into `subtitles`), when the server said:
     /// `Some(None)` means none
     pub default_subtitle: Option<Option<usize>>,
+    /// fonts attached to the file (name, URL), for libass
+    pub fonts: Vec<(String, String)>,
 }
 
 #[derive(Deserialize, Default)]
@@ -160,6 +162,18 @@ struct Source {
     /// the tracks the user's own preferences pick (-1: no subtitles)
     default_audio_stream_index: Option<i32>,
     default_subtitle_stream_index: Option<i32>,
+    /// files inside the file: fansubs' fonts
+    media_attachments: Vec<Attachment>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
+struct Attachment {
+    index: i32,
+    codec: Option<String>,
+    mime_type: Option<String>,
+    file_name: Option<String>,
+    delivery_url: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -344,8 +358,23 @@ impl Client {
                     interval: info.interval as f64 / 1000.0,
                 })
             });
+        let fonts = source
+            .media_attachments
+            .iter()
+            .filter(|a| {
+                let name = a.file_name.as_deref().unwrap_or_default().to_ascii_lowercase();
+                let mime = a.mime_type.as_deref().unwrap_or_default();
+                let codec = a.codec.as_deref().unwrap_or_default();
+                mime.contains("font") || ["ttf", "otf"].contains(&codec) || [".ttf", ".otf", ".ttc"].iter().any(|e| name.ends_with(e))
+            })
+            .filter_map(|a| {
+                let path = a.delivery_url.clone().unwrap_or_else(|| format!("/Videos/{item_id}/{}/Attachments/{}", source.id, a.index));
+                Some((a.file_name.clone().unwrap_or_default(), self.media_url(&path).ok()?))
+            })
+            .collect();
         let default_subtitle = source.default_subtitle_stream_index.map(|index| subtitles.iter().position(|s: &SubtitleTrack| s.index == index));
         Ok(Stream {
+            fonts,
             default_subtitle,
             trickplay,
             offset_secs,

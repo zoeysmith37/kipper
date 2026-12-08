@@ -5,6 +5,7 @@ set -e
 cd "$(dirname "$0")/.."
 export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo/registry/src=/cargo --remap-path-prefix=$HOME/.cargo/git/checkouts=/cargo-git --remap-path-prefix=$(pwd)=/kipper"
 ./tools/fetch-fonts.sh
+[ -f build/libass/libass.so ] || ./tools/build-libass.sh
 KIPPER_ICONS=open ./tools/build.sh
 cp LICENSE THIRD-PARTY-NOTICES.md build/app/
 mkdir -p build/app/licenses

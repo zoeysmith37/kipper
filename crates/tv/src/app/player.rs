@@ -121,6 +121,35 @@ enum Zone {
 const QUALITIES: [(&str, Option<u64>); 5] =
     [("Original", None), ("20 Mbps", Some(20_000_000)), ("10 Mbps", Some(10_000_000)), ("4 Mbps", Some(4_000_000)), ("1.5 Mbps", Some(1_500_000))];
 
+/// The size libass draws at (the UI's own frame).
+pub const SUBTITLE_W: u32 = 1920;
+pub const SUBTITLE_H: u32 = 1080;
+
+/// Whether the app draws subtitles itself: on the TV (mpv draws its own on the desktop), or anywhere with
+/// `KIPPER_DRAW_SUBTITLES` (for trying it out).
+fn draws_subtitles() -> bool {
+    cfg!(webos) || std::env::var_os("KIPPER_DRAW_SUBTITLES").is_some()
+}
+
+/// The file libass falls back on for anything the subtitle's own fonts don't cover (Japanese included).
+fn default_font() -> Option<std::path::PathBuf> {
+    let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("assets/fonts/fallback/NotoSansJP-Regular.otf")));
+    [beside, Some("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc".into()), Some("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into())]
+        .into_iter()
+        .flatten()
+        .find(|p| p.exists())
+}
+
+/// The subtitle URL asking the server for ASS (it converts SRT and VTT), so libass draws them all.
+fn as_ass(url: &str) -> String {
+    let (path, query) = url.split_once('?').map_or((url, ""), |(p, q)| (p, q));
+    let path = match path.rfind("/Stream.") {
+        Some(at) => format!("{}/Stream.ass", &path[..at]),
+        None => path.to_string(),
+    };
+    if query.is_empty() { path } else { format!("{path}?{query}") }
+}
+
 const BUTTON_AREA: u8 = 80;
 const PLAYHEAD_AREA: u8 = 81;
 const MENU_AREA: u8 = 82;
@@ -138,6 +167,11 @@ pub struct PlayerPage {
     /// the subtitle track shown (index into the stream's), and its cues once read (the TV draws them)
     subtitle: Option<usize>,
     cues: Option<Track>,
+    /// libass, when it's here: the track drawn as written, the scale it was set to, and whether the layer
+    /// needs wiping before it's drawn into
+    ass: Option<kipper_player::ass::Ass>,
+    ass_scale: f64,
+    ass_fresh: bool,
     /// where to start the next engine (a track change starts the stream again from here)
     start_at: Option<Duration>,
     controls_until: Instant,
@@ -184,6 +218,9 @@ impl PlayerPage {
             error: None,
             subtitle: None,
             cues: None,
+            ass: None,
+            ass_scale: 1.0,
+            ass_fresh: false,
             start_at: None,
             controls_until: Instant::now() + CONTROLS_FOR,
             zone: Zone::Controls(1),
@@ -353,12 +390,14 @@ impl PlayerPage {
     fn choose_subtitle(&mut self, index: Option<usize>, worker: &super::worker::Worker) {
         self.subtitle = index;
         self.cues = None;
+        self.ass = None;
         let Some(stream) = &self.stream else { return };
         let Some(track) = index.and_then(|i| stream.subtitles.get(i)) else { return };
-        if cfg!(webos)
+        if draws_subtitles()
             && let Some(url) = &track.url
         {
-            worker.send(Command::Subtitle { key: self.key, url: url.clone(), format: track.format.clone() });
+            // as ASS whatever it is: libass draws it as written, and the plain fallback reads ASS too
+            worker.send(Command::Subtitle { key: self.key, url: as_ass(url), format: "ass".into(), fonts: stream.fonts.clone() });
         }
     }
 
@@ -627,7 +666,24 @@ impl Page for PlayerPage {
                 }
                 Err(message) => self.error = Some(message.clone()),
             },
-            Event::Subtitle { key, track } if *key == self.key => self.cues = track.clone(),
+            Event::Subtitle { key, track, raw, fonts } if *key == self.key => {
+                self.cues = track.clone();
+                self.ass = None;
+                if let Some(raw) = raw.as_ref().filter(|_| kipper_player::ass::available()) {
+                    // the file's fonts, then Inter (the app's own), then a CJK font for anything else
+                    let mut all: Vec<(String, Vec<u8>)> = fonts.as_ref().clone();
+                    all.push(("Inter-Regular.ttf".into(), include_bytes!("../../../../assets/fonts/Inter-Regular.ttf").to_vec()));
+                    all.push(("Inter-SemiBold.ttf".into(), include_bytes!("../../../../assets/fonts/Inter-SemiBold.ttf").to_vec()));
+                    match kipper_player::ass::Ass::new(raw, SUBTITLE_W, SUBTITLE_H, &all, default_font(), !cfg!(webos)) {
+                        Ok(ass) => {
+                            self.ass = Some(ass);
+                            self.ass_scale = 0.0;
+                            self.ass_fresh = true;
+                        }
+                        Err(error) => eprintln!("subtitles: {error:#}; drawn plainly"),
+                    }
+                }
+            }
             Event::Segments { key, segments } if *key == self.key => self.segments = segments.clone(),
             Event::NextEpisode { key, card } if *key == self.key => self.next_card = card.as_deref().cloned(),
             _ => {}
@@ -784,12 +840,32 @@ impl Page for PlayerPage {
             ui.text_centered(Font::Regular, 24.0, 960.0, 560.0, t("Press OK or Back to go back."), MUTED);
             return;
         }
-        // subtitles (the TV draws them; mpv draws its own), at the size and timing chosen
-        if let Some(cues) = &self.cues {
+        // the controls' shading goes under the subtitles, so they stay bright with the controls up
+        let will_show = self.zone != Zone::Hidden || self.menu.is_some() || self.last.state != PlayState::Playing || !video;
+        if will_show {
+            ui.gfx.gradient(Rect::new(0.0, 0.0, 1920.0, 220.0), Color(0.0, 0.0, 0.0, 0.7), Color(0.0, 0.0, 0.0, 0.0), true);
+            ui.gfx.gradient(Rect::new(0.0, 640.0, 1920.0, 440.0), Color(0.0, 0.0, 0.0, 0.0), Color(0.0, 0.0, 0.0, 0.85), true);
+        }
+        // subtitles (the TV draws them; mpv draws its own), at the size and timing chosen: by libass when it's here
+        let delay = state.settings.subtitle_delay_ms as i64;
+        if let Some(ass) = self.ass.as_mut() {
+            let scale = state.settings.subtitle_scale() as f64;
+            if scale != self.ass_scale {
+                ass.set_scale(scale);
+                self.ass_scale = scale;
+            }
+            let fresh = std::mem::take(&mut self.ass_fresh);
+            if let Some(layer) = ui.images.subtitle_layer(ui.gfx, fresh) {
+                let ms = self.last.position.as_millis() as i64 - delay;
+                if let Some(region) = ass.render(ms) {
+                    ui.gfx.upload_rows(&layer, region.y, region.height, crate::gfx::PixelFormat::Rgba, &region.pixels);
+                }
+                ui.gfx.image(&layer, Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, 1.0);
+            }
+        } else if let Some(cues) = &self.cues {
             let scale = state.settings.subtitle_scale();
             let size = 46.0 * scale;
-            let at = self.last.position.saturating_sub(Duration::from_millis(state.settings.subtitle_delay_ms.max(0) as u64))
-                + Duration::from_millis((-state.settings.subtitle_delay_ms).max(0) as u64);
+            let at = self.last.position.saturating_sub(Duration::from_millis(delay.max(0) as u64)) + Duration::from_millis((-delay).max(0) as u64);
             let mut bottom = if self.zone == Zone::Hidden { 1000.0 } else { 760.0 };
             let mut top = 60.0;
             for cue in cues.at(at) {
@@ -913,8 +989,6 @@ impl Page for PlayerPage {
 
 impl PlayerPage {
     fn draw_controls(&mut self, ui: &mut Ui, state_now: &PlayState) {
-        ui.gfx.gradient(Rect::new(0.0, 0.0, 1920.0, 220.0), Color(0.0, 0.0, 0.0, 0.7), Color(0.0, 0.0, 0.0, 0.0), true);
-        ui.gfx.gradient(Rect::new(0.0, 640.0, 1920.0, 440.0), Color(0.0, 0.0, 0.0, 0.0), Color(0.0, 0.0, 0.0, 0.85), true);
         // what's playing, top left
         ui.gfx.text(Font::Bold, 40.0, PAD, 56.0, &self.title(), TEXT, Some(1400.0));
         ui.gfx.text(Font::Regular, 26.0, PAD, 110.0, &self.subtitle_line(), MUTED, None);
@@ -1016,6 +1090,7 @@ mod tests {
         Stream {
             trickplay: None,
             default_subtitle: None,
+            fonts: Vec::new(),
             offset_secs: 0.0,
             item_id: "e1".into(),
             media_source_id: "m".into(),
