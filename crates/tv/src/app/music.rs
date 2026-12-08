@@ -271,9 +271,16 @@ fn round_button(ui: &mut Ui, cx: f32, cy: f32, d: f32, icon: Icon, solid: bool, 
 }
 
 /// The mini bar along the bottom, over whatever page is shown.
-pub fn draw_bar(ui: &mut Ui, now: &NowPlaying) {
+/// `focus`: the button the remote is on (0 the song, then previous, play/pause, next, lyrics, queue).
+pub fn draw_bar(ui: &mut Ui, now: &NowPlaying, focus: Option<usize>) {
     let bar = Rect::new(PAD, BAR_TOP, 1920.0 - 2.0 * PAD, 112.0);
+    if focus.is_some() {
+        ui.gfx.rect(bar.inset(-3.0), 23.0, Color(1.0, 1.0, 1.0, 0.5));
+    }
     ui.gfx.rect(bar, 20.0, Color(0.11, 0.11, 0.13, 0.96));
+    if focus == Some(0) {
+        ui.gfx.rect(Rect::new(bar.x + 6.0, bar.y + 6.0, 494.0, bar.h - 12.0), 14.0, Color(1.0, 1.0, 1.0, 0.14));
+    }
     let card = now.card();
     let cover = Rect::new(bar.x + 12.0, bar.y + 12.0, 88.0, 88.0);
     ui.picture_blurred(card.poster.as_deref(), card.blur.as_deref(), cover, 10.0, 1.0, 180);
@@ -284,7 +291,7 @@ pub fn draw_bar(ui: &mut Ui, now: &NowPlaying) {
     let cy = bar.y + bar.h / 2.0;
     let mut x = bar.x + 540.0;
     for (index, icon, d, solid) in [(1, Icon::PrevEpisode, 60.0, false), (2, if now.paused { Icon::Play } else { Icon::Pause }, 68.0, true), (3, Icon::NextEpisode, 60.0, false)] {
-        let over = ui.over(Rect::new(x, cy - d / 2.0, d, d));
+        let over = ui.over(Rect::new(x, cy - d / 2.0, d, d)) || focus == Some(index);
         round_button(ui, x + d / 2.0, cy, d, icon, solid, over);
         ui.hit(Rect::new(x, cy - d / 2.0, d, d), Spot::new(BAR_AREA, 0, index));
         x += d + 12.0;
@@ -303,7 +310,7 @@ pub fn draw_bar(ui: &mut Ui, now: &NowPlaying) {
     ui.gfx.text(Font::Regular, 20.0, bar.x + bar.w - 400.0, cy - 13.0, &up_next, MUTED, Some(250.0));
     for (index, icon, cx) in [(4, Icon::Bubble, bar.x + bar.w - 110.0), (5, Icon::Rows, bar.x + bar.w - 42.0)] {
         let r = Rect::new(cx - 30.0, cy - 30.0, 60.0, 60.0);
-        let over = ui.over(r);
+        let over = ui.over(r) || focus == Some(index);
         round_button(ui, cx, cy, 60.0, icon, false, over);
         ui.hit(r, Spot::new(BAR_AREA, 0, index));
     }

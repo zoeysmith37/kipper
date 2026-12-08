@@ -697,6 +697,7 @@ impl Page for GridPage {
                 Key::Back => return Nav::Back,
                 _ => {}
             },
+            Zone::Grid if key == Key::Down && self.grid.len() > 0 && self.grid.focus / COLS == (self.grid.len() - 1) / COLS => return Nav::Below,
             Zone::Grid => match self.grid.key(key) {
                 GridNav::Up => {
                     self.zone = if self.has_pills() {

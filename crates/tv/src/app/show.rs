@@ -92,7 +92,8 @@ pub struct ShowPage {
     placed: bool,
 }
 
-const TOP: f32 = 96.0;
+/// under the top bar
+const TOP: f32 = 150.0;
 const SHELF_TOP: f32 = 640.0;
 const EP_W: f32 = 420.0;
 const EP_H: f32 = 236.0;
@@ -218,6 +219,7 @@ impl ShowPage {
     fn key_actions(&mut self, key: Key, env: &mut Env) -> Nav {
         let actions = self.actions();
         match key {
+            Key::Up => return Nav::Bar,
             Key::Left => self.action = self.action.saturating_sub(1),
             Key::Right => self.action = (self.action + 1).min(actions.len() - 1),
             Key::Down => {
@@ -272,6 +274,10 @@ impl ShowPage {
 }
 
 impl Page for ShowPage {
+    fn wants_bar(&self) -> bool {
+        true
+    }
+
     fn shown(&mut self, env: &mut Env) {
         if self.show.is_none() {
             env.worker.send(Command::Show(self.id.clone()));
@@ -442,6 +448,7 @@ impl Page for ShowPage {
                 match key {
                     Key::Left => self.episode_focus = self.episode_focus.saturating_sub(1),
                     Key::Right => self.episode_focus = (self.episode_focus + 1).min(len.saturating_sub(1)),
+                    Key::Down => return Nav::Below,
                     Key::Up => {
                         if self.show.as_ref().is_some_and(|s| !s.seasons.is_empty()) {
                             self.season_focus = self.season;

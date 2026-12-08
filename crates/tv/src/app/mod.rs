@@ -66,6 +66,8 @@ pub enum Nav {
     PlayQueue(Vec<Card>, usize),
     /// steer the music playing
     Music(music::MusicAction),
+    /// down past the page's end: to the music's mini bar, when there is one
+    Below,
 }
 
 pub struct State {
@@ -165,6 +167,8 @@ pub struct KipperApp {
     /// pages over the screen, the last one shown
     stack: Vec<Box<dyn Page>>,
     music: music::Music,
+    /// the mini bar's button the remote is on, when it's there
+    music_focus: Option<usize>,
     alert: Option<Alert>,
     message: Option<(Text, Instant)>,
     last: Instant,
@@ -204,6 +208,7 @@ impl KipperApp {
             state: State { settings, account: None, watched: 0, music: None },
             stack: Vec::new(),
             music: music::Music::default(),
+            music_focus: None,
             alert: None,
             message: None,
             last: Instant::now(),
@@ -307,6 +312,26 @@ impl KipperApp {
                 }
             }
             return true;
+        }
+        // the mini bar, when the remote's on it: across its buttons, OK presses, Up or Back go back to the page
+        if let Some(i) = self.music_focus {
+            if self.state.music.is_none() || self.stack.last().is_some_and(|page| page.hides_music_bar()) {
+                self.music_focus = None;
+            } else {
+                match key {
+                    Key::Left => self.music_focus = Some(i.saturating_sub(1)),
+                    Key::Right => self.music_focus = Some((i + 1).min(5)),
+                    Key::Up | Key::Back => self.music_focus = None,
+                    Key::Ok => {
+                        if i == 0 || i >= 4 {
+                            self.music_focus = None;
+                        }
+                        self.apply(music::bar_click(i));
+                    }
+                    _ => {}
+                }
+                return true;
+            }
         }
         let mut env = Env { worker: &self.worker, state: &mut self.state };
         let bar_over = self.stack.last().is_some_and(|page| page.wants_bar());
@@ -468,6 +493,11 @@ impl KipperApp {
             }
             Nav::PlayQueue(cards, at) => self.music.play(cards, at, &self.worker),
             Nav::Music(action) => self.music.act(action, &self.worker),
+            Nav::Below => {
+                if self.state.music.is_some() && matches!(self.screen, Screen::Main(_)) {
+                    self.music_focus = Some(2);
+                }
+            }
         }
     }
 
@@ -818,7 +848,7 @@ impl platform::App for KipperApp {
             && !self.stack.last().is_some_and(|page| page.hides_music_bar())
         {
             ui.hits.layer = Layer::Bar;
-            music::draw_bar(&mut ui, now);
+            music::draw_bar(&mut ui, now, self.music_focus.filter(|_| self.alert.is_none()));
             ui.hits.layer = Layer::Page;
         }
         if let Some(alert) = &self.alert {

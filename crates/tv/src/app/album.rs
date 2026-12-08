@@ -93,6 +93,10 @@ impl AlbumPage {
 }
 
 impl Page for AlbumPage {
+    fn wants_bar(&self) -> bool {
+        true
+    }
+
     fn shown(&mut self, env: &mut Env) {
         if self.album.is_none() {
             env.worker.send(Command::Album(self.card.id.clone()));
@@ -176,7 +180,9 @@ impl Page for AlbumPage {
             },
             (Zone::Tracks, Key::Up) if self.track == 0 => self.zone = Zone::Actions,
             (Zone::Tracks, Key::Up) => self.track -= 1,
-            (Zone::Tracks, Key::Down) => self.track = (self.track + 1).min(tracks.saturating_sub(1)),
+            (Zone::Tracks, Key::Down) if self.track + 1 >= tracks => return Nav::Below,
+            (Zone::Tracks, Key::Down) => self.track += 1,
+            (Zone::Actions | Zone::More, Key::Up) => return Nav::Bar,
             (Zone::Tracks, Key::Ok) => return self.queue(self.track, false),
             _ => {}
         }
@@ -190,7 +196,8 @@ impl Page for AlbumPage {
         ui.backdrop(&mut self.backdrop, behind, card.poster.clone(), &DETAIL_SHADE);
         ui.gfx.rect(Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, Color(0.043, 0.043, 0.055, 0.55));
 
-        let top = 96.0;
+        // under the top bar
+        let top = 150.0;
         let cover = Rect::new(PAD, top, COVER, COVER);
         ui.gfx.rect(cover.inset(-2.0), RADIUS + 2.0, Color(0.0, 0.0, 0.0, 0.35));
         ui.picture_blurred(card.poster.as_deref(), card.blur.as_deref(), cover, RADIUS, 1.0, POSTER_WIDTH.max(480));

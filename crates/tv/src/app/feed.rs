@@ -43,6 +43,8 @@ pub enum FeedNav {
     Stay,
     /// Up from the first row
     Up,
+    /// down past the last row
+    Below,
     Open(Card),
     Back,
 }
@@ -169,7 +171,7 @@ impl Feed {
                 }
                 let target = if key == Key::Up { self.row - 1 } else { self.row + 1 };
                 if target >= self.rows.len() {
-                    return FeedNav::Stay;
+                    return FeedNav::Below;
                 }
                 // the card at the same place on screen in the other row
                 let slot = current.focus as f32 - current.scroll / CARD_STEP;

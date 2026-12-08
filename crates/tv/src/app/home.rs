@@ -104,6 +104,7 @@ impl Page for HomePage {
         match feed.key(key) {
             FeedNav::Stay => Nav::Stay,
             FeedNav::Up => Nav::Bar,
+            FeedNav::Below => Nav::Below,
             FeedNav::Back => Nav::Back,
             FeedNav::Open(card) => Nav::Open(card),
         }
