@@ -413,6 +413,12 @@ impl KipperApp {
                                 main.bar.enter();
                                 Nav::Stay
                             }
+                            // Back in a tab's page goes up to its tab in the bar first; Back again there goes Home
+                            Nav::Back if main.bar.tab != Tab::Home => {
+                                main.in_bar = true;
+                                main.bar.enter();
+                                Nav::Stay
+                            }
                             Nav::Back => back_to_home(main, &mut env),
                             other => other,
                         }
@@ -1049,4 +1055,22 @@ mod tests {
         let (_, reports) = asked(&mut commands);
         assert_eq!(reports, vec![worker::Phase::Stopped], "the player said where it got to as it went");
     }
+
+    #[test]
+    fn back_in_a_tab_goes_to_its_tab_in_the_bar_before_home() {
+        let (mut app, _commands, events) = app();
+        events.send(Event::SignedIn(account())).unwrap();
+        app.tick(Instant::now());
+        if let Screen::Main(main) = &mut app.screen {
+            let mut env = Env { worker: &app.worker, state: &mut app.state };
+            main.bar.select(Tab::Music, env.state);
+            show_tab(main, Tab::Music, &mut env);
+            main.in_bar = false;
+        }
+        app.handle_key(Key::Back);
+        assert!(matches!(&app.screen, Screen::Main(main) if main.bar.tab == Tab::Music && main.in_bar), "up to Music in the bar");
+        app.handle_key(Key::Back);
+        assert!(matches!(&app.screen, Screen::Main(main) if main.bar.tab == Tab::Home), "then Home");
+    }
 }
+

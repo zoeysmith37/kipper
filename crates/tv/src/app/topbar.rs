@@ -96,6 +96,8 @@ pub struct TopBar {
     focus: usize,
     /// the avatar's menu, open, with its focus
     menu: Option<usize>,
+    /// how far a full bar is folded into icons (0: not at all)
+    folded: u8,
     /// how far the avatar's ring has unfurled into the profile's name, in pixels
     unfurl: f32,
 }
@@ -121,7 +123,7 @@ const CURRENT_PLATE: Color = Color(1.0, 1.0, 1.0, 0.20);
 
 impl TopBar {
     pub fn new(state: &State) -> TopBar {
-        let mut bar = TopBar { tab: Tab::Home, items: Vec::new(), focus: 0, menu: None, unfurl: 0.0 };
+        let mut bar = TopBar { tab: Tab::Home, items: Vec::new(), focus: 0, menu: None, unfurl: 0.0, folded: 0 };
         bar.settings_changed(state);
         bar
     }
@@ -237,26 +239,49 @@ impl TopBar {
             Item::Tab(tab) => name(*tab, state),
             Item::Music | Item::Avatar => String::new(),
         }).collect();
-        let widths: Vec<f32> = self
-            .items
-            .iter()
-            .zip(&names)
-            .filter_map(|(item, name)| match item {
-                Item::Tab(Tab::Search) => Some(PILL_H),
-                Item::Music => Some(MUSIC_W),
-                Item::Tab(_) => Some(ui.gfx.measure(Font::SemiBold, TAB_FONT, name) + 2.0 * PILL_PAD),
-                Item::Avatar => None,
-            })
-            .collect();
-        let inner = widths.iter().sum::<f32>() + PILL_GAP * (widths.len().saturating_sub(1)) as f32;
-        let track = Rect::new((1920.0 - inner) / 2.0 - TRACK_PAD, BAND_Y, inner + 2.0 * TRACK_PAD, BAND_H);
+        // the room between the wordmark and the clock; a bar too full for it folds tabs into icons, pinned
+        // libraries first, then the others (Home keeps its name), then the music pill down to its cover
+        let left_limit = PAD + 52.0 + ui.gfx.measure(Font::Bold, 38.0, "kipper") + 28.0;
+        let (clock, suffix) = clock_text(state.settings.clock_24h);
+        let clock_w = ui.gfx.measure(Font::Regular, 28.0, &clock) + if suffix.is_empty() { 0.0 } else { 40.0 };
+        let right_limit = 1872.0 - AVATAR_D - 2.0 * TRACK_PAD - 22.0 - clock_w - 28.0;
+        let widths_at = |ui: &mut Ui, level: u8| -> Vec<f32> {
+            self.items
+                .iter()
+                .zip(&names)
+                .filter_map(|(item, name)| match item {
+                    Item::Tab(tab) if tab_folded(*tab, level) => Some(PILL_H),
+                    Item::Music if level >= 3 => Some(PILL_H),
+                    Item::Music => Some(MUSIC_W),
+                    Item::Tab(_) => Some(ui.gfx.measure(Font::SemiBold, TAB_FONT, name) + 2.0 * PILL_PAD),
+                    Item::Avatar => None,
+                })
+                .collect()
+        };
+        let inner_of = |widths: &[f32]| widths.iter().sum::<f32>() + PILL_GAP * (widths.len().saturating_sub(1)) as f32;
+        let mut level = 0;
+        let mut widths = widths_at(ui, 0);
+        while level < 3 {
+            let inner = inner_of(&widths);
+            let x0 = (1920.0 - inner) / 2.0 - TRACK_PAD;
+            if x0 >= left_limit && x0 + inner + 2.0 * TRACK_PAD <= right_limit {
+                break;
+            }
+            level += 1;
+            widths = widths_at(ui, level);
+        }
+        self.folded = level;
+        let inner = inner_of(&widths);
+        // still too wide: it starts after the wordmark rather than running under it
+        let x0 = ((1920.0 - inner) / 2.0 - TRACK_PAD).max(left_limit.min((right_limit - inner - 2.0 * TRACK_PAD).max(PAD)));
+        let track = Rect::new(x0, BAND_Y, inner + 2.0 * TRACK_PAD, BAND_H);
         material(ui, track, false);
         let mut x = track.x + TRACK_PAD;
         for (index, (item, w)) in self.items.iter().zip(&widths).enumerate() {
             if *item == Item::Music {
                 // what's playing, always in reach: the cover, a waveform while it plays (a pause sign when it
                 // doesn't), and the song; OK opens Now Playing
-                let pill = Rect::new(x, BAND_Y + TRACK_PAD, MUSIC_W, PILL_H);
+                let pill = Rect::new(x, BAND_Y + TRACK_PAD, *w, PILL_H);
                 ui.hit(pill, Spot::new(0, 0, index));
                 let look = Look::new(focused && index == self.focus && self.menu.is_none(), false);
                 let (fill, ink) = tab_colors(look);
@@ -265,6 +290,15 @@ impl TopBar {
                     let card = now.card();
                     let cover = Rect::new(pill.x + 8.0, pill.y + 8.0, 44.0, 44.0);
                     ui.picture_blurred(card.poster.as_deref(), card.blur.as_deref(), cover, 22.0, 1.0, 96);
+                    if *w < MUSIC_W {
+                        // folded: the cover alone, dimmed while paused
+                        if now.paused {
+                            ui.gfx.rect(cover, 22.0, Color(0.0, 0.0, 0.0, 0.5));
+                            ui.gfx.icon_centered(Icon::Pause, cover.x + 22.0, mid, 18.0, TEXT);
+                        }
+                        x += w + PILL_GAP;
+                        continue;
+                    }
                     let cx = pill.x + 74.0;
                     let accent = if look.focused { ink } else { ACCENT };
                     if now.paused || now.loading {
@@ -296,6 +330,16 @@ impl TopBar {
             }
             if *tab == Tab::Search {
                 ui.gfx.icon_centered(Icon::Search, pill.x + PILL_H / 2.0, mid, 30.0, ink);
+            } else if tab_folded(*tab, self.folded) {
+                ui.gfx.icon_centered(tab_icon(*tab, state), pill.x + PILL_H / 2.0, mid, 28.0, ink);
+                // its name under it while it has the focus
+                if look.focused {
+                    let label = &names[index];
+                    let lw = ui.gfx.measure(Font::SemiBold, 22.0, label) + 28.0;
+                    let tip = Rect::new(pill.x + PILL_H / 2.0 - lw / 2.0, BAND_Y + BAND_H + 10.0, lw, 40.0);
+                    ui.gfx.rect(tip, 20.0, Color(0.10, 0.10, 0.12, 0.96));
+                    ui.gfx.text(Font::SemiBold, 22.0, tip.x + 14.0, tip.y + 8.0, label, TEXT, None);
+                }
             } else {
                 let font = if look.focused || look.selected { Font::SemiBold } else { Font::Regular };
                 let label = &names[index];
@@ -365,6 +409,33 @@ impl TopBar {
                 ui.gfx.text(Font::SemiBold, 23.0, r.x + 66.0, r.y + 17.0, label, ink, None);
             }
         }
+    }
+}
+
+/// Whether a tab shows as an icon at fold `level`: pinned libraries from 1, every tab but Home from 2.
+fn tab_folded(tab: Tab, level: u8) -> bool {
+    match tab {
+        Tab::Home | Tab::Search | Tab::Settings => false,
+        Tab::Pinned(_) => level >= 1,
+        _ => level >= 2,
+    }
+}
+
+/// A tab's icon, folded: a pinned library's by its kind.
+fn tab_icon(tab: Tab, state: &State) -> Icon {
+    match tab {
+        Tab::Movies => Icon::Film,
+        Tab::Series => Icon::Tv,
+        Tab::Music => Icon::Note,
+        Tab::Favourites => Icon::Heart,
+        Tab::Pinned(i) => match state.settings.pinned.get(i as usize).and_then(|p| p.collection.as_deref()) {
+            Some("movies") => Icon::Film,
+            Some("tvshows") => Icon::Tv,
+            Some("music") => Icon::Note,
+            Some("boxsets") => Icon::Rows,
+            _ => Icon::Grid,
+        },
+        _ => Icon::Grid,
     }
 }
 
