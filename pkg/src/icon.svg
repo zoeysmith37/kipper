@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- Kipper "Koi": a play button that's a fish, in Jellyfin's purple to blue -->
   <defs>
-    <!-- Jellyfin's own gradient: purple to blue -->
-    <linearGradient id="jf" x1="150" y1="880" x2="900" y2="180" gradientUnits="userSpaceOnUse">
+    <linearGradient id="jf" x1="30" y1="0" x2="175" y2="0" gradientUnits="userSpaceOnUse">
       <stop offset="0" stop-color="#AA5CC3"/>
       <stop offset="1" stop-color="#00A4DC"/>
     </linearGradient>
@@ -9,63 +9,14 @@
       <stop offset="0" stop-color="#3b2a6b" stop-opacity="0.55"/>
       <stop offset="1" stop-color="#0b0b0e" stop-opacity="0"/>
     </radialGradient>
-    <!-- light along the back, shade in the belly -->
-    <radialGradient id="sheen" cx="330" cy="300" r="420" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#ffffff" stop-opacity="0.38"/>
-      <stop offset="0.55" stop-color="#ffffff" stop-opacity="0.06"/>
-      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="belly" cx="560" cy="560" r="330" gradientUnits="userSpaceOnUse">
-      <stop offset="0.45" stop-color="#140a2a" stop-opacity="0.28"/>
-      <stop offset="1" stop-color="#140a2a" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="tailsheen" x1="700" y1="170" x2="760" y2="470" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#ffffff" stop-opacity="0.3"/>
-      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
-    </linearGradient>
-    <clipPath id="bodyclip"><path id="bodyshape" d="M640 232
-      C566 182 430 170 318 226 C196 290 140 410 146 540
-      C152 700 262 830 420 870 C560 906 700 880 790 806
-      C852 754 886 690 894 604
-      C846 584 790 578 736 586 C706 590 684 598 664 606
-      C628 612 600 612 578 606
-      C510 580 462 530 446 464 C432 400 452 340 498 300
-      C546 262 596 252 632 252 Z"/></clipPath>
   </defs>
   <rect width="1024" height="1024" rx="210" fill="#0b0b0e"/>
   <rect width="1024" height="1024" rx="210" fill="url(#glow)"/>
-
-  <!-- lower fin -->
-  <path fill="url(#jf)" d="M78 664 C128 648 174 646 208 658 C262 718 330 786 404 842
-    C356 864 302 872 262 864 C204 818 136 748 78 664 Z"/>
-  <!-- body, with its light and shade -->
-  <use href="#bodyshape" fill="url(#jf)"/>
-  <g clip-path="url(#bodyclip)">
-    <rect width="1024" height="1024" fill="url(#belly)"/>
-    <rect width="1024" height="1024" fill="url(#sheen)"/>
-    <!-- a few scales, barely there -->
-    <g fill="none" stroke="#ffffff" stroke-opacity="0.13" stroke-width="7" stroke-linecap="round">
-      <path d="M250 430 C275 470 275 510 250 550"/>
-      <path d="M300 640 C330 670 340 710 325 750"/>
-      <path d="M420 740 C460 760 490 790 500 830"/>
-      <path d="M560 780 C600 780 640 800 660 830"/>
-      <path d="M260 330 C300 350 320 380 330 420"/>
-    </g>
+  <g transform="translate(512,512) scale(5.0) translate(-97,-100)">
+    <path d="M78,100 L40,72 L50,100 L40,128 Z" fill="url(#jf)" stroke="url(#jf)" stroke-width="10" stroke-linejoin="round"/>
+    <polygon points="80,50 80,150 156,100" fill="url(#jf)" stroke="url(#jf)" stroke-width="22" stroke-linejoin="round"/>
+    <path d="M98,56 Q88,100 98,144" fill="none" stroke="#ffffff" stroke-opacity="0.32" stroke-width="7" stroke-linecap="round"/>
+    <path d="M122,70 Q113,100 122,130" fill="none" stroke="#ffffff" stroke-opacity="0.32" stroke-width="7" stroke-linecap="round"/>
+    <circle cx="134" cy="92" r="7" fill="#0b0b0e"/>
   </g>
-  <!-- the tail: a rounded play button, leaving the curl -->
-  <path fill="url(#jf)" d="M682 168 C670 160 656 168 656 182 L656 438 C656 452 670 460 682 452 L898 326 C910 318 910 302 898 294 Z"/>
-  <path fill="url(#tailsheen)" d="M682 168 C670 160 656 168 656 182 L656 438 C656 452 670 460 682 452 L898 326 C910 318 910 302 898 294 Z"/>
-  <!-- inner fin -->
-  <path fill="url(#jf)" d="M456 486 C474 460 494 436 514 414 C524 420 530 428 532 440
-    C534 470 540 494 552 514 C566 532 578 552 580 576 C580 588 578 596 572 602
-    C540 588 516 572 496 556 C478 534 466 510 456 486 Z"/>
-  <!-- the gaps between the parts -->
-  <g fill="none" stroke="#0b0b0e" stroke-width="18" stroke-linejoin="round" stroke-linecap="round">
-    <path d="M208 658 C262 718 330 786 404 842"/>
-    <path d="M456 486 C474 460 494 436 514 414 C524 420 530 428 532 440 C534 470 540 494 552 514 C566 532 578 552 580 576 C580 588 578 596 572 602"/>
-    <path d="M664 606 C640 632 632 664 642 702 C652 738 664 768 676 792"/>
-  </g>
-  <!-- the eye, with a catch-light -->
-  <circle cx="752" cy="708" r="42" fill="#0b0b0e"/>
-  <circle cx="738" cy="694" r="11" fill="#ffffff" fill-opacity="0.9"/>
 </svg>
