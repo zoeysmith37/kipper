@@ -24,6 +24,8 @@ pub enum Tab {
     Favourites,
     Search,
     Settings,
+    /// a library pinned in Settings, by its place in the pinned list
+    Pinned(u8),
 }
 
 impl Tab {
@@ -39,6 +41,7 @@ impl Tab {
             Tab::Favourites => t("Favourites"),
             Tab::Search => t("Search"),
             Tab::Settings => t("Settings"),
+            Tab::Pinned(_) => "",
         }
     }
 
@@ -52,6 +55,7 @@ impl Tab {
             Tab::Favourites => "favourites",
             Tab::Search => "search",
             Tab::Settings => "config",
+            Tab::Pinned(_) => "pinned",
         }
     }
 }
@@ -60,6 +64,14 @@ impl Tab {
 enum Item {
     Tab(Tab),
     Avatar,
+}
+
+/// What a tab says in the bar: a pinned library's own name, else the tab's.
+pub fn name(tab: Tab, state: &State) -> String {
+    match tab {
+        Tab::Pinned(i) => state.settings.pinned.get(i as usize).map(|pin| pin.name.clone()).unwrap_or_default(),
+        tab => tab.label().to_string(),
+    }
 }
 
 pub enum BarNav {
@@ -113,12 +125,18 @@ impl TopBar {
     /// Rebuilds the tabs after the hidden ones changed (the current tab stays while it's shown).
     pub fn settings_changed(&mut self, state: &State) {
         let focused = self.items.get(self.focus).copied();
+        if let Tab::Pinned(i) = self.tab
+            && i as usize >= state.settings.pinned.len()
+        {
+            self.tab = Tab::Home;
+        }
         let tab = self.tab;
         self.items = Tab::NAMED
             .iter()
             .filter(|t| **t == Tab::Home || **t == tab || !state.settings.tab_hidden(**t))
             .map(|t| Item::Tab(*t))
             .collect();
+        self.items.extend((0..state.settings.pinned.len().min(8)).map(|i| Item::Tab(Tab::Pinned(i as u8))));
         self.items.push(Item::Tab(Tab::Search));
         self.items.push(Item::Avatar);
         self.focus = focused.and_then(|item| self.items.iter().position(|i| *i == item)).unwrap_or(0);
@@ -207,12 +225,17 @@ impl TopBar {
 
         // the pills' widths first, to centre the track (labels measured in the heavier weight, so a tab turning
         // current doesn't move the others)
+        let names: Vec<String> = self.items.iter().map(|item| match item {
+            Item::Tab(tab) => name(*tab, state),
+            Item::Avatar => String::new(),
+        }).collect();
         let widths: Vec<f32> = self
             .items
             .iter()
-            .filter_map(|item| match item {
+            .zip(&names)
+            .filter_map(|(item, name)| match item {
                 Item::Tab(Tab::Search) => Some(PILL_H),
-                Item::Tab(tab) => Some(ui.gfx.measure(Font::SemiBold, TAB_FONT, tab.label()) + 2.0 * PILL_PAD),
+                Item::Tab(_) => Some(ui.gfx.measure(Font::SemiBold, TAB_FONT, name) + 2.0 * PILL_PAD),
                 Item::Avatar => None,
             })
             .collect();
@@ -233,8 +256,9 @@ impl TopBar {
                 ui.gfx.icon_centered(Icon::Search, pill.x + PILL_H / 2.0, mid, 30.0, ink);
             } else {
                 let font = if look.focused || look.selected { Font::SemiBold } else { Font::Regular };
-                let label_w = ui.gfx.measure(font, TAB_FONT, tab.label());
-                ui.gfx.text(font, TAB_FONT, pill.x + (w - label_w) / 2.0, pill.y + 13.0, tab.label(), ink, None);
+                let label = &names[index];
+                let label_w = ui.gfx.measure(font, TAB_FONT, label);
+                ui.gfx.text(font, TAB_FONT, pill.x + (w - label_w) / 2.0, pill.y + 13.0, label, ink, None);
             }
             x += w + PILL_GAP;
         }

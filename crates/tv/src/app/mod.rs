@@ -105,6 +105,10 @@ pub trait Page {
     fn take_focus(&mut self) -> bool {
         false
     }
+    /// The top bar shows over this page (a library's grid), and Up from its top goes there.
+    fn wants_bar(&self) -> bool {
+        false
+    }
     /// The page is done (a form saved): the app closes it.
     fn finished(&self) -> bool {
         false
@@ -279,8 +283,37 @@ impl KipperApp {
             return true;
         }
         let mut env = Env { worker: &self.worker, state: &mut self.state };
-        let nav = if let Some(page) = self.stack.last_mut() {
+        let bar_over = self.stack.last().is_some_and(|page| page.wants_bar());
+        let nav = if let (true, Screen::Main(main)) = (bar_over, &mut self.screen)
+            && main.in_bar
+        {
+            // the bar over a library's page: a tab leaves the page for it, Down goes back into it
+            match main.bar.key(key) {
+                BarNav::Stay => Nav::Stay,
+                BarNav::Show(tab) => {
+                    self.stack.clear();
+                    main.bar.select(tab, env.state);
+                    show_tab(main, tab, &mut env);
+                    Nav::Stay
+                }
+                BarNav::Down => {
+                    main.in_bar = false;
+                    Nav::Stay
+                }
+                BarNav::Back => {
+                    main.in_bar = false;
+                    self.stack.pop();
+                    Nav::Stay
+                }
+                BarNav::Nav(nav) => nav,
+            }
+        } else if let Some(page) = self.stack.last_mut() {
             match page.key(key, &mut env) {
+                Nav::Bar if bar_over && let Screen::Main(main) = &mut self.screen => {
+                    main.in_bar = true;
+                    main.bar.enter();
+                    Nav::Stay
+                }
                 Nav::Back | Nav::Bar => {
                     self.stack.pop();
                     Nav::Stay
@@ -378,6 +411,9 @@ impl KipperApp {
             Nav::Stay | Nav::Bar | Nav::Back => {}
             Nav::Open(card) => self.open(card),
             Nav::Push(mut page) => {
+                if let Screen::Main(main) = &mut self.screen {
+                    main.in_bar = false;
+                }
                 page.shown(&mut Env { worker: &self.worker, state: &mut self.state });
                 self.stack.push(page);
             }
@@ -387,6 +423,8 @@ impl KipperApp {
                 let (width, height) = self.state.settings.surface_size();
                 platform::set_surface_size(width, height);
                 if let Screen::Main(main) = &mut self.screen {
+                    // pinned tabs are made again (their places may have moved)
+                    main.pages.retain(|tab, _| !matches!(tab, Tab::Pinned(_)));
                     main.bar.settings_changed(&self.state);
                     let mut env = Env { worker: &self.worker, state: &mut self.state };
                     for page in main.pages.values_mut() {
@@ -413,7 +451,21 @@ impl KipperApp {
                 Some(id) => Box::new(album::AlbumPage::new(Card { id, kind: Kind::Album, ..card })),
                 None => return self.toast(show::NO_PLAYER),
             },
-            Kind::Library | Kind::BoxSet | Kind::Playlist | Kind::Artist => Box::new(grid::GridPage::folder(&card)),
+            Kind::Library => {
+                // a pinned library is its tab
+                if let Some(i) = self.state.settings.pinned.iter().position(|pin| pin.id == card.id)
+                    && let Screen::Main(main) = &mut self.screen
+                {
+                    let tab = Tab::Pinned(i as u8);
+                    let mut env = Env { worker: &self.worker, state: &mut self.state };
+                    main.bar.select(tab, env.state);
+                    show_tab(main, tab, &mut env);
+                    main.in_bar = false;
+                    return;
+                }
+                Box::new(grid::GridPage::folder(&card))
+            }
+            Kind::BoxSet | Kind::Playlist | Kind::Artist => Box::new(grid::GridPage::folder(&card)),
             Kind::Video => return self.toast(show::NO_PLAYER),
         };
         self.apply(Nav::Push(page));
@@ -534,7 +586,7 @@ impl KipperApp {
                 }
             }
             Layer::Bar => {
-                if self.stack.is_empty()
+                if self.stack.last().is_none_or(|page| page.wants_bar())
                     && let Screen::Main(main) = &mut self.screen
                 {
                     main.in_bar = true;
@@ -543,6 +595,10 @@ impl KipperApp {
             }
             Layer::Page => {
                 if let Some(page) = self.stack.last_mut() {
+                    if let Screen::Main(main) = &mut self.screen {
+                        main.in_bar = false;
+                        main.bar.leave();
+                    }
                     page.hover(hit.spot);
                 } else {
                     match &mut self.screen {
@@ -631,12 +687,16 @@ fn back_to_home(main: &mut Main, env: &mut Env) -> Nav {
 
 /// Makes a tab the one shown, creating its page the first time.
 fn show_tab(main: &mut Main, tab: Tab, env: &mut Env) {
-    let page = main.pages.entry(tab).or_insert_with(|| new_page(tab));
+    let page = main.pages.entry(tab).or_insert_with(|| new_page(tab, env.state));
     page.shown(env);
 }
 
-fn new_page(tab: Tab) -> Box<dyn Page> {
+fn new_page(tab: Tab, state: &State) -> Box<dyn Page> {
     match tab {
+        Tab::Pinned(i) => match state.settings.pinned.get(i as usize) {
+            Some(pin) => Box::new(grid::GridPage::folder(&pin.card())),
+            None => Box::new(home::HomePage::new()),
+        },
         Tab::Home => Box::new(home::HomePage::new()),
         Tab::Settings => Box::new(settings::SettingsPage::new()),
         other => Box::new(grid::GridPage::tab(other)),
@@ -672,7 +732,15 @@ impl platform::App for KipperApp {
         self.drawn = self.hits.take();
         let mut ui = Ui { gfx, images: &mut self.images, worker: &self.worker, dt, t, hits: &mut self.hits };
         if let Some(page) = self.stack.last_mut() {
-            page.draw(&mut ui, &self.state, self.alert.is_none());
+            match &mut self.screen {
+                Screen::Main(main) if page.wants_bar() => {
+                    page.draw(&mut ui, &self.state, !main.in_bar && self.alert.is_none());
+                    ui.hits.layer = Layer::Bar;
+                    main.bar.draw(&mut ui, &self.state, main.in_bar && self.alert.is_none());
+                    ui.hits.layer = Layer::Page;
+                }
+                _ => page.draw(&mut ui, &self.state, self.alert.is_none()),
+            }
         } else {
             match &mut self.screen {
                 Screen::Starting { failed, .. } => {

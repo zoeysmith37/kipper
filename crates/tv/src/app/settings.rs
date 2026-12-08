@@ -15,8 +15,33 @@ use super::pointer::{self, Spot};
 use super::theme::*;
 use super::topbar::Tab;
 use super::ui::Ui;
-use super::worker::Event;
+use super::worker::{Command, Event, next_key};
+use kipper_jf::model::{Card, Kind};
 use super::{Env, Nav, Page, State};
+
+/// A library pinned to the top bar.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Pin {
+    pub id: String,
+    pub name: String,
+    /// the library's type (movies, tvshows, music…), which decides its cards' shape
+    pub collection: Option<String>,
+}
+
+impl Pin {
+    /// The card a pinned tab's page is made from.
+    pub fn card(&self) -> Card {
+        Card { id: self.id.clone(), kind: Kind::Library, title: self.name.clone(), collection: self.collection.clone(), ..Default::default() }
+    }
+}
+
+/// The server's libraries, as Settings last loaded them (for its Pinned rows, which are made by index).
+static LIBRARIES: std::sync::Mutex<Vec<(String, &'static str, Option<String>)>> = std::sync::Mutex::new(Vec::new());
+
+fn library(i: u8) -> Option<(String, &'static str, Option<String>)> {
+    LIBRARIES.lock().ok()?.get(i as usize).cloned()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -46,6 +71,8 @@ pub struct Settings {
     pub clock_24h: bool,
     /// tabs hidden from the top bar, by key
     pub hidden_tabs: Vec<String>,
+    /// libraries pinned to the top bar, in order
+    pub pinned: Vec<Pin>,
     /// the size the UI is drawn at: 1080p, 1440p or 2160p (the TV shows it at 1080p whatever it is)
     pub ui_resolution: String,
     /// the profile chosen last, focused first in the picker
@@ -74,6 +101,7 @@ impl Default for Settings {
             lite: false,
             clock_24h: true,
             hidden_tabs: Vec::new(),
+            pinned: Vec::new(),
             ui_resolution: "1080p".into(),
             last_profile: None,
             open_last_profile: false,
@@ -149,6 +177,8 @@ enum Row {
     Clock,
     Resolution,
     TabShown(Tab),
+    /// a library of the server's, by its place in the list loaded
+    Pinned(u8),
     UiLanguage,
     /// who's signed in, and where
     Account,
@@ -171,6 +201,7 @@ impl Row {
             Row::Clock => t("Clock"),
             Row::Resolution => t("Interface resolution"),
             Row::TabShown(tab) => tab.label(),
+            Row::Pinned(i) => library(i).map_or("", |(_, name, _)| name),
             Row::UiLanguage => t("Interface language"),
             Row::Account => t("Signed in"),
             Row::SignOut => t("Sign Out"),
@@ -195,6 +226,7 @@ impl Row {
             Row::TabShown(Tab::Favourites) => Icon::Heart,
             Row::Account => Icon::User,
             Row::TabShown(_) => Icon::Film,
+            Row::Pinned(_) => Icon::Film,
             Row::UiLanguage => Icon::Tv,
             Row::SignOut => Icon::Logout,
         }
@@ -248,14 +280,16 @@ pub fn subtitle_delays() -> Vec<(String, String)> {
 }
 
 fn sections() -> Vec<(&'static str, Vec<Row>)> {
-    vec![
+    let all = vec![
         (t("HOME"), vec![Row::Clock]),
         (t("DISPLAY"), vec![Row::Resolution]),
         (t("TOP BAR"), vec![Tab::Movies, Tab::Series, Tab::Music, Tab::Favourites].into_iter().map(Row::TabShown).collect()),
+        (t("PIN LIBRARIES TO THE TOP BAR"), (0..LIBRARIES.lock().map_or(0, |l| l.len().min(24)) as u8).map(Row::Pinned).collect()),
         (t("LANGUAGE"), vec![Row::UiLanguage]),
         (t("ADVANCED"), vec![Row::DebugLog]),
         (t("ACCOUNT"), vec![Row::Account, Row::SignOut]),
-    ]
+    ];
+    all.into_iter().filter(|(_, rows)| !rows.is_empty()).collect()
 }
 
 /// The options of a row: (stored value, label).
@@ -282,6 +316,7 @@ fn options(row: Row, _state: &State) -> Vec<(String, String)> {
         Row::Clock => pairs(&[("24", t("24-hour")), ("12", t("12-hour (AM / PM)"))]),
         Row::Resolution => pairs(&[("1080p", t("1080p (recommended)")), ("1440p", "1440p"), ("2160p", "4K (2160p)")]),
         Row::TabShown(_) => pairs(&[("show", t("Show")), ("hide", t("Hide"))]),
+        Row::Pinned(_) => pairs(&[("pin", t("Pinned")), ("unpin", t("Not pinned"))]),
         // the TV's language first, then each by its own name
         Row::UiLanguage => std::iter::once(("auto".to_string(), tr!("TV language ({})", i18n::tv_lang().endonym())))
             .chain(Lang::ALL.iter().map(|lang| (lang.code().to_string(), lang.endonym().to_string())))
@@ -307,6 +342,10 @@ fn value(row: Row, state: &State) -> Option<String> {
         Row::Clock => if s.clock_24h { "24" } else { "12" }.into(),
         Row::Resolution => s.ui_resolution.clone(),
         Row::TabShown(tab) => if s.tab_hidden(tab) { "hide" } else { "show" }.into(),
+        Row::Pinned(i) => {
+            let (id, ..) = library(i)?;
+            if s.pinned.iter().any(|pin| pin.id == id) { "pin" } else { "unpin" }.into()
+        }
         Row::UiLanguage => Lang::from_code(&s.ui_language).map_or("auto", Lang::code).into(),
         Row::Account => state.account.as_ref().map(|a| tr!("{} on {}", a.user_name, a.server_name))?,
         Row::SignOut => return None,
@@ -321,6 +360,7 @@ fn value_label(row: Row, state: &State) -> Option<String> {
 }
 
 pub struct SettingsPage {
+    libraries_key: u64,
     focus: usize,
     scroll: f32,
     /// the row whose options are open, the option focused, and the list's scroll
@@ -336,7 +376,7 @@ const LIST_W: f32 = 1020.0;
 
 impl SettingsPage {
     pub fn new() -> SettingsPage {
-        SettingsPage { focus: 0, scroll: 0.0, open: None }
+        SettingsPage { libraries_key: next_key(), focus: 0, scroll: 0.0, open: None }
     }
 
     fn rows() -> Vec<Row> {
@@ -364,6 +404,13 @@ impl SettingsPage {
                     s.hidden_tabs.push(tab.key().to_string());
                 }
             }
+            Row::Pinned(i) => {
+                let Some((id, name, collection)) = library(i) else { return Nav::Stay };
+                s.pinned.retain(|pin| pin.id != id);
+                if chosen == "pin" {
+                    s.pinned.push(Pin { id, name: name.to_string(), collection });
+                }
+            }
             // at once: everything, this page too, draws in it from the next frame
             Row::UiLanguage => {
                 s.ui_language = chosen.into();
@@ -376,7 +423,28 @@ impl SettingsPage {
 }
 
 impl Page for SettingsPage {
-    fn event(&mut self, _event: &Event, _env: &mut Env) {}
+    fn shown(&mut self, env: &mut Env) {
+        env.worker.send(Command::Libraries { key: self.libraries_key });
+    }
+
+    fn event(&mut self, event: &Event, _env: &mut Env) {
+        if let Event::Libraries { key, cards } = event
+            && *key == self.libraries_key
+            && let Ok(mut libraries) = LIBRARIES.lock()
+        {
+            // names live as long as the app (a handful of short strings, kept once each)
+            *libraries = cards
+                .iter()
+                .map(|card| {
+                    let name: &'static str = libraries
+                        .iter()
+                        .find(|(id, name, _)| *id == card.id && *name == card.title)
+                        .map_or_else(|| Box::leak(card.title.clone().into_boxed_str()) as &'static str, |(_, name, _)| *name);
+                    (card.id.clone(), name, card.collection.clone())
+                })
+                .collect();
+        }
+    }
 
     /// The pointer: a setting (area 0) or one of the open setting's options (area 1).
     fn hover(&mut self, spot: Spot) {

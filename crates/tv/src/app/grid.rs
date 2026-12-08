@@ -459,6 +459,10 @@ impl GridPage {
 }
 
 impl Page for GridPage {
+    fn wants_bar(&self) -> bool {
+        true
+    }
+
     fn shown(&mut self, env: &mut Env) {
         if !self.started {
             self.started = true;
@@ -589,7 +593,7 @@ impl Page for GridPage {
                 match key {
                     Key::Left => self.zone = Zone::Header(i.saturating_sub(1)),
                     Key::Right => self.zone = Zone::Header((i + 1).min(self.header_len() - 1)),
-                    Key::Up => return if matches!(self.kind, Kind2::Folder { .. }) { Nav::Stay } else { Nav::Bar },
+                    Key::Up => return Nav::Bar,
                     Key::Down => {
                         self.zone = if self.has_pills() {
                             self.pills.focus = self.pills.selected;
@@ -638,8 +642,8 @@ impl Page for GridPage {
         if self.field.tick() {
             self.refresh();
         }
-        let folder = matches!(self.kind, Kind2::Folder { .. });
-        let header_y = if folder { 64.0 } else { 136.0 };
+        // every grid sits under the top bar, a library opened from a row too
+        let header_y = 136.0;
         let focus = |zone| focused && self.zone == zone;
         let mut lists: Vec<(&Dropdown, f32, usize)> = Vec::new();
         if self.kind == Kind2::Search {
@@ -670,7 +674,7 @@ impl Page for GridPage {
         if self.has_pills() {
             self.pills.draw(ui, PAD, header_y + 90.0, 1824.0, focus(Zone::Pills));
         }
-        let top = if folder { self.grid_top() - 72.0 } else { self.grid_top() };
+        let top = self.grid_top();
         if self.waiting_for_search() {
             ui.text_centered(Font::SemiBold, 30.0, 960.0, top + 140.0, t("Films, series, episodes, albums, artists and songs"), DIM);
             ui.text_centered(Font::Regular, 24.0, 960.0, top + 190.0, t("Press OK on the field, or just start typing."), DIM);

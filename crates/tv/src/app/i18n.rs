@@ -401,6 +401,10 @@ static ENTRIES: &[[&str; 6]] = &[
     ["COLLECTION", "COLECCIÓN", "COLEÇÃO", "COLLECTION", "SAMMLUNG", "COLLEZIONE"],
     ["PLAYLIST", "LISTA", "PLAYLIST", "PLAYLIST", "PLAYLIST", "PLAYLIST"],
     ["LIBRARY", "BIBLIOTECA", "BIBLIOTECA", "BIBLIOTHÈQUE", "BIBLIOTHEK", "LIBRERIA"],
+    ["PIN LIBRARIES TO THE TOP BAR", "FIJAR BIBLIOTECAS EN LA BARRA", "FIXAR BIBLIOTECAS NA BARRA", "ÉPINGLER DES BIBLIOTHÈQUES À LA BARRE",
+        "BIBLIOTHEKEN IN DER LEISTE ANHEFTEN", "FISSA LE LIBRERIE NELLA BARRA"],
+    ["Pinned", "Fijada", "Fixada", "Épinglée", "Angeheftet", "Fissata"],
+    ["Not pinned", "Sin fijar", "Não fixada", "Non épinglée", "Nicht angeheftet", "Non fissata"],
     // a title's page
     ["More like this", "Más títulos similares", "Mais como este", "Dans le même genre", "Mehr davon", "Altri simili"],
     ["Add to favourites", "Añadir a favoritos", "Adicionar aos favoritos",
