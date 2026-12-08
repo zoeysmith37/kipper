@@ -1,10 +1,11 @@
-//! The app: a screen at a time before the catalog (start, sign-in code, profiles), then the catalog: a top bar of
-//! tabs over the tab's page. Pages opened from them (a show, an artist, settings from the profiles) stack on top,
-//! and a dialog can cover everything. Driven by the remote and by what the worker sends back; drawing is immediate
-//! mode, each frame draws the current state. docs/state-machines.md has the screens' transitions.
+//! The app: a screen at a time before the catalog (starting, then signing in), then the catalog: a top bar of tabs
+//! over the tab's page. Pages opened from them (a series, an album, a library) stack on top, and a dialog can cover
+//! everything. Driven by the remote (or a keyboard and mouse) and by what the worker sends back; drawing is
+//! immediate mode, each frame draws the current state. docs/state-machines.md has the screens' transitions.
 
+mod album;
 mod alert;
-mod artist;
+mod blurhash;
 mod controls;
 mod feed;
 mod grid;
@@ -12,12 +13,7 @@ mod home;
 pub mod i18n;
 mod images;
 mod keyboard;
-mod languages;
-mod music;
-mod player;
 pub mod pointer;
-mod profile_edit;
-mod profiles;
 mod settings;
 mod show;
 mod signin;
@@ -29,8 +25,7 @@ pub mod worker;
 use std::collections::HashMap;
 use std::time::Instant;
 
-use crunchy_core::account::{Profile, Profiles};
-use crunchy_core::model::{Card, Kind};
+use kipper_jf::model::{Card, Kind};
 
 use crate::gfx::{Font, Rect, Renderer};
 use crate::platform::{self, Input, Key};
@@ -39,10 +34,11 @@ use i18n::Text;
 use images::Images;
 use pointer::{Act, Hit, Hits, Layer, Spot};
 use settings::Settings;
+use signin::{SignIn, SignInNav};
 use theme::*;
 use topbar::{BarNav, Tab, TopBar};
 use ui::Ui;
-use worker::{Command, Event, Worker};
+use worker::{Account, Command, Event, Worker};
 
 /// What a page asks of the app after a key.
 pub enum Nav {
@@ -51,45 +47,23 @@ pub enum Nav {
     Bar,
     /// the page has nothing to do with Back: the app goes back
     Back,
-    /// open what a card shows (a show page, an artist)
+    /// open what a card shows (a series' page, an album, a library)
     Open(Card),
     /// a page over the current one
     Push(Box<dyn Page>),
     /// the settings changed: save them and let every page know
     SettingsChanged,
-    /// back to the profiles
-    SwitchProfile,
-    SelectProfile(String),
     Alert(Alert),
     Toast(Text),
-    /// play an episode or movie (from where it was left)
-    Play(Card),
-}
-
-/// What the account is: its profiles, the one chosen, and the language lists once loaded.
-#[derive(Default)]
-pub struct Account {
-    pub profiles: Profiles,
-    pub current: Option<String>,
-    pub premium: bool,
-    pub languages: Option<(Vec<(String, String)>, Vec<(String, String)>)>,
-}
-
-impl Account {
-    pub fn profile(&self) -> Option<&Profile> {
-        self.current.as_ref().and_then(|id| self.profiles.list.iter().find(|p| &p.id == id))
-    }
-
-    /// The audio the profile plays in, as the player asks for it (also what episodes are looked up ahead in).
-    pub fn audio(&self) -> Option<String> {
-        self.profile().map(|profile| profile.audio_language.clone()).filter(|audio| !audio.is_empty())
-    }
+    /// play an episode, film or song (from where it was left); iteration 1 shows a toast instead
+    Play(#[allow(dead_code)] Card),
 }
 
 pub struct State {
     pub settings: Settings,
-    pub account: Account,
-    /// how many times the player closed after playing: pages showing progress reload when it moves
+    /// who's signed in, once someone is
+    pub account: Option<Account>,
+    /// bumped when something was marked watched or played: pages showing progress reload when it moves
     pub watched: u64,
 }
 
@@ -103,6 +77,10 @@ pub trait Page {
     /// Draws the page. `focused` is false while the top bar has the focus.
     fn draw(&mut self, ui: &mut Ui, state: &State, focused: bool);
     fn key(&mut self, key: Key, env: &mut Env) -> Nav;
+    /// A character typed on a real keyboard (backspace as `\u{8}`). Returns whether the page took it.
+    fn text(&mut self, _c: char) -> bool {
+        false
+    }
     /// The pointer is on something the page drew with `spot`: the focus goes there.
     fn hover(&mut self, _spot: Spot) {}
     /// The pointer moved (anywhere). Returns whether that brought something up (what's under it is looked at again).
@@ -131,35 +109,19 @@ pub trait Page {
     fn finished(&self) -> bool {
         false
     }
-    /// The page shows video under it: the frame starts transparent.
-    fn transparent(&self) -> bool {
-        false
-    }
-    /// The page played something (when it closes, progress shown elsewhere is out of date).
-    fn played(&self) -> bool {
-        false
-    }
 }
 
 enum Screen {
-    /// launch, and after signing out: the saved session is being checked. When that fails (no network yet,
-    /// Crunchyroll down) it says so and goes again by itself, sooner with OK.
+    /// launch: the saved session is being checked. When that fails (no network yet, the server down) it says so and
+    /// goes again by itself, sooner with OK; Back gives up on it and goes to choosing a server.
     Starting { failed: Option<Text>, failures: u32, retry_at: Option<Instant> },
-    /// a profile was chosen: the skeleton until it's the session's (Back goes back to the profiles)
-    Switching(String),
-    /// `failed`: no code could be had (OK asks again)
-    SignIn { code: Option<String>, expired: bool, failed: Option<Text> },
-    Profiles(profiles::ProfilesScreen),
+    SignIn(Box<SignIn>),
     Main(Box<Main>),
 }
 
 impl Screen {
     fn starting() -> Screen {
         Screen::Starting { failed: None, failures: 0, retry_at: None }
-    }
-
-    fn sign_in() -> Screen {
-        Screen::SignIn { code: None, expired: false, failed: None }
     }
 }
 
@@ -170,7 +132,7 @@ struct Main {
     pages: HashMap<Tab, Box<dyn Page>>,
 }
 
-pub struct CrunchyApp {
+pub struct KipperApp {
     worker: Worker,
     images: Images,
     screen: Screen,
@@ -181,8 +143,8 @@ pub struct CrunchyApp {
     message: Option<(Text, Instant)>,
     last: Instant,
     started: Instant,
-    /// when a profile was chosen, to log how long the home's first row took
-    profile_at: Option<Instant>,
+    /// when the catalog opened, to log how long the home's first row took
+    signed_in_at: Option<Instant>,
     frame: u64,
     /// what can be clicked, as drawn: this frame's being filled, the last one's looked in
     hits: Hits,
@@ -193,58 +155,39 @@ pub struct CrunchyApp {
     pressed: Option<(Instant, bool)>,
 }
 
-impl CrunchyApp {
-    pub fn new() -> CrunchyApp {
+impl KipperApp {
+    pub fn new() -> KipperApp {
         let dir = platform::data_dir();
-        eprintln!("crunchy: data in {}", dir.display());
+        eprintln!("kipper: data in {}", dir.display());
         let worker = Worker::start(dir.clone());
-        CrunchyApp::with_worker(worker, &dir)
+        KipperApp::with_worker(worker, &dir)
     }
 
-    fn with_worker(worker: Worker, dir: &std::path::Path) -> CrunchyApp {
-        let dir = dir.to_path_buf();
-        let settings = Settings::load(&dir);
-        crunchy_player::set_debug(settings.debug_log || std::env::var("CRUNCHY_DEBUG").is_ok_and(|v| v != "0"));
-        // overrides for the TV's Widevine library and the secure video path, if drm.json is there
-        #[cfg(target_os = "linux")]
-        crunchy_player::cdm::configure(crunchy_player::cdm::Config::from_file(&dir.join("drm.json")).unwrap_or_default());
+    fn with_worker(worker: Worker, dir: &std::path::Path) -> KipperApp {
+        let settings = Settings::load(dir);
+        crate::debug::set_debug(settings.debug_log || std::env::var("KIPPER_DEBUG").is_ok_and(|v| v != "0"));
         // before the first frame, which is drawn in it
         i18n::apply(&settings.ui_language);
         let (width, height) = settings.surface_size();
         platform::set_surface_size(width, height);
-        // CRUNCHY_DEMO=player (simulator): the player on a made-up episode, nothing signed in; player-last: the
-        // series' last episode
-        let demo_kind = std::env::var("CRUNCHY_DEMO").unwrap_or_default();
-        let demo = cfg!(not(target_os = "linux")) && demo_kind.starts_with("player");
-        if !demo {
-            worker.send(Command::Start);
-        }
-        let app = CrunchyApp {
+        worker.send(Command::Start);
+        KipperApp {
             worker,
             images: Images::default(),
             screen: Screen::starting(),
-            state: State { settings, account: Account::default(), watched: 0 },
+            state: State { settings, account: None, watched: 0 },
             stack: Vec::new(),
             alert: None,
             message: None,
             last: Instant::now(),
             started: Instant::now(),
-            profile_at: None,
+            signed_in_at: None,
             frame: 0,
             hits: Hits::default(),
             drawn: Vec::new(),
             hovered: None,
             pressed: None,
-        };
-        #[cfg(not(target_os = "linux"))]
-        let app = {
-            let mut app = app;
-            if demo {
-                app.apply(Nav::Push(Box::new(player::PlayerPage::demo(demo_kind == "player-last"))));
-            }
-            app
-        };
-        app
+        }
     }
 
     fn toast(&mut self, message: Text) {
@@ -260,10 +203,10 @@ impl CrunchyApp {
 
     fn handle_event(&mut self, event: Event) {
         match event {
-            Event::NeedsSignIn => {
+            Event::NeedsServer { last } => {
                 self.stack.clear();
-                self.screen = Screen::sign_in();
-                self.worker.send(Command::RequestCode);
+                self.state.account = None;
+                self.screen = Screen::SignIn(Box::new(SignIn::new(last, &self.worker)));
             }
             Event::StartFailed(message) => {
                 if let Screen::Starting { failed, failures, retry_at } = &mut self.screen {
@@ -272,85 +215,31 @@ impl CrunchyApp {
                     *failed = Some(message);
                 }
             }
-            Event::Code { user_code } => {
-                if let Screen::SignIn { code, expired, failed } = &mut self.screen {
-                    *code = Some(user_code);
-                    *expired = false;
-                    *failed = None;
-                }
+            Event::SignedIn(account) => {
+                eprintln!("kipper: signed in as {} on {} {:.2} s after start", account.user_name, account.server_name, self.started.elapsed().as_secs_f32());
+                self.state.account = Some(account);
+                self.stack.clear();
+                self.signed_in_at = Some(Instant::now());
+                self.open_main();
             }
-            Event::CodeFailed(message) => {
-                if let Screen::SignIn { code, failed, .. } = &mut self.screen {
-                    *code = None;
-                    *failed = Some(message);
-                }
-            }
-            Event::CodeExpired => {
-                if let Screen::SignIn { expired, .. } = &mut self.screen {
-                    *expired = true;
-                }
-            }
-            Event::Profiles(profiles) => {
-                let launching = matches!(self.screen, Screen::Starting { .. });
-                if launching {
-                    eprintln!("crunchy: profiles {:.2} s after start", self.started.elapsed().as_secs_f32());
-                }
-                self.state.account.profiles = profiles;
-                if matches!(self.screen, Screen::Starting { .. } | Screen::SignIn { .. }) {
-                    self.screen = Screen::Profiles(profiles::ProfilesScreen::new());
-                }
-                self.route(&Event::ProfileSaved);
-                // the setting: at launch only (Back from Home still comes to the picker), and only a profile still there
-                let last = self.state.settings.last_profile.clone().filter(|id| {
-                    self.state.settings.open_last_profile && self.state.account.profiles.list.iter().any(|p| &p.id == id)
-                });
-                if launching && let Some(id) = last {
-                    self.apply(Nav::SelectProfile(id));
-                }
-            }
-            // only the profile still being switched to: Back may have left for the profiles meanwhile
-            Event::ProfileReady(id, premium) => match &self.screen {
-                Screen::Switching(wanted) if *wanted == id => {
-                    self.profile_at = Some(Instant::now());
-                    self.state.account.current = Some(id);
-                    self.state.account.premium = premium;
-                    self.open_main();
-                }
-                _ => eprintln!("crunchy: profile {id} ready, but no longer wanted"),
-            },
-            Event::ProfileFailed(id) => {
-                if matches!(&self.screen, Screen::Switching(wanted) if *wanted == id) {
-                    self.screen = Screen::Profiles(profiles::ProfilesScreen::new());
-                }
-            }
-            Event::ContentLanguage => {
-                // everything shown was in the old language: start the catalog over, staying on the tab
-                if let Screen::Main(main) = &mut self.screen {
-                    let tab = main.bar.tab;
-                    let kept = main.pages.remove(&tab);
-                    let mut fresh = Main { bar: TopBar::new(&self.state), in_bar: main.in_bar, pages: HashMap::new() };
-                    fresh.bar.select(tab, &self.state);
-                    if let Some(page) = kept.filter(|_| tab == Tab::Settings) {
-                        fresh.pages.insert(tab, page);
-                    } else {
-                        let mut env = Env { worker: &self.worker, state: &mut self.state };
-                        show_tab(&mut fresh, tab, &mut env);
-                    }
-                    self.screen = Screen::Main(Box::new(fresh));
-                }
-            }
-            Event::Languages { audio, subtitles } => self.state.account.languages = Some((audio, subtitles)),
             Event::Image { url, width, height, format, pixels } => self.images.arrived(url, width, height, format, pixels),
             Event::ImageFailed(url) => self.images.failed(url),
             Event::Error(message) => self.toast(message),
             Event::Info(message) => self.toast(message),
+            Event::Played(..) => {
+                self.state.watched += 1;
+                self.route(&event);
+            }
             other => {
                 if let Event::Row { index: 0, .. } = &other
-                    && let Some(at) = self.profile_at.take()
+                    && let Some(at) = self.signed_in_at.take()
                 {
-                    eprintln!("crunchy: the home's first row {:.2} s after the profile", at.elapsed().as_secs_f32());
+                    eprintln!("kipper: the home's first row {:.2} s after signing in", at.elapsed().as_secs_f32());
                 }
-                self.route(&other)
+                if let Screen::SignIn(sign_in) = &mut self.screen {
+                    sign_in.event(&other, &self.worker);
+                }
+                self.route(&other);
             }
         }
     }
@@ -383,10 +272,6 @@ impl CrunchyApp {
                             self.screen = Screen::starting();
                             self.worker.send(Command::SignOut);
                         }
-                        AlertAction::DeleteProfile(id) => {
-                            self.worker.send(Command::DeleteProfile(id));
-                            self.stack.pop();
-                        }
                         AlertAction::Close => {}
                     }
                 }
@@ -397,9 +282,7 @@ impl CrunchyApp {
         let nav = if let Some(page) = self.stack.last_mut() {
             match page.key(key, &mut env) {
                 Nav::Back | Nav::Bar => {
-                    if self.stack.pop().is_some_and(|page| page.played()) {
-                        env.state.watched += 1;
-                    }
+                    self.stack.pop();
                     Nav::Stay
                 }
                 other => other,
@@ -407,31 +290,23 @@ impl CrunchyApp {
         } else {
             match &mut self.screen {
                 Screen::Starting { failed, retry_at, .. } => {
-                    // OK after a failure: again now rather than when it's due
-                    if key == Key::Ok && failed.is_some() {
-                        *retry_at = None;
-                        self.worker.send(Command::Start);
-                    }
-                    return key != Key::Back;
-                }
-                Screen::Switching(_) => {
-                    if key == Key::Back {
-                        self.screen = Screen::Profiles(profiles::ProfilesScreen::new());
-                    }
-                    return true;
-                }
-                Screen::SignIn { expired, failed, .. } => {
                     match key {
-                        Key::Back => return false,
-                        Key::Ok if *expired || failed.is_some() => {
-                            self.screen = Screen::sign_in();
-                            self.worker.send(Command::RequestCode);
+                        // OK after a failure: again now rather than when it's due
+                        Key::Ok if failed.is_some() => {
+                            *retry_at = None;
+                            self.worker.send(Command::Start);
                         }
+                        // give up on the saved server and choose another
+                        Key::Back if failed.is_some() => self.worker.send(Command::SignOut),
+                        Key::Back => return false,
                         _ => {}
                     }
                     return true;
                 }
-                Screen::Profiles(screen) => screen.key(key, &mut env),
+                Screen::SignIn(sign_in) => match sign_in.key(key, &self.worker) {
+                    SignInNav::Stay => Nav::Stay,
+                    SignInNav::Quit => Nav::Alert(Alert::new(Text::Key("Exit Kipper?"), None, AlertAction::Quit)),
+                },
                 Screen::Main(main) => {
                     if main.in_bar {
                         match main.bar.key(key) {
@@ -467,6 +342,37 @@ impl CrunchyApp {
         true
     }
 
+    /// A character typed on a real keyboard: the page (or sign-in step) with a field takes it; anywhere else in the
+    /// catalog a letter starts a search, and a backspace is Back. Returns `false` to quit.
+    fn handle_text(&mut self, c: char) -> bool {
+        if self.alert.is_some() {
+            return true;
+        }
+        let taken = match (self.stack.last_mut(), &mut self.screen) {
+            (Some(page), _) => page.text(c),
+            (None, Screen::SignIn(sign_in)) => sign_in.text(c),
+            (None, Screen::Main(main)) => {
+                let tab = main.bar.tab;
+                let taken = main.pages.get_mut(&tab).is_some_and(|page| page.text(c));
+                if !taken && c.is_alphanumeric() {
+                    // typing anywhere searches
+                    let mut env = Env { worker: &self.worker, state: &mut self.state };
+                    main.bar.select(Tab::Search, env.state);
+                    show_tab(main, Tab::Search, &mut env);
+                    main.in_bar = false;
+                    main.pages.get_mut(&Tab::Search).is_some_and(|page| page.text(c))
+                } else {
+                    taken
+                }
+            }
+            _ => false,
+        };
+        if !taken && c == '\u{8}' {
+            return self.handle_key(Key::Back);
+        }
+        true
+    }
+
     fn apply(&mut self, nav: Nav) {
         match nav {
             Nav::Stay | Nav::Bar | Nav::Back => {}
@@ -477,7 +383,7 @@ impl CrunchyApp {
             }
             Nav::SettingsChanged => {
                 self.state.settings.save();
-                crunchy_player::set_debug(self.state.settings.debug_log || std::env::var("CRUNCHY_DEBUG").is_ok_and(|v| v != "0"));
+                crate::debug::set_debug(self.state.settings.debug_log || std::env::var("KIPPER_DEBUG").is_ok_and(|v| v != "0"));
                 let (width, height) = self.state.settings.surface_size();
                 platform::set_surface_size(width, height);
                 if let Screen::Main(main) = &mut self.screen {
@@ -488,42 +394,27 @@ impl CrunchyApp {
                     }
                 }
             }
-            Nav::SwitchProfile => {
-                self.stack.clear();
-                self.screen = Screen::Profiles(profiles::ProfilesScreen::new());
-                self.worker.send(Command::Profiles);
-            }
-            Nav::SelectProfile(id) => {
-                self.worker.send(Command::SelectProfile(id.clone()));
-                self.state.account.current = Some(id.clone());
-                self.state.settings.last_profile = Some(id.clone());
-                self.state.settings.save();
-                // the skeleton until the profile is the session's
-                self.screen = Screen::Switching(id);
-            }
             Nav::Alert(alert) => self.alert = Some(alert),
             Nav::Toast(text) => self.toast(text),
-            Nav::Play(card) => self.apply(Nav::Push(Box::new(player::PlayerPage::new(card)))),
+            Nav::Play(_) => self.toast(show::NO_PLAYER),
         }
     }
 
     /// Opens what a card stands for.
     fn open(&mut self, card: Card) {
         let page: Box<dyn Page> = match card.kind {
-            Kind::Series | Kind::MovieListing => Box::new(show::ShowPage::new(card.id.clone(), card.kind, card, None)),
+            Kind::Series | Kind::Movie => Box::new(show::ShowPage::new(card.id.clone(), card, None)),
             Kind::Episode | Kind::Season => match card.series_id.clone() {
-                Some(id) => Box::new(show::ShowPage::new(id, Kind::Series, card.clone(), Some(card))),
+                Some(id) => Box::new(show::ShowPage::new(id, card.clone(), Some(card).filter(|c| c.kind == Kind::Episode))),
                 None => return,
             },
-            Kind::Movie => match card.series_id.clone() {
-                Some(id) => Box::new(show::ShowPage::new(id, Kind::MovieListing, card.clone(), Some(card))),
-                None => return,
+            Kind::Album => Box::new(album::AlbumPage::new(card)),
+            Kind::Song => match card.album_id.clone() {
+                Some(id) => Box::new(album::AlbumPage::new(Card { id, kind: Kind::Album, ..card })),
+                None => return self.toast(show::NO_PLAYER),
             },
-            Kind::Artist => Box::new(artist::ArtistPage::new(card)),
-            Kind::MusicVideo | Kind::Concert => {
-                self.toast(show::NO_PLAYER);
-                return;
-            }
+            Kind::Library | Kind::BoxSet | Kind::Playlist | Kind::Artist => Box::new(grid::GridPage::folder(&card)),
+            Kind::Video => return self.toast(show::NO_PLAYER),
         };
         self.apply(Nav::Push(page));
     }
@@ -532,7 +423,7 @@ impl CrunchyApp {
 /// One press of OK can arrive both as the pointer's button and as the key: the second within this is the same press.
 const SAME_PRESS: std::time::Duration = std::time::Duration::from_millis(250);
 
-impl CrunchyApp {
+impl KipperApp {
     /// What the remote did. Returns `false` to quit.
     fn handle_input(&mut self, input: Input, now: Instant) -> bool {
         match input {
@@ -556,6 +447,7 @@ impl CrunchyApp {
                 pointer::set_led(false);
                 self.handle_key(key)
             }
+            Input::Text(c) => self.handle_text(c),
             Input::Move(x, y) => {
                 self.hits.at = Some((x, y));
                 if self.alert.is_none()
@@ -654,7 +546,7 @@ impl CrunchyApp {
                     page.hover(hit.spot);
                 } else {
                     match &mut self.screen {
-                        Screen::Profiles(screen) => screen.hover(hit.spot),
+                        Screen::SignIn(sign_in) => sign_in.hover(hit.spot),
                         Screen::Main(main) => {
                             main.in_bar = false;
                             main.bar.leave();
@@ -672,11 +564,8 @@ impl CrunchyApp {
     /// A click at `(x, y)`. Returns `false` to quit.
     fn click(&mut self, x: f32, y: f32) -> bool {
         let Some(hit) = pointer::under(&self.drawn, x, y, self.alert.is_some()) else {
-            // the screens before the catalog have nothing to point at: a click anywhere is OK (try again)
-            if self.alert.is_none()
-                && self.stack.is_empty()
-                && matches!(self.screen, Screen::Starting { .. } | Screen::SignIn { .. })
-            {
+            // the starting screen has nothing to point at: a click anywhere is OK (try again)
+            if self.alert.is_none() && self.stack.is_empty() && matches!(self.screen, Screen::Starting { .. }) {
                 return self.handle_key(Key::Ok);
             }
             return true;
@@ -729,10 +618,10 @@ impl CrunchyApp {
     }
 }
 
-/// Back on a tab: from any tab to Inicio, and from Inicio to the profiles.
+/// Back on a tab: from any tab to Home, and from Home it asks before leaving.
 fn back_to_home(main: &mut Main, env: &mut Env) -> Nav {
     if main.bar.tab == Tab::Home {
-        return Nav::SwitchProfile;
+        return Nav::Alert(Alert::new(Text::Key("Exit Kipper?"), None, AlertAction::Quit));
     }
     main.bar.select(Tab::Home, env.state);
     show_tab(main, Tab::Home, env);
@@ -749,15 +638,12 @@ fn show_tab(main: &mut Main, tab: Tab, env: &mut Env) {
 fn new_page(tab: Tab) -> Box<dyn Page> {
     match tab {
         Tab::Home => Box::new(home::HomePage::new()),
-        Tab::Music => Box::new(music::MusicPage::new()),
-        Tab::Settings => Box::new(settings::SettingsPage::new(false)),
-        Tab::MyList => Box::new(grid::GridPage::my_list()),
-        Tab::Simulcast => Box::new(grid::GridPage::simulcast()),
-        other => Box::new(grid::GridPage::catalog(other)),
+        Tab::Settings => Box::new(settings::SettingsPage::new()),
+        other => Box::new(grid::GridPage::tab(other)),
     }
 }
 
-impl platform::App for CrunchyApp {
+impl platform::App for KipperApp {
     fn frame(&mut self, gfx: &mut Renderer, input: &[Input]) -> bool {
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(0.1);
@@ -765,8 +651,8 @@ impl platform::App for CrunchyApp {
         // the screen's size decides how big pictures are asked for
         let (_, fb_height) = gfx.framebuffer();
         let scale = fb_height as f32 / 1080.0;
-        if (scale - crunchy_core::model::display_scale()).abs() > 0.01 || self.frame == 0 {
-            crunchy_core::model::set_display_scale(scale);
+        if (scale - kipper_jf::model::display_scale()).abs() > 0.01 || self.frame == 0 {
+            kipper_jf::model::set_display_scale(scale);
             self.images.set_scale(scale);
         }
         self.frame += 1;
@@ -777,18 +663,14 @@ impl platform::App for CrunchyApp {
                 return false;
             }
         }
-        if self.stack.last().is_some_and(|page| page.finished())
-            && self.stack.pop().is_some_and(|page| page.played())
-        {
-            self.state.watched += 1;
+        if self.stack.last().is_some_and(|page| page.finished()) {
+            self.stack.pop();
         }
 
-        let video = self.stack.last().is_some_and(|page| page.transparent());
-        gfx.begin(if video { crate::gfx::Color(0.0, 0.0, 0.0, 0.0) } else { BG });
+        gfx.begin(BG);
         let t = (now - self.started).as_secs_f32();
-        let premium = self.state.account.premium;
         self.drawn = self.hits.take();
-        let mut ui = Ui { gfx, images: &mut self.images, worker: &self.worker, dt, t, premium, hits: &mut self.hits };
+        let mut ui = Ui { gfx, images: &mut self.images, worker: &self.worker, dt, t, hits: &mut self.hits };
         if let Some(page) = self.stack.last_mut() {
             page.draw(&mut ui, &self.state, self.alert.is_none());
         } else {
@@ -797,12 +679,7 @@ impl platform::App for CrunchyApp {
                     let failed = failed.as_ref().map(|message| message.get());
                     signin::draw_starting(&mut ui, failed.as_deref());
                 }
-                Screen::Switching(_) => signin::draw_starting(&mut ui, None),
-                Screen::SignIn { code, expired, failed } => {
-                    let failed = failed.as_ref().map(|message| message.get());
-                    signin::draw_sign_in(&mut ui, code.as_deref(), *expired, failed.as_deref());
-                }
-                Screen::Profiles(screen) => screen.draw(&mut ui, &self.state),
+                Screen::SignIn(sign_in) => sign_in.draw(&mut ui),
                 Screen::Main(main) => {
                     let tab = main.bar.tab;
                     if main.in_bar && main.bar.idle() && main.pages.get_mut(&tab).is_some_and(|page| page.take_focus()) {
@@ -837,7 +714,7 @@ impl platform::App for CrunchyApp {
     }
 }
 
-/// What the pages' tests act with: settings in a folder of their own, no account, a worker with nothing behind it.
+/// What the pages' tests act with: settings in a folder of their own, nobody signed in, a worker with nothing behind.
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
@@ -845,13 +722,13 @@ pub(crate) mod testing {
     pub fn dir() -> std::path::PathBuf {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("crunchy-test-{}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kipper-test-{}-{n}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         dir
     }
 
     pub fn state() -> State {
-        State { settings: Settings::load(&dir()), account: Account::default(), watched: 0 }
+        State { settings: Settings::load(&dir()), account: None, watched: 0 }
     }
 
     /// The commands sent so far.
@@ -866,208 +743,69 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::testing::sent;
     use super::*;
-    use crunchy_core::account::Profile;
 
-    fn app() -> (CrunchyApp, tokio::sync::mpsc::UnboundedReceiver<Command>, std::sync::mpsc::Sender<Event>) {
-        let (worker, commands, events) = Worker::detached();
-        let app = CrunchyApp::with_worker(worker, &testing::dir());
+    fn app() -> (KipperApp, tokio::sync::mpsc::UnboundedReceiver<Command>, std::sync::mpsc::Sender<Event>) {
+        let (worker, mut commands, events) = Worker::detached();
+        let app = KipperApp::with_worker(worker, &testing::dir());
+        assert!(matches!(sent(&mut commands)[..], [Command::Start]), "the saved session is checked first");
         (app, commands, events)
     }
 
-    fn profiles(ids: &[&str]) -> Profiles {
-        Profiles {
-            list: ids.iter().map(|id| Profile { id: id.to_string(), ..Default::default() }).collect(),
-            ..Default::default()
-        }
-    }
-
-    fn hit(x: f32, layer: Layer, spot: Spot) -> Hit {
-        Hit { rect: Rect::new(x, 0.0, 100.0, 100.0), layer, spot, act: Act::Focus }
+    fn account() -> Account {
+        Account { server_name: "Attic".into(), user_name: "Zoey".into(), ..Default::default() }
     }
 
     #[test]
-    fn the_pointer_focuses_what_its_on_and_a_click_is_ok_there() {
+    fn no_session_goes_to_choosing_a_server_and_signing_in_opens_home() {
         let (mut app, mut commands, events) = app();
-        events.send(Event::Profiles(profiles(&["a", "b"]))).unwrap();
+        events.send(Event::NeedsServer { last: None }).unwrap();
         app.tick(Instant::now());
-        sent(&mut commands);
-        // what the profiles screen drew: the two pictures (area 1)
-        app.drawn = vec![hit(0.0, Layer::Page, Spot::new(1, 0, 0)), hit(200.0, Layer::Page, Spot::new(1, 0, 1))];
-        let now = Instant::now();
-        assert!(app.handle_input(Input::Move(250.0, 50.0), now));
-        assert!(pointer::led(), "lists hold still while the pointer leads");
-        assert!(app.handle_input(Input::Click, now));
-        assert!(matches!(&app.screen, Screen::Switching(id) if id == "b"), "the one under the pointer, not the first");
-        assert!(!pointer::led(), "after a click, lists catch up with the focus");
+        assert!(matches!(app.screen, Screen::SignIn(_)));
+        assert!(matches!(sent(&mut commands)[..], [Command::Discover]));
+        events.send(Event::SignedIn(account())).unwrap();
+        app.tick(Instant::now());
+        assert!(matches!(&app.screen, Screen::Main(main) if main.bar.tab == Tab::Home));
+        assert!(sent(&mut commands).iter().any(|c| matches!(c, Command::LoadHome { .. })), "the home loads at once");
     }
 
     #[test]
-    fn after_the_arrows_ok_is_the_focus_not_where_the_pointer_was() {
+    fn a_session_that_couldnt_be_checked_is_tried_again_and_back_gives_up_on_it() {
         let (mut app, mut commands, events) = app();
-        events.send(Event::Profiles(profiles(&["a", "b"]))).unwrap();
+        events.send(Event::StartFailed(Text::Plain("no route to host".into()))).unwrap();
         app.tick(Instant::now());
-        sent(&mut commands);
-        app.drawn = vec![hit(0.0, Layer::Page, Spot::new(1, 0, 0)), hit(200.0, Layer::Page, Spot::new(1, 0, 1))];
-        let now = Instant::now();
-        app.handle_input(Input::Move(250.0, 50.0), now);
-        // the remote's arrows hide the pointer: OK is a key again, on what the arrows reached
-        app.handle_input(Input::Key(Key::Left), now);
-        app.handle_input(Input::Key(Key::Ok), now);
-        assert!(matches!(&app.screen, Screen::Switching(id) if id == "a"));
+        assert!(matches!(app.screen, Screen::Starting { failed: Some(_), .. }));
+        app.handle_key(Key::Ok);
+        assert!(matches!(sent(&mut commands)[..], [Command::Start]), "OK tries again now");
+        app.handle_key(Key::Back);
+        assert!(matches!(sent(&mut commands)[..], [Command::SignOut]), "Back chooses another server");
     }
 
     #[test]
-    fn one_press_that_comes_as_a_click_and_as_ok_counts_once() {
-        let (mut app, mut commands, events) = app();
-        sent(&mut commands);
-        events.send(Event::StartFailed(Text::Plain("dns".into()))).unwrap();
-        let now = Instant::now();
-        app.tick(now);
-        // nothing drawn to point at: a click is OK (try again)
-        app.hits.at = Some((10.0, 10.0));
-        app.handle_input(Input::Click, now);
-        assert!(matches!(sent(&mut commands)[..], [Command::Start]));
-        app.handle_input(Input::Key(Key::Ok), now + std::time::Duration::from_millis(40));
-        assert!(sent(&mut commands).is_empty(), "the key half of the same press");
-        app.handle_input(Input::Key(Key::Ok), now + std::time::Duration::from_millis(600));
-        assert!(matches!(sent(&mut commands)[..], [Command::Start]), "a press of its own later");
+    fn cards_open_the_page_for_what_they_are() {
+        let (mut app, _commands, events) = app();
+        events.send(Event::SignedIn(account())).unwrap();
+        app.tick(Instant::now());
+        let episode = Card { id: "e".into(), kind: Kind::Episode, series_id: Some("s".into()), ..Default::default() };
+        app.open(episode);
+        let album = Card { id: "a".into(), kind: Kind::Album, ..Default::default() };
+        app.open(album);
+        let library = Card { id: "l".into(), kind: Kind::Library, collection: Some("movies".into()), ..Default::default() };
+        app.open(library);
+        assert_eq!(app.stack.len(), 3, "a series page, an album page and a library grid");
+        let video = Card { id: "v".into(), kind: Kind::Video, ..Default::default() };
+        app.open(video);
+        assert_eq!(app.stack.len(), 3, "a video has no page of its own yet: it says playback is coming");
+        assert!(app.message.is_some());
     }
 
     #[test]
-    fn under_a_dialog_only_its_buttons_answer_the_pointer() {
-        let (mut app, mut commands, events) = app();
-        events.send(Event::Profiles(profiles(&["a", "b"]))).unwrap();
+    fn typing_in_the_catalog_starts_a_search() {
+        let (mut app, _commands, events) = app();
+        events.send(Event::SignedIn(account())).unwrap();
         app.tick(Instant::now());
-        sent(&mut commands);
-        app.alert = Some(Alert::new(Text::Key("Exit the app?"), None, AlertAction::Quit));
-        app.drawn = vec![hit(200.0, Layer::Page, Spot::new(1, 0, 1)), hit(0.0, Layer::Alert, Spot::new(0, 0, 0))];
-        let now = Instant::now();
-        assert!(app.handle_input(Input::Move(250.0, 50.0), now));
-        assert!(app.handle_input(Input::Click, now), "a click on the profile behind doesn't reach it");
-        assert!(matches!(app.screen, Screen::Profiles(_)));
-        assert!(app.alert.is_some());
-        app.handle_input(Input::Move(50.0, 50.0), now);
-        assert!(app.handle_input(Input::Click, now), "Cancel under the pointer");
-        assert!(app.alert.is_none(), "cancelled, not quit");
-    }
-
-    #[test]
-    fn a_failed_start_goes_again_by_itself_and_sooner_with_ok() {
-        let (mut app, mut commands, events) = app();
-        assert!(matches!(sent(&mut commands)[..], [Command::Start]));
-        events.send(Event::StartFailed(Text::Plain("dns".into()))).unwrap();
-        let now = Instant::now();
-        app.tick(now);
-        assert!(matches!(&app.screen, Screen::Starting { failed: Some(_), failures: 1, retry_at: Some(_) }));
-        // before: the skeleton stayed for good, with no way on but quitting
-        assert!(app.handle_key(Key::Ok), "OK doesn't quit");
-        assert!(matches!(sent(&mut commands)[..], [Command::Start]), "OK goes again now");
-        events.send(Event::StartFailed(Text::Plain("dns".into()))).unwrap();
-        app.tick(now);
-        assert!(sent(&mut commands).is_empty(), "not straight away");
-        app.tick(now + Duration::from_secs(3600));
-        assert!(matches!(sent(&mut commands)[..], [Command::Start]), "again once it's due");
-        app.tick(now + Duration::from_secs(7200));
-        assert!(sent(&mut commands).is_empty(), "once per failure, not every frame");
-    }
-
-    #[test]
-    fn a_sign_in_code_that_couldnt_be_had_is_asked_for_again_with_ok() {
-        let (mut app, mut commands, events) = app();
-        sent(&mut commands);
-        events.send(Event::NeedsSignIn).unwrap();
-        app.tick(Instant::now());
-        assert!(matches!(sent(&mut commands)[..], [Command::RequestCode]));
-        // the morning of 8 December: the TV's clock made every certificate "not valid yet"
-        events.send(Event::CodeFailed(Text::Plain("certificate not valid yet".into()))).unwrap();
-        app.tick(Instant::now());
-        assert!(matches!(&app.screen, Screen::SignIn { code: None, failed: Some(_), .. }));
-        assert!(app.handle_key(Key::Ok));
-        assert!(matches!(sent(&mut commands)[..], [Command::RequestCode]), "before: OK did nothing");
-        assert!(matches!(&app.screen, Screen::SignIn { code: None, expired: false, failed: None }));
-        events.send(Event::Code { user_code: "ABC123".into() }).unwrap();
-        app.tick(Instant::now());
-        assert!(matches!(&app.screen, Screen::SignIn { code: Some(code), .. } if code == "ABC123"));
-        assert!(app.handle_key(Key::Ok));
-        assert!(sent(&mut commands).is_empty(), "a code on screen isn't replaced by OK");
-    }
-
-    #[test]
-    fn back_while_a_profile_loads_goes_back_to_the_profiles_and_its_late_answer_is_dropped() {
-        let (mut app, mut commands, events) = app();
-        events.send(Event::Profiles(profiles(&["a", "b"]))).unwrap();
-        app.tick(Instant::now());
-        assert!(matches!(app.screen, Screen::Profiles(_)));
-        sent(&mut commands);
-        app.apply(Nav::SelectProfile("a".into()));
-        assert!(matches!(&app.screen, Screen::Switching(id) if id == "a"));
-        assert!(matches!(&sent(&mut commands)[..], [Command::SelectProfile(id)] if id == "a"));
-        // before: Back on the skeleton quit the app
-        assert!(app.handle_key(Key::Back), "Back doesn't quit");
-        assert!(matches!(app.screen, Screen::Profiles(_)));
-        events.send(Event::ProfileReady("a".into(), true)).unwrap();
-        app.tick(Instant::now());
-        assert!(matches!(app.screen, Screen::Profiles(_)), "the catalog doesn't open over the profiles");
-        // another profile, with the first one's answer arriving late
-        app.apply(Nav::SelectProfile("b".into()));
-        events.send(Event::ProfileReady("a".into(), true)).unwrap();
-        app.tick(Instant::now());
-        assert!(matches!(&app.screen, Screen::Switching(id) if id == "b"));
-        events.send(Event::ProfileReady("b".into(), false)).unwrap();
-        app.tick(Instant::now());
-        assert!(matches!(app.screen, Screen::Main(_)));
-        assert_eq!(app.state.account.current.as_deref(), Some("b"));
-    }
-
-    #[test]
-    fn the_last_profile_opens_at_launch_when_the_setting_says_so() {
-        let (mut app, mut commands, events) = app();
-        app.state.settings.open_last_profile = true;
-        app.state.settings.last_profile = Some("b".into());
-        sent(&mut commands);
-        events.send(Event::Profiles(profiles(&["a", "b"]))).unwrap();
-        app.tick(Instant::now());
-        assert!(matches!(&app.screen, Screen::Switching(id) if id == "b"));
-        assert!(matches!(&sent(&mut commands)[..], [Command::SelectProfile(id)] if id == "b"));
-        // Back from the skeleton, or later from Home, reaches the picker and stays there
-        assert!(app.handle_key(Key::Back));
-        events.send(Event::Profiles(profiles(&["a", "b"]))).unwrap();
-        app.tick(Instant::now());
-        assert!(matches!(app.screen, Screen::Profiles(_)), "not reopened: only at launch");
-    }
-
-    #[test]
-    fn a_last_profile_that_is_gone_or_a_setting_off_leaves_the_picker() {
-        for (setting, last) in [(true, "deleted"), (false, "a")] {
-            let (mut app, mut commands, events) = app();
-            app.state.settings.open_last_profile = setting;
-            app.state.settings.last_profile = Some(last.into());
-            sent(&mut commands);
-            events.send(Event::Profiles(profiles(&["a"]))).unwrap();
-            app.tick(Instant::now());
-            assert!(matches!(app.screen, Screen::Profiles(_)));
-            assert!(sent(&mut commands).is_empty());
-        }
-    }
-
-    #[test]
-    fn a_profile_that_couldnt_be_switched_to_leaves_the_profiles_up() {
-        let (mut app, mut commands, events) = app();
-        events.send(Event::Profiles(profiles(&["a"]))).unwrap();
-        app.tick(Instant::now());
-        app.apply(Nav::SelectProfile("a".into()));
-        sent(&mut commands);
-        events.send(Event::ProfileFailed("a".into())).unwrap();
-        app.tick(Instant::now());
-        assert!(matches!(app.screen, Screen::Profiles(_)), "before: the skeleton until the profiles came back");
-        // a stale failure for a profile no longer wanted changes nothing
-        app.apply(Nav::SelectProfile("a".into()));
-        events.send(Event::ProfileFailed("z".into())).unwrap();
-        app.tick(Instant::now());
-        assert!(matches!(&app.screen, Screen::Switching(id) if id == "a"));
+        app.handle_text('h');
+        assert!(matches!(&app.screen, Screen::Main(main) if main.bar.tab == Tab::Search));
     }
 }

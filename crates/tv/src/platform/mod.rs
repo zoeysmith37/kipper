@@ -1,14 +1,18 @@
 //! Where frames are drawn and keys come from: the TV (Wayland + EGL, OpenGL ES 2) or, on a computer, a window
 //! that simulates it (desktop OpenGL), both drawing through the same [`crate::gfx::Renderer`].
 
+// Until playback lands (iteration 2), the video window, upload thread and player's icons go unused, and each
+// build uses only its own half of the platform layer.
+#![allow(dead_code)]
+
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 use crate::gfx::Renderer;
 
-#[cfg(target_os = "macos")]
+#[cfg(not(webos))]
 pub mod desktop;
-#[cfg(target_os = "linux")]
+#[cfg(webos)]
 pub mod webos;
 
 /// Remote keys the app acts on.
@@ -37,6 +41,8 @@ pub enum Input {
     Wheel(i32),
     /// the pointer went away (hidden after the remote's arrows, or off the window)
     Leave,
+    /// a character typed on a real keyboard (the desktop; a USB keyboard on the TV): fields take it straight
+    Text(char),
 }
 
 /// What the platform drives: one call per frame with what the remote did since the last one.
@@ -47,7 +53,7 @@ pub trait App {
 
 /// The app's id on the TV (`pkg/appinfo.json`): its data folder, its window and its media pipeline go by it.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub const APP_ID: &str = "com.crunchyroll.webos.native";
+pub const APP_ID: &str = "org.kipper.tv";
 
 /// The id SAM launched the app with (`APPID`), else [`APP_ID`].
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -96,18 +102,23 @@ fn surface_size_wanted() -> (i32, i32) {
 
 /// A writable folder for the session, caches and logs: the first of the candidates the app can write to.
 pub fn data_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("CRUNCHY_DATA_DIR") {
+    if let Ok(dir) = std::env::var("KIPPER_DATA_DIR") {
         return PathBuf::from(dir);
     }
-    let candidates: Vec<PathBuf> = if cfg!(target_os = "linux") {
+    let candidates: Vec<PathBuf> = if cfg!(webos) {
         vec![
             // survives reinstalls; may not be writable for a sandboxed app
             PathBuf::from(format!("/media/developer/apps/usr/palm/data/{APP_ID}")),
-            std::env::var("HOME").map(|home| PathBuf::from(home).join(".crunchy")).unwrap_or_default(),
+            std::env::var("HOME").map(|home| PathBuf::from(home).join(".kipper")).unwrap_or_default(),
             PathBuf::from(format!("/tmp/{APP_ID}")),
         ]
     } else {
-        vec![std::env::temp_dir().join("crunchy-sim")]
+        // the desktop: the XDG data folder, else ~/.local/share
+        let data = std::env::var("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|_| std::env::var("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+            .unwrap_or_else(|_| std::env::temp_dir());
+        vec![data.join("kipper"), std::env::temp_dir().join("kipper")]
     };
     for dir in candidates.into_iter().filter(|dir| !dir.as_os_str().is_empty()) {
         let probe = dir.join(".write-test");
@@ -120,14 +131,14 @@ pub fn data_dir() -> PathBuf {
 }
 
 /// The language the TV's menus are in ("en-US"): `localeInfo.locales.UI` of its preferences, which the app's jail can
-/// read. The simulator has no such file and takes `CRUNCHY_LANG` ("en", "pt-BR") instead.
+/// read. The simulator has no such file and takes `KIPPER_LANG` ("en", "pt-BR") instead.
 pub fn ui_locale() -> Option<String> {
-    if cfg!(target_os = "linux") {
+    if cfg!(webos) {
         let bytes = std::fs::read("/var/luna/preferences/localeInfo").ok()?;
         let info: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
         info.pointer("/localeInfo/locales/UI")?.as_str().map(String::from)
     } else {
-        std::env::var("CRUNCHY_LANG").ok()
+        std::env::var("KIPPER_LANG").ok().or_else(|| std::env::var("LANG").ok().filter(|l| !l.is_empty() && l != "C" && l != "POSIX"))
     }
 }
 
@@ -156,18 +167,18 @@ pub fn set_foreground(front: bool) {
     FOREGROUND.store(front, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// On the TV nothing reads stderr: send it to `crunchy.log` in the data folder (the two runs before kept as `.1`
+/// On the TV nothing reads stderr: send it to `kipper.log` in the data folder (the two runs before kept as `.1`
 /// and `.2`).
 pub fn log_to_file(dir: &std::path::Path) {
-    #[cfg(target_os = "linux")]
+    #[cfg(webos)]
     {
         use std::os::fd::AsRawFd;
         unsafe extern "C" {
             fn dup2(old: i32, new: i32) -> i32;
         }
-        let path = dir.join("crunchy.log");
-        let _ = std::fs::rename(dir.join("crunchy.log.1"), dir.join("crunchy.log.2"));
-        let _ = std::fs::rename(&path, dir.join("crunchy.log.1"));
+        let path = dir.join("kipper.log");
+        let _ = std::fs::rename(dir.join("kipper.log.1"), dir.join("kipper.log.2"));
+        let _ = std::fs::rename(&path, dir.join("kipper.log.1"));
         if let Ok(file) = std::fs::File::create(&path) {
             unsafe {
                 dup2(file.as_raw_fd(), 2);
@@ -175,16 +186,16 @@ pub fn log_to_file(dir: &std::path::Path) {
             std::mem::forget(file);
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(webos))]
     let _ = dir;
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(webos))]
 pub fn run(app: impl App + 'static) -> anyhow::Result<()> {
     desktop::run(app)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(webos)]
 pub fn run(app: impl App + 'static) -> anyhow::Result<()> {
     webos::run(app)
 }

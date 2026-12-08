@@ -1,23 +1,21 @@
 //! The app's settings (saved in `settings.json` in the data folder) and the Settings page: a side column with the
-//! gear tile, and a list of sections and rows; a row with options opens them in place of the list. The profile's
-//! languages are saved on Crunchyroll instead.
+//! gear tile, and a list of sections and rows; a row with options opens them in place of the list. The playback rows
+//! are kept for iteration 2's player, and not listed until it lands.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::gfx::{Color, Font, Icon, Rect};
 use crate::platform::Key;
 
 use super::alert::{Alert, AlertAction};
 use super::i18n::{self, Lang, Text, t, tr};
-use super::languages::language_name;
 use super::pointer::{self, Spot};
 use super::theme::*;
 use super::topbar::Tab;
 use super::ui::Ui;
-use super::worker::{Command, Event};
+use super::worker::Event;
 use super::{Env, Nav, Page, State};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -39,7 +37,7 @@ pub struct Settings {
     pub subtitle_delay_ms: i32,
     /// the player's controls drawn smaller
     pub small_controls: bool,
-    /// detailed log lines in crunchy.log (also `CRUNCHY_DEBUG=1`)
+    /// detailed log lines in crunchy.log (also `KIPPER_DEBUG=1`)
     pub debug_log: bool,
     /// "continue watching" first on the home, else second
     pub continue_first: bool,
@@ -136,6 +134,7 @@ impl Settings {
 
 /// What a row does.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 enum Row {
     Quality,
     Subtitles,
@@ -151,10 +150,8 @@ enum Row {
     Resolution,
     TabShown(Tab),
     UiLanguage,
-    ContentLanguage,
-    AudioLanguage,
-    SubtitleLanguage,
-    OpenLastProfile,
+    /// who's signed in, and where
+    Account,
     SignOut,
 }
 
@@ -175,10 +172,7 @@ impl Row {
             Row::Resolution => t("Interface resolution"),
             Row::TabShown(tab) => tab.label(),
             Row::UiLanguage => t("Interface language"),
-            Row::ContentLanguage => t("Titles and synopses"),
-            Row::AudioLanguage => t("Preferred audio"),
-            Row::SubtitleLanguage => t("Preferred subtitles"),
-            Row::OpenLastProfile => t("Open my last profile"),
+            Row::Account => t("Signed in"),
             Row::SignOut => t("Sign Out"),
         }
     }
@@ -186,7 +180,7 @@ impl Row {
     fn icon(self) -> Icon {
         match self {
             Row::Quality => Icon::Tv,
-            Row::Subtitles | Row::SubtitleLanguage => Icon::Bubble,
+            Row::Subtitles => Icon::Bubble,
             Row::Previews => Icon::Photo,
             Row::SkipFor => Icon::Skip,
             Row::SubtitleSize => Icon::TextSize,
@@ -197,14 +191,11 @@ impl Row {
             Row::Interface => Icon::Sparkles,
             Row::Clock => Icon::Clock,
             Row::Resolution => Icon::Tv,
-            Row::TabShown(Tab::Simulcast) => Icon::Tv,
             Row::TabShown(Tab::Music) => Icon::Note,
-            Row::TabShown(Tab::MyList) => Icon::Heart,
+            Row::TabShown(Tab::Favourites) => Icon::Heart,
+            Row::Account => Icon::User,
             Row::TabShown(_) => Icon::Film,
             Row::UiLanguage => Icon::Tv,
-            Row::ContentLanguage => Icon::TextSize,
-            Row::AudioLanguage => Icon::Speaker,
-            Row::OpenLastProfile => Icon::User,
             Row::SignOut => Icon::Logout,
         }
     }
@@ -226,12 +217,14 @@ fn delay_label(ms: i32) -> String {
 
 impl Settings {
     /// How much bigger than normal drawn subtitles are.
+#[allow(dead_code)] // the player's subtitles (iteration 2)
     pub fn subtitle_scale(&self) -> f32 {
         subtitle_scale_of(&self.subtitle_size)
     }
 }
 
 /// How much bigger than normal a subtitle size is.
+#[allow(dead_code)] // the player's subtitles (iteration 2)
 pub fn subtitle_scale_of(size: &str) -> f32 {
     match size {
         "small" => 0.8,
@@ -254,29 +247,19 @@ pub fn subtitle_delays() -> Vec<(String, String)> {
     SUBTITLE_DELAYS.iter().map(|ms| (ms.to_string(), delay_label(*ms))).collect()
 }
 
-const CONTENT_LANGUAGES: [&str; 11] =
-    ["ar-SA", "de-DE", "en-US", "es-419", "es-ES", "fr-FR", "it-IT", "pt-BR", "pt-PT", "ru-RU", "hi-IN"];
-
 fn sections() -> Vec<(&'static str, Vec<Row>)> {
     vec![
-        (
-            t("PLAYBACK"),
-            vec![Row::Quality, Row::Subtitles, Row::SubtitleSize, Row::SubtitleTiming, Row::Previews, Row::SkipFor, Row::ControlsSize],
-        ),
-        (t("HOME"), vec![Row::FirstRow, Row::Interface, Row::Clock]),
+        (t("HOME"), vec![Row::Clock]),
         (t("DISPLAY"), vec![Row::Resolution]),
-        (
-            t("TOP BAR"),
-            vec![Tab::Simulcast, Tab::Series, Tab::Movies, Tab::Music, Tab::MyList].into_iter().map(Row::TabShown).collect(),
-        ),
-        (t("LANGUAGE"), vec![Row::UiLanguage, Row::ContentLanguage, Row::AudioLanguage, Row::SubtitleLanguage]),
+        (t("TOP BAR"), vec![Tab::Movies, Tab::Series, Tab::Music, Tab::Favourites].into_iter().map(Row::TabShown).collect()),
+        (t("LANGUAGE"), vec![Row::UiLanguage]),
         (t("ADVANCED"), vec![Row::DebugLog]),
-        (t("ACCOUNT"), vec![Row::OpenLastProfile, Row::SignOut]),
+        (t("ACCOUNT"), vec![Row::Account, Row::SignOut]),
     ]
 }
 
 /// The options of a row: (stored value, label).
-fn options(row: Row, state: &State) -> Vec<(String, String)> {
+fn options(row: Row, _state: &State) -> Vec<(String, String)> {
     let pairs = |list: &[(&str, &str)]| list.iter().map(|(v, l)| (v.to_string(), l.to_string())).collect();
     match row {
         Row::Quality => pairs(&[
@@ -296,7 +279,6 @@ fn options(row: Row, state: &State) -> Vec<(String, String)> {
         Row::Interface => pairs(&[("full", t("Full")), ("lite", t("Lite"))]),
         Row::ControlsSize => pairs(&[("normal", t("Normal")), ("small", t("Small"))]),
         Row::DebugLog => pairs(&[("no", t("No")), ("yes", t("Yes"))]),
-        Row::OpenLastProfile => pairs(&[("no", t("No")), ("yes", t("Yes"))]),
         Row::Clock => pairs(&[("24", t("24-hour")), ("12", t("12-hour (AM / PM)"))]),
         Row::Resolution => pairs(&[("1080p", t("1080p (recommended)")), ("1440p", "1440p"), ("2160p", "4K (2160p)")]),
         Row::TabShown(_) => pairs(&[("show", t("Show")), ("hide", t("Hide"))]),
@@ -304,29 +286,13 @@ fn options(row: Row, state: &State) -> Vec<(String, String)> {
         Row::UiLanguage => std::iter::once(("auto".to_string(), tr!("TV language ({})", i18n::tv_lang().endonym())))
             .chain(Lang::ALL.iter().map(|lang| (lang.code().to_string(), lang.endonym().to_string())))
             .collect(),
-        Row::ContentLanguage => CONTENT_LANGUAGES.iter().map(|code| (code.to_string(), language_name(code))).collect(),
-        Row::AudioLanguage => {
-            let mut list = vec![("ja-JP".to_string(), language_name("ja-JP"))];
-            if let Some((audio, _)) = &state.account.languages {
-                list.extend(audio.iter().filter(|(code, _)| code != "ja-JP").map(|(code, _)| (code.clone(), language_name(code))));
-            }
-            list
-        }
-        Row::SubtitleLanguage => {
-            let mut list = vec![("off".to_string(), t("None").to_string())];
-            if let Some((_, subtitles)) = &state.account.languages {
-                list.extend(subtitles.iter().map(|(code, _)| (code.clone(), language_name(code))));
-            }
-            list
-        }
-        Row::SignOut => Vec::new(),
+        Row::Account | Row::SignOut => Vec::new(),
     }
 }
 
 /// The row's current value, as stored.
 fn value(row: Row, state: &State) -> Option<String> {
     let s = &state.settings;
-    let profile = state.account.profile();
     Some(match row {
         Row::Quality => s.video_quality.clone(),
         Row::Subtitles => s.subtitles.clone(),
@@ -336,16 +302,13 @@ fn value(row: Row, state: &State) -> Option<String> {
         Row::SubtitleTiming => s.subtitle_delay_ms.to_string(),
         Row::ControlsSize => if s.small_controls { "small" } else { "normal" }.into(),
         Row::DebugLog => if s.debug_log { "yes" } else { "no" }.into(),
-        Row::OpenLastProfile => if s.open_last_profile { "yes" } else { "no" }.into(),
         Row::FirstRow => if s.continue_first { "continue" } else { "suggestions" }.into(),
         Row::Interface => if s.lite { "lite" } else { "full" }.into(),
         Row::Clock => if s.clock_24h { "24" } else { "12" }.into(),
         Row::Resolution => s.ui_resolution.clone(),
         Row::TabShown(tab) => if s.tab_hidden(tab) { "hide" } else { "show" }.into(),
         Row::UiLanguage => Lang::from_code(&s.ui_language).map_or("auto", Lang::code).into(),
-        Row::ContentLanguage => profile?.content_language.clone(),
-        Row::AudioLanguage => profile?.audio_language.clone(),
-        Row::SubtitleLanguage => profile?.subtitle_language.clone(),
+        Row::Account => state.account.as_ref().map(|a| tr!("{} on {}", a.user_name, a.server_name))?,
         Row::SignOut => return None,
     })
 }
@@ -353,15 +316,11 @@ fn value(row: Row, state: &State) -> Option<String> {
 fn value_label(row: Row, state: &State) -> Option<String> {
     let value = value(row, state)?;
     match row {
-        Row::ContentLanguage | Row::AudioLanguage => Some(language_name(&value)),
-        Row::SubtitleLanguage => Some(language_name(&value)),
         _ => options(row, state).into_iter().find(|(v, _)| *v == value).map(|(_, label)| label),
     }
 }
 
 pub struct SettingsPage {
-    /// shown on its own (from the profile picker), not under the top bar
-    standalone: bool,
     focus: usize,
     scroll: f32,
     /// the row whose options are open, the option focused, and the list's scroll
@@ -376,8 +335,8 @@ const LIST_X: f32 = 864.0;
 const LIST_W: f32 = 1020.0;
 
 impl SettingsPage {
-    pub fn new(standalone: bool) -> SettingsPage {
-        SettingsPage { standalone, focus: 0, scroll: 0.0, open: None }
+    pub fn new() -> SettingsPage {
+        SettingsPage { focus: 0, scroll: 0.0, open: None }
     }
 
     fn rows() -> Vec<Row> {
@@ -395,7 +354,6 @@ impl SettingsPage {
             Row::SubtitleTiming => s.subtitle_delay_ms = chosen.parse().unwrap_or(0),
             Row::ControlsSize => s.small_controls = chosen == "small",
             Row::DebugLog => s.debug_log = chosen == "yes",
-            Row::OpenLastProfile => s.open_last_profile = chosen == "yes",
             Row::FirstRow => s.continue_first = chosen == "continue",
             Row::Interface => s.lite = chosen == "lite",
             Row::Clock => s.clock_24h = chosen == "24",
@@ -411,38 +369,13 @@ impl SettingsPage {
                 s.ui_language = chosen.into();
                 i18n::apply(chosen);
             }
-            Row::ContentLanguage | Row::AudioLanguage | Row::SubtitleLanguage => {
-                let Some(profile) = env.state.account.profile().cloned() else { return Nav::Stay };
-                let field = match row {
-                    Row::ContentLanguage => "preferred_communication_language",
-                    Row::AudioLanguage => "preferred_content_audio_language",
-                    _ => "preferred_content_subtitle_language",
-                };
-                let value = if chosen == "off" { serde_json::Value::Null } else { json!(chosen) };
-                env.worker.send(Command::UpdateProfile { id: profile.id.clone(), fields: json!({ field: value }) });
-                // shown at once; the profile list that comes back confirms it
-                if let Some(p) = env.state.account.profiles.list.iter_mut().find(|p| p.id == profile.id) {
-                    match row {
-                        Row::ContentLanguage => p.content_language = chosen.into(),
-                        Row::AudioLanguage => p.audio_language = chosen.into(),
-                        _ => p.subtitle_language = chosen.into(),
-                    }
-                }
-                return Nav::Stay;
-            }
-            Row::SignOut => return Nav::Stay,
+            Row::Account | Row::SignOut => return Nav::Stay,
         }
         Nav::SettingsChanged
     }
 }
 
 impl Page for SettingsPage {
-    fn shown(&mut self, env: &mut Env) {
-        if env.state.account.languages.is_none() {
-            env.worker.send(Command::Languages);
-        }
-    }
-
     fn event(&mut self, _event: &Event, _env: &mut Env) {}
 
     /// The pointer: a setting (area 0) or one of the open setting's options (area 1).
@@ -482,13 +415,14 @@ impl Page for SettingsPage {
         match key {
             Key::Up => {
                 if self.focus == 0 {
-                    return if self.standalone { Nav::Stay } else { Nav::Bar };
+                    return Nav::Bar;
                 }
                 self.focus -= 1;
             }
             Key::Down => self.focus = (self.focus + 1).min(rows.len() - 1),
             Key::Back => return Nav::Back,
             Key::Ok => match rows[self.focus] {
+                Row::Account => {}
                 Row::SignOut => {
                     return Nav::Alert(Alert::new(
                         Text::Key("Sign Out"),
@@ -509,7 +443,7 @@ impl Page for SettingsPage {
     }
 
     fn draw(&mut self, ui: &mut Ui, state: &State, focused: bool) {
-        let (top, bottom) = if self.standalone { (0.0, 1080.0) } else { (136.0, 1056.0) };
+        let (top, bottom) = (136.0, 1056.0);
         // side column, centred in the page's height
         let column_h = 300.0 + 40.0 + 68.0 + 10.0 + 28.0;
         let y0 = top + (bottom - top - column_h) / 2.0;
@@ -517,11 +451,11 @@ impl Page for SettingsPage {
         ui.gfx.gradient_rounded(tile, 66.0, Color::rgb(0x3a3a42), Color::rgb(0x1c1c21), true);
         ui.gfx.icon_centered(Icon::Gear, tile.x + 150.0, tile.y + 150.0, 190.0, Color::rgb(0xd1d1d6));
         ui.text_centered(Font::Bold, 56.0, 358.0, y0 + 340.0, t("Settings"), TEXT);
-        let version = concat!("Crunchy ", env!("CARGO_PKG_VERSION"));
+        let version = concat!("Kipper ", env!("CARGO_PKG_VERSION"));
         ui.text_centered(Font::Regular, 22.0, 358.0, y0 + 418.0, version, DIM);
 
-        let list_top = if self.standalone { 110.0 } else { 146.0 };
-        let list_bottom = if self.standalone { 1020.0 } else { 1056.0 };
+        let list_top = 146.0;
+        let list_bottom = 1056.0;
         ui.gfx.clip(Some(Rect::new(LIST_X - 20.0, list_top, LIST_W + 40.0, list_bottom - list_top)));
         if let Some((row, focus, scroll)) = self.open.as_mut() {
             let list = options(*row, state);
@@ -575,7 +509,7 @@ impl Page for SettingsPage {
                     let soft = if look { Color(0.043, 0.043, 0.055, 0.62) } else { MUTED };
                     ui.gfx.icon(row.icon(), r.x + 26.0, r.y + 24.0, 28.0, ink);
                     ui.gfx.text(Font::Regular, 25.0, r.x + 72.0, r.y + 23.0, row.label(), ink, Some(r.w - 600.0));
-                    let has_options = row != Row::SignOut;
+                    let has_options = !matches!(row, Row::SignOut | Row::Account);
                     let mut right = r.x + r.w - 26.0;
                     if has_options {
                         ui.gfx.icon(Icon::ChevronRight, right - 22.0, r.y + 27.0, 22.0, if look { soft } else { DIM });
@@ -634,7 +568,7 @@ mod tests {
 
     #[test]
     fn old_settings_get_drawn_subtitles_and_lose_4k_once() {
-        let dir = std::env::temp_dir().join(format!("crunchy-settings-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kipper-settings-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         std::fs::write(dir.join("settings.json"), r#"{"video_quality":"2160p","subtitles":"hardsub"}"#).unwrap();
         let mut settings = Settings::load(&dir);
@@ -653,7 +587,7 @@ mod tests {
     #[test]
     fn settings_saved_before_the_language_was_one_still_load() {
         let saved = r#"{"video_quality":"720p","subtitles":"softsub","previews":false,"continue_first":true,"lite":false,
-            "clock_24h":false,"hidden_tabs":["musics"],"ui_resolution":"1080p","last_profile":null}"#;
+            "clock_24h":false,"hidden_tabs":["music"],"ui_resolution":"1080p","last_profile":null}"#;
         let settings: Settings = serde_json::from_str(saved).unwrap();
         assert_eq!(settings.ui_language, "auto");
         assert_eq!((settings.video_quality.as_str(), settings.clock_24h), ("720p", false));

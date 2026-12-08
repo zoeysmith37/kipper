@@ -29,7 +29,7 @@ fn rows(symbols: bool) -> Vec<Vec<(Cap, usize)>> {
     let (first, second, third) = if symbols {
         ("!@#$%&*()-_", "+=/\\:;\"'?¿¡", "[]{}<>~^|`")
     } else {
-        ("qwertyuiopñ", "asdfghjkl'-", "zxcvbnm,.!?")
+        ("qwertyuiop:", "asdfghjkl/-", "zxcvbnm,._?")
     };
     let mut digits = chars("1234567890");
     digits.push((Cap::Backspace, 2));
@@ -60,6 +60,8 @@ pub struct Keyboard {
     col: usize,
     shift: bool,
     symbols: bool,
+    /// what the Done key says ("Search" when empty)
+    pub done_label: &'static str,
 }
 
 const KEY_W: f32 = 96.0;
@@ -217,7 +219,7 @@ impl Keyboard {
                         label(gfx, cx, cy, t("Shift"), ink);
                     }
                     Cap::Symbols => label(gfx, cx, cy, if self.symbols { "abc" } else { "#+=" }, ink),
-                    Cap::Done => label(gfx, cx, cy, t("Search"), ink),
+                    Cap::Done => label(gfx, cx, cy, if self.done_label.is_empty() { t("Search") } else { t(self.done_label) }, ink),
                 }
             }
         }

@@ -13,7 +13,6 @@ use super::ui::{Look, Ui};
 pub enum AlertAction {
     Quit,
     SignOut,
-    DeleteProfile(String),
     /// just closes (a notice)
     Close,
 }

@@ -1,20 +1,16 @@
-//! A series' or movie's page: its art and facts, a row of actions (play, my list, audio and subtitles, similar
-//! shows, its music, mark as watched, stars), then its seasons and episodes (or its movies). Similar and Música
-//! swap the episodes for a shelf of their own; audio and subtitles replace the page with two choices.
+//! A series' or film's page: its art and facts, a row of actions (play, favourite, mark as watched, similar), then
+//! its seasons and episodes (a film: more like it). Similar swaps the episodes for a shelf of its own. The page opens
+//! at the episode it came from, or at the one to watch next.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crunchy_core::content::Show;
-use crunchy_core::model::{BACKDROP_WIDTH, Card, Kind};
-use serde_json::json;
+use kipper_jf::model::{Card, Kind, Show};
 
 use crate::gfx::{Color, Font, Icon, Rect};
 use crate::platform::Key;
 
-use super::controls::{DROPDOWN_AREA, DropNav, Dropdown, OPTION_AREA};
-use super::feed::{DETAIL_DIM_SHADE, DETAIL_SHADE};
+use super::feed::DETAIL_SHADE;
 use super::i18n::{Text, t, tr};
 use super::pointer::{self, Spot};
 use super::theme::*;
@@ -22,12 +18,11 @@ use super::ui::{Backdrop, HeroSize, HeroView, Look, Ui, row_arrow_spots, row_scr
 use super::worker::{Command, Event, Query};
 use super::{Env, Nav, Page, State};
 
-pub const NO_PLAYER: Text = Text::Key("Playback is coming in a future version.");
-
-static NEXT_KEY: AtomicU64 = AtomicU64::new(1 << 40);
+/// Until iteration 2 brings the player.
+pub const NO_PLAYER: Text = Text::Key("Playback arrives in the next version of Kipper.");
 
 /// The pointer's areas: an action (by its place in the row), a season tab, a tool (mark, sort), an episode, a
-/// card of Similar or Música.
+/// card of Similar.
 const ACTION_AREA: u8 = 50;
 const SEASON_AREA: u8 = 51;
 const TOOL_AREA: u8 = 52;
@@ -37,24 +32,18 @@ const EXTRA_AREA: u8 = 54;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
     Play,
-    Watchlist,
-    Audio,
-    Similar,
-    Music,
+    Favourite,
     Watched,
-    Star(u8),
+    Similar,
 }
 
 impl Action {
-    fn hint(self, in_list: bool) -> String {
+    fn hint(self, favourite: bool, watched: bool) -> String {
         match self {
             Action::Play => String::new(),
-            Action::Watchlist => if in_list { t("Remove from My List") } else { t("Add to My List") }.into(),
-            Action::Audio => t("Audio and subtitles").into(),
-            Action::Similar => t("Similar").into(),
-            Action::Music => t("Music").into(),
-            Action::Watched => t("Mark as watched").into(),
-            Action::Star(i) => tr!("Rate {}/5", i),
+            Action::Favourite => if favourite { t("Remove from favourites") } else { t("Add to favourites") }.into(),
+            Action::Watched => if watched { t("Mark as unwatched") } else { t("Mark as watched") }.into(),
+            Action::Similar => t("More like this").into(),
         }
     }
 }
@@ -68,32 +57,16 @@ enum Zone {
     Extra,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ExtraKind {
-    Similar,
-    Music,
-}
-
+/// The Similar shelf.
 struct Extra {
-    kind: ExtraKind,
     cards: Option<Vec<Card>>,
     focus: usize,
     scroll: f32,
     key: u64,
 }
 
-struct AudioView {
-    /// 0 subtitles, 1 audio
-    field: usize,
-    subtitles: Dropdown,
-    audio: Dropdown,
-    subtitle_codes: Vec<String>,
-    audio_codes: Vec<String>,
-}
-
 pub struct ShowPage {
     id: String,
-    kind: Kind,
     /// the card the page was opened from, for the hero while the page loads
     card: Card,
     /// an episode the page was opened from: its season opens and it gets the focus
@@ -111,22 +84,14 @@ pub struct ShowPage {
     tool: usize,
     episodes: HashMap<String, Vec<Card>>,
     requested: HashSet<String>,
-    /// a list that couldn't be had: its id, how many times in a row, and when it's asked again (if it's still the
-    /// one shown)
-    list_retry: Option<(String, u32, std::time::Instant)>,
+    /// a list that couldn't be had: its id, how many times in a row, and when it's asked again
+    list_retry: Option<(String, u32, Instant)>,
     newest_first: bool,
     episode_focus: usize,
     episode_scroll: f32,
     extra: Option<Extra>,
-    audio_view: Option<AudioView>,
-    marking: bool,
     /// the focus was placed once the page loaded
     placed: bool,
-    /// the player closes seen, and whether the page is reloading after one (keeping its place)
-    watched: Option<u64>,
-    refreshing: bool,
-    /// the episode a press of OK would play, and since when (looked up ahead once it has rested a moment)
-    warm: Option<(String, Instant, bool)>,
 }
 
 const TOP: f32 = 96.0;
@@ -136,10 +101,10 @@ const EP_H: f32 = 236.0;
 const EP_STEP: f32 = 468.0;
 
 impl ShowPage {
-    pub fn new(id: String, kind: Kind, card: Card, from: Option<Card>) -> ShowPage {
+    /// `id`: the series or film; `card`: what it was opened from (an episode opens its series at itself).
+    pub fn new(id: String, card: Card, from: Option<Card>) -> ShowPage {
         ShowPage {
             id,
-            kind,
             card,
             from,
             show: None,
@@ -159,29 +124,20 @@ impl ShowPage {
             episode_focus: 0,
             episode_scroll: 0.0,
             extra: None,
-            audio_view: None,
-            marking: false,
             placed: false,
-            watched: None,
-            refreshing: false,
-            warm: None,
         }
+    }
+
+    fn is_series(&self) -> bool {
+        self.show.as_ref().map_or(self.card.kind == Kind::Series || self.from.is_some(), |show| show.card.kind == Kind::Series)
     }
 
     fn actions(&self) -> Vec<Action> {
-        let mut list = vec![Action::Play, Action::Watchlist, Action::Audio, Action::Similar, Action::Music];
-        if self.kind == Kind::Series {
-            list.push(Action::Watched);
-        }
-        list.extend((1..=5).map(Action::Star));
-        list
+        vec![Action::Play, Action::Favourite, Action::Watched, Action::Similar]
     }
 
-    /// The list under the actions: a season's episodes, or the movies.
+    /// The season shown's id.
     fn list_id(&self) -> Option<String> {
-        if self.kind == Kind::MovieListing {
-            return Some(self.id.clone());
-        }
         self.show.as_ref()?.seasons.get(self.season).map(|s| s.id.clone())
     }
 
@@ -193,13 +149,16 @@ impl ShowPage {
         Some(list)
     }
 
-    /// What "play" starts: the show's next episode (with its progress), else the first one listed.
+    /// What play starts: the series' next episode, else the first one listed; a film itself.
     fn to_play(&self) -> Option<Card> {
-        self.show.as_ref().and_then(|show| show.up_next.clone()).or_else(|| self.episodes()?.first().cloned())
+        let show = self.show.as_ref()?;
+        if show.card.kind != Kind::Series {
+            return Some(show.card.clone());
+        }
+        show.up_next.clone().or_else(|| self.episodes()?.first().cloned())
     }
 
-    /// A list that failed: asked again once it's due, if it's still the one shown.
-    fn retry_list(&mut self, worker: &super::worker::Worker, now: std::time::Instant) {
+    fn retry_list(&mut self, worker: &super::worker::Worker, now: Instant) {
         if let Some((id, _, at)) = &self.list_retry
             && now >= *at
             && self.list_id().as_ref() == Some(id)
@@ -209,11 +168,11 @@ impl ShowPage {
         }
     }
 
-    fn request_list(&mut self, env_worker: &super::worker::Worker) {
-        if let Some(id) = self.list_id()
-            && self.requested.insert(id.clone())
+    fn request_list(&mut self, worker: &super::worker::Worker) {
+        if let Some(season_id) = self.list_id()
+            && self.requested.insert(season_id.clone())
         {
-            env_worker.send(Command::Episodes(id, self.kind));
+            worker.send(Command::Episodes { series_id: self.id.clone(), season_id });
         }
     }
 
@@ -226,15 +185,20 @@ impl ShowPage {
         self.request_list(worker);
     }
 
-    /// "Watch S1 · E1", "Continue S2 · E5", or for a movie "Watch" / "Continue".
+    fn open_similar(&mut self, worker: &super::worker::Worker) {
+        let key = super::worker::next_key();
+        worker.send(Command::Grid { key, query: Query::Similar(self.id.clone()), start: 0, count: 24 });
+        self.extra = Some(Extra { cards: None, focus: 0, scroll: 0.0, key });
+    }
+
+    /// "Continue S2 · E5", "Watch S1 · E1", or for a film "Watch" / "Continue".
     fn play_label(&self) -> String {
-        let next = self.show.as_ref().and_then(|s| s.up_next.clone());
-        let resume = next.as_ref().and_then(|c| c.progress).is_some_and(|p| p > 0.0 && p < 0.98);
-        let episode = match (&next, self.kind) {
-            (Some(card), Kind::Series) => match &card.episode {
-                Some(e) if !e.number.is_empty() => Some(format!("{} · {}", tr!("S{}", e.season), tr!("E{}", e.number))),
-                _ => None,
-            },
+        let Some(card) = self.to_play() else { return t("Watch").into() };
+        let resume = card.progress.is_some_and(|p| p > 0.0 && p < 0.98);
+        let episode = match &card.episode {
+            Some(e) if card.kind == Kind::Episode && !e.number.is_empty() => {
+                Some(format!("{} · {}", tr!("S{}", e.season), tr!("E{}", e.number)))
+            }
             _ => None,
         };
         match (episode, resume) {
@@ -246,30 +210,11 @@ impl ShowPage {
     }
 
     fn label_for_season(&self, index: usize) -> String {
-        let Some(show) = &self.show else { return String::new() };
-        let numbers: Vec<&str> = show.seasons.iter().map(|s| s.display_number.as_str()).collect();
-        let unique = numbers.iter().collect::<HashSet<_>>().len() == numbers.len() && numbers.iter().all(|n| !n.is_empty());
-        match show.seasons.get(index) {
-            Some(season) if unique => tr!("Season {}", season.display_number),
-            Some(season) if !season.title.is_empty() => season.title.clone(),
-            _ => tr!("Season {}", index + 1),
+        match self.show.as_ref().and_then(|show| show.seasons.get(index)) {
+            Some(season) if !season.name.is_empty() => season.name.clone(),
+            Some(season) => tr!("Season {}", season.number.unwrap_or(index as u32 + 1)),
+            None => String::new(),
         }
-    }
-
-    fn open_audio_view(&mut self, profile: Option<&crunchy_core::account::Profile>) {
-        let Some(show) = &self.show else { return };
-        let mut subtitle_codes = vec!["off".to_string()];
-        subtitle_codes.extend(show.subtitle_locales.iter().cloned());
-        let audio_codes = show.audio_locales.clone();
-        // named as they're drawn, in the interface's language
-        let names = |codes: &[String]| codes.iter().map(|code| Text::Language(code.clone())).collect::<Vec<_>>();
-        let mut subtitles = Dropdown::new(names(&subtitle_codes), 0, 525.0);
-        let mut audio = Dropdown::new(names(&audio_codes), 0, 525.0);
-        if let Some(profile) = profile {
-            subtitles.selected = subtitle_codes.iter().position(|c| *c == profile.subtitle_language).unwrap_or(0);
-            audio.selected = audio_codes.iter().position(|c| *c == profile.audio_language).unwrap_or(0);
-        }
-        self.audio_view = Some(AudioView { field: 0, subtitles, audio, subtitle_codes, audio_codes });
     }
 
     fn key_actions(&mut self, key: Key, env: &mut Env) -> Nav {
@@ -280,7 +225,7 @@ impl ShowPage {
             Key::Down => {
                 if self.extra.is_some() {
                     self.zone = Zone::Extra;
-                } else if self.kind == Kind::Series && self.show.as_ref().is_some_and(|s| !s.seasons.is_empty()) {
+                } else if self.show.as_ref().is_some_and(|s| !s.seasons.is_empty()) {
                     self.season_focus = self.season;
                     self.zone = Zone::Seasons;
                 } else {
@@ -293,71 +238,35 @@ impl ShowPage {
                         return Nav::Play(card);
                     }
                 }
-                Action::Watchlist => {
+                Action::Favourite => {
                     if let Some(show) = self.show.as_mut() {
-                        show.in_watchlist = !show.in_watchlist;
-                        env.worker.send(Command::SetWatchlist(self.id.clone(), show.in_watchlist));
+                        show.card.favourite = !show.card.favourite;
+                        env.worker.send(Command::SetFavourite(self.id.clone(), show.card.favourite));
                     }
                 }
-                Action::Audio => {
-                    let profile = env.state.account.profile().cloned();
-                    self.open_audio_view(profile.as_ref());
+                Action::Watched => {
+                    if let Some(show) = self.show.as_mut() {
+                        show.card.watched = !show.card.watched;
+                        env.worker.send(Command::SetPlayed(self.id.clone(), show.card.watched));
+                        // every episode shown follows
+                        for list in self.episodes.values_mut() {
+                            for card in list.iter_mut() {
+                                card.watched = show.card.watched;
+                                card.progress = show.card.watched.then_some(1.0);
+                            }
+                        }
+                        env.state.watched += 1;
+                    }
                 }
-                Action::Similar | Action::Music => {
-                    let kind = if actions[self.action] == Action::Similar { ExtraKind::Similar } else { ExtraKind::Music };
-                    if self.extra.as_ref().is_some_and(|e| e.kind == kind) {
+                Action::Similar => {
+                    if self.extra.is_some() {
                         self.extra = None;
                     } else {
-                        let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
-                        match kind {
-                            ExtraKind::Similar => env.worker.send(Command::Grid {
-                                key,
-                                query: Query::Similar(self.id.clone()),
-                                start: 0,
-                                count: 30,
-                            }),
-                            ExtraKind::Music => env.worker.send(Command::Featured(self.id.clone())),
-                        }
-                        self.extra = Some(Extra { kind, cards: None, focus: 0, scroll: 0.0, key });
-                    }
-                }
-                Action::Watched => env.worker.send(Command::MarkWatched { id: self.id.clone(), season: false }),
-                Action::Star(stars) => {
-                    if let Some(show) = self.show.as_mut() {
-                        show.my_rating = Some(stars);
-                        env.worker.send(Command::Rate(self.id.clone(), self.kind, stars));
+                        self.open_similar(env.worker);
                     }
                 }
             },
             Key::Back => return Nav::Back,
-            _ => {}
-        }
-        Nav::Stay
-    }
-
-    fn key_audio(&mut self, key: Key, env: &mut Env) -> Nav {
-        let Some(view) = self.audio_view.as_mut() else { return Nav::Stay };
-        let dropdown = if view.field == 0 { &mut view.subtitles } else { &mut view.audio };
-        match dropdown.key(key) {
-            DropNav::Used => return Nav::Stay,
-            DropNav::Changed => {
-                let (field, code) = if view.field == 0 {
-                    ("preferred_content_subtitle_language", view.subtitle_codes.get(view.subtitles.selected).cloned())
-                } else {
-                    ("preferred_content_audio_language", view.audio_codes.get(view.audio.selected).cloned())
-                };
-                if let (Some(code), Some(profile)) = (code, env.state.account.profile()) {
-                    let value = if code == "off" { serde_json::Value::Null } else { json!(code) };
-                    env.worker.send(Command::UpdateProfile { id: profile.id.clone(), fields: json!({ field: value }) });
-                }
-                return Nav::Stay;
-            }
-            DropNav::Pass => {}
-        }
-        match key {
-            Key::Up => view.field = 0,
-            Key::Down => view.field = 1,
-            Key::Back => self.audio_view = None,
             _ => {}
         }
         Nav::Stay
@@ -368,19 +277,11 @@ impl Page for ShowPage {
     fn shown(&mut self, env: &mut Env) {
         if self.show.is_none() {
             env.worker.send(Command::Show(self.id.clone()));
-            if self.kind == Kind::MovieListing {
-                self.request_list(env.worker);
-            }
         }
     }
 
     fn event(&mut self, event: &Event, env: &mut Env) {
         match event {
-            Event::Show(show) if show.card.id == self.id && self.refreshing => {
-                // after the player: the next episode and the stars change, the season and the focus stay
-                self.refreshing = false;
-                self.show = Some(show.clone());
-            }
             Event::Show(show) if show.card.id == self.id => {
                 self.show = Some(show.clone());
                 // the season of the episode we came from opens, else the season of the one to watch next
@@ -390,22 +291,22 @@ impl Page for ShowPage {
                 {
                     self.season = index;
                 }
-                self.request_list(env.worker);
+                if show.card.kind == Kind::Series {
+                    self.request_list(env.worker);
+                } else if self.extra.is_none() {
+                    // a film has no episodes: more like it instead
+                    self.open_similar(env.worker);
+                }
             }
             Event::ShowFailed(id) if *id == self.id => self.failed = true,
             Event::EpisodesFailed(id) if self.requested.contains(id) => {
-                if self.list_id().as_ref() == Some(id) {
-                    self.marking = false;
-                }
-                // a list already shown stays (marking it watched failed); one never had is asked again later
                 if !self.episodes.contains_key(id) {
                     self.requested.remove(id);
                     let failures = match &self.list_retry {
                         Some((held, failures, _)) if held == id => failures + 1,
                         _ => 1,
                     };
-                    let at = std::time::Instant::now() + super::feed::retry_delay(failures);
-                    self.list_retry = Some((id.clone(), failures, at));
+                    self.list_retry = Some((id.clone(), failures, Instant::now() + super::feed::retry_delay(failures)));
                 }
             }
             Event::Episodes(id, cards) if self.requested.contains(id) => {
@@ -413,19 +314,20 @@ impl Page for ShowPage {
                     self.list_retry = None;
                 }
                 self.episodes.insert(id.clone(), cards.clone());
-                if self.list_id().as_ref() == Some(id) {
-                    self.marking = false;
+            }
+            Event::Favourite(id, on) if *id == self.id => {
+                if let Some(show) = self.show.as_mut() {
+                    show.card.favourite = *on;
                 }
             }
-            Event::Watchlist(id, on) if *id == self.id => {
+            Event::Played(id, on) if *id == self.id => {
                 if let Some(show) = self.show.as_mut() {
-                    show.in_watchlist = *on;
+                    show.card.watched = *on;
                 }
             }
             Event::Grid { key, page, .. } => {
                 if let Some(extra) = self.extra.as_mut().filter(|e| e.key == *key) {
                     extra.cards = Some(page.cards.clone());
-                    self.zone = Zone::Extra;
                 }
             }
             Event::GridFailed(key) => {
@@ -433,30 +335,11 @@ impl Page for ShowPage {
                     extra.cards = Some(Vec::new());
                 }
             }
-            Event::Featured(id, cards) if *id == self.id => {
-                if let Some(extra) = self.extra.as_mut().filter(|e| e.kind == ExtraKind::Music) {
-                    extra.cards = Some(cards.clone());
-                    self.zone = Zone::Extra;
-                }
-            }
-            Event::MarkedWatched(id) if Some(id) == self.list_id().as_ref() => self.marking = false,
             _ => {}
         }
     }
 
     fn hover(&mut self, spot: Spot) {
-        if let Some(view) = self.audio_view.as_mut() {
-            let open = view.subtitles.open.is_some() || view.audio.open.is_some();
-            match spot.area {
-                OPTION_AREA if open => {
-                    let dropdown = if spot.row == 0 { &mut view.subtitles } else { &mut view.audio };
-                    dropdown.hover(spot.index);
-                }
-                DROPDOWN_AREA if !open => view.field = spot.row.min(1),
-                _ => {}
-            }
-            return;
-        }
         if self.failed {
             return;
         }
@@ -490,17 +373,7 @@ impl Page for ShowPage {
         }
     }
 
-    fn click(&mut self, spot: Spot, _at: (f32, f32), env: &mut Env) -> Option<Nav> {
-        // a click away from an open list closes it
-        let view = self.audio_view.as_ref()?;
-        let open = view.subtitles.open.is_some() || view.audio.open.is_some();
-        (open && spot.area != OPTION_AREA).then(|| self.key_audio(Key::Back, env))
-    }
-
     fn key(&mut self, key: Key, env: &mut Env) -> Nav {
-        if self.audio_view.is_some() {
-            return self.key_audio(key, env);
-        }
         if self.failed {
             return if key == Key::Back { Nav::Back } else { Nav::Stay };
         }
@@ -544,19 +417,17 @@ impl Page for ShowPage {
                 }
                 Key::Right => self.tool = 1,
                 Key::Ok if self.tool == 0 => {
-                    let all_watched = self.episodes().is_some_and(|list| list.iter().all(|c| c.watched));
-                    if let Some(id) = self.list_id()
-                        && !self.marking
-                        && !all_watched
-                    {
-                        self.marking = true;
+                    // the season, marked watched (or unwatched when it all is)
+                    if let Some(id) = self.list_id() {
+                        let all = self.episodes().is_some_and(|list| list.iter().all(|c| c.watched));
                         if let Some(list) = self.episodes.get_mut(&id) {
                             for card in list.iter_mut() {
-                                card.watched = true;
-                                card.progress = Some(1.0);
+                                card.watched = !all;
+                                card.progress = (!all).then_some(1.0);
                             }
                         }
-                        env.worker.send(Command::MarkWatched { id, season: true });
+                        env.worker.send(Command::SetPlayed(id, !all));
+                        env.state.watched += 1;
                     }
                 }
                 Key::Ok => {
@@ -574,7 +445,7 @@ impl Page for ShowPage {
                     Key::Left => self.episode_focus = self.episode_focus.saturating_sub(1),
                     Key::Right => self.episode_focus = (self.episode_focus + 1).min(len.saturating_sub(1)),
                     Key::Up => {
-                        if self.kind == Kind::Series {
+                        if self.show.as_ref().is_some_and(|s| !s.seasons.is_empty()) {
                             self.season_focus = self.season;
                             self.zone = Zone::Seasons;
                         } else {
@@ -606,8 +477,12 @@ impl Page for ShowPage {
                         }
                     }
                     Key::Back => {
-                        self.extra = None;
-                        self.zone = Zone::Episodes;
+                        if self.is_series() {
+                            self.extra = None;
+                            self.zone = Zone::Episodes;
+                        } else {
+                            return Nav::Back;
+                        }
                     }
                     _ => {}
                 }
@@ -616,38 +491,8 @@ impl Page for ShowPage {
         Nav::Stay
     }
 
-    fn draw(&mut self, ui: &mut Ui, state: &State, focused: bool) {
-        // the episode OK would play (play, or the episode with the focus) is looked up ahead once the focus rests
-        let target = match self.zone {
-            Zone::Actions => self.to_play().filter(|card| card.kind == Kind::Episode).map(|card| card.id),
-            Zone::Episodes => self.episodes().and_then(|list| list.get(self.episode_focus).map(|card| card.id.clone())),
-            _ => None,
-        };
-        match (&mut self.warm, target) {
-            (Some((held, since, sent)), Some(id)) if *held == id => {
-                if !*sent && since.elapsed() >= Duration::from_millis(600) {
-                    *sent = true;
-                    ui.worker.send(Command::Warm { id, audio: state.account.audio() });
-                }
-            }
-            (warm, Some(id)) => *warm = Some((id, Instant::now(), false)),
-            (warm, None) => *warm = None,
-        }
-        self.retry_list(ui.worker, std::time::Instant::now());
-        // back from the player: what's next and how far each episode was watched come again
-        match self.watched {
-            None => self.watched = Some(state.watched),
-            Some(seen) if seen != state.watched && self.show.is_some() => {
-                self.watched = Some(state.watched);
-                self.refreshing = true;
-                ui.worker.send(Command::Show(self.id.clone()));
-                if let Some(id) = self.list_id() {
-                    self.requested.remove(&id);
-                    self.request_list(ui.worker);
-                }
-            }
-            _ => {}
-        }
+    fn draw(&mut self, ui: &mut Ui, _state: &State, focused: bool) {
+        self.retry_list(ui.worker, Instant::now());
         // a season tab the focus rested on opens
         if let Some(at) = self.season_rest
             && at.elapsed() >= Duration::from_millis(500)
@@ -679,80 +524,44 @@ impl Page for ShowPage {
             }
         }
 
-        let art = self.show.as_ref().and_then(|s| s.hero.clone().or(s.card.backdrop.clone()));
-        let wanted = art.or_else(|| matches!(self.card.kind, Kind::Series | Kind::MovieListing).then(|| self.card.backdrop.clone()).flatten());
-        let preview = self.show.as_ref().and_then(|s| s.preview.clone());
-        let shade = if self.audio_view.is_some() { &DETAIL_DIM_SHADE } else { &DETAIL_SHADE };
-        ui.backdrop(&mut self.backdrop, wanted, preview, shade);
+        let card = self.show.as_ref().map(|s| s.card.clone()).unwrap_or_else(|| self.card.clone());
+        let preview = card.image.clone();
+        ui.backdrop(&mut self.backdrop, card.backdrop.clone().or(card.image.clone()), preview, &DETAIL_SHADE);
 
         if self.failed {
             ui.gfx.text(Font::Bold, 48.0, PAD, 200.0, t("Couldn’t load"), TEXT, None);
             ui.gfx.text(Font::Regular, 26.0, PAD, 280.0, t("Press Back to return."), MUTED, None);
             return;
         }
-
-        let hero_card = match &self.show {
-            Some(show) => Some(show.card.clone()),
-            None if matches!(self.card.kind, Kind::Series | Kind::MovieListing) => Some(self.card.clone()),
-            None => None,
+        // an episode opened us: until the series arrives, its series' name and art stand in
+        let hero_card = if self.show.is_none() && self.card.kind == Kind::Episode {
+            Card { kind: Kind::Series, description: String::new(), episode: None, ..self.card.clone() }
+        } else {
+            card
         };
-        let Some(hero_card) = hero_card else {
-            ui.skeleton(Rect::new(PAD, TOP + 40.0, 560.0, 140.0), 12.0);
-            ui.skeleton(Rect::new(PAD, TOP + 210.0, 700.0, 26.0), 8.0);
-            return;
-        };
-
-        if let Some(view) = self.audio_view.as_ref() {
-            let hero = HeroView {
-                card: &hero_card,
-                logo: self.show.as_ref().and_then(|s| s.logo.as_deref()),
-                logo_known: self.show.is_some(),
-                size: HeroSize::Detail,
-                lines: 2,
-                width: 1100.0,
-            };
-            let mut y = ui.hero(PAD, TOP, &hero, 1.0) + 36.0;
-            let mut at = Vec::with_capacity(2);
-            for (index, (label, dropdown)) in [(t("SUBTITLES"), &view.subtitles), (t("AUDIO"), &view.audio)].into_iter().enumerate() {
-                field_title(ui, label, PAD + 6.0, y);
-                y += 36.0;
-                dropdown.draw(ui, PAD, y, focused && view.field == index, index);
-                at.push(y);
-                y += 60.0 + 22.0;
-            }
-            // the open list over everything
-            view.subtitles.draw_list(ui, PAD, at[0], 0);
-            view.audio.draw_list(ui, PAD, at[1], 1);
-            return;
-        }
-
         let hero = HeroView {
             card: &hero_card,
-            logo: self.show.as_ref().and_then(|s| s.logo.as_deref()),
-            logo_known: self.show.is_some(),
+            logo: hero_card.logo.as_deref(),
+            logo_known: true,
             size: HeroSize::Detail,
             lines: 3,
             width: 980.0,
         };
         let bottom = ui.hero(PAD, TOP, &hero, 1.0);
-        let actions_y = (bottom + 30.0).min(SHELF_TOP - 64.0 - 24.0);
-        self.draw_actions(ui, state, actions_y, focused);
+        if !hero_card.genres.is_empty() {
+            ui.gfx.text(Font::Regular, 21.0, PAD, bottom + 10.0, &hero_card.genres.join(" · "), DIM, Some(980.0));
+        }
+        let actions_y = (bottom + 52.0).min(SHELF_TOP - 64.0 - 24.0);
+        self.draw_actions(ui, actions_y, focused);
         self.draw_shelf(ui, focused);
     }
 }
 
-fn field_title(ui: &mut Ui, text: &str, x: f32, y: f32) {
-    let mut cx = x;
-    for ch in text.chars() {
-        cx += ui.gfx.text(Font::Bold, 18.0, cx, y, &ch.to_string(), DIM, None) + 1.4;
-    }
-}
-
 impl ShowPage {
-    fn draw_actions(&mut self, ui: &mut Ui, _state: &State, y: f32, focused: bool) {
+    fn draw_actions(&mut self, ui: &mut Ui, y: f32, focused: bool) {
         let Some(show) = self.show.clone() else {
             ui.skeleton(Rect::new(PAD, y, 260.0, 64.0), 32.0);
-            for index in 0..5 {
+            for index in 0..3 {
                 ui.skeleton(Rect::new(PAD + 276.0 + index as f32 * 80.0, y, 64.0, 64.0), 32.0);
             }
             return;
@@ -771,43 +580,11 @@ impl ShowPage {
                     ui.hit(Rect::new(x, y, w, 64.0), Spot::new(ACTION_AREA, 0, index));
                     x += w + 16.0;
                 }
-                Action::Star(stars) => {
-                    if *stars == 1 {
-                        x += 8.0;
-                    }
-                    let filled = show.my_rating.is_some_and(|r| *stars <= r);
-                    ui.hit(Rect::new(x - 3.0, y + 5.0, 54.0, 54.0), Spot::new(ACTION_AREA, 0, index));
-                    let cx = x + 24.0;
-                    let cy = y + 32.0;
-                    if look.focused {
-                        ui.gfx.rect(Rect::new(x, y + 8.0, 48.0, 48.0), 24.0, TEXT);
-                    }
-                    let (icon, ink) = if filled {
-                        (Icon::Star, if look.focused { BG } else { GOLD })
-                    } else {
-                        (Icon::StarOutline, if look.focused { BG } else { MUTED })
-                    };
-                    ui.gfx.icon_centered(icon, cx, cy, 22.0, ink);
-                    x += 48.0 + 6.0;
-                }
                 other => {
-                    let icon = match other {
-                        Action::Watchlist => {
-                            if show.in_watchlist {
-                                Icon::Check
-                            } else {
-                                Icon::Plus
-                            }
-                        }
-                        Action::Audio => Icon::Bubble,
-                        Action::Similar => Icon::Grid,
-                        Action::Music => Icon::Note,
-                        _ => Icon::CheckCircle,
-                    };
-                    let selected = match other {
-                        Action::Similar => self.extra.as_ref().is_some_and(|e| e.kind == ExtraKind::Similar),
-                        Action::Music => self.extra.as_ref().is_some_and(|e| e.kind == ExtraKind::Music),
-                        _ => false,
+                    let (icon, selected) = match other {
+                        Action::Favourite => (Icon::Heart, show.card.favourite),
+                        Action::Watched => (if show.card.watched { Icon::CheckCircle } else { Icon::Check }, show.card.watched),
+                        _ => (Icon::Grid, self.extra.is_some() && self.is_series()),
                     };
                     glass_circle(ui, x + 32.0, y + 32.0, icon, Look::new(look.focused, selected));
                     ui.hit(Rect::new(x, y, 64.0, 64.0), Spot::new(ACTION_AREA, 0, index));
@@ -815,24 +592,23 @@ impl ShowPage {
                 }
             }
             if look.focused {
-                hint = action.hint(show.in_watchlist);
+                hint = action.hint(show.card.favourite, show.card.watched);
             }
         }
-        // the hint for the button with the focus, or how much is left of the next episode
-        let hint_x = x - 6.0 + 20.0;
+        // the hint for the button with the focus, or how much is left of what play starts
+        let hint_x = x + 14.0;
         if !hint.is_empty() {
             ui.gfx.text(Font::SemiBold, 20.0, hint_x, y + 20.0, &hint, MUTED, Some(1872.0 - hint_x));
-        } else if let Some(next) = &show.up_next {
-            ui.resume_line(next, hint_x, y + 20.0, 140.0, 1.0);
+        } else if let Some(next) = self.to_play() {
+            ui.resume_line(&next, hint_x, y + 20.0, 140.0, 1.0);
         }
     }
 
     fn draw_shelf(&mut self, ui: &mut Ui, focused: bool) {
         let head_y = SHELF_TOP;
+        let cards_y = head_y + 48.0 + 6.0 + 24.0;
         if let Some(extra) = self.extra.as_mut() {
-            let title = if extra.kind == ExtraKind::Similar { t("Similar") } else { t("Music") };
-            ui.gfx.text(Font::SemiBold, 28.0, PAD, head_y + 6.0, title, Color(0.96, 0.96, 0.97, 0.92), None);
-            let cards_y = head_y + 48.0 + 6.0 + 24.0;
+            ui.gfx.text(Font::SemiBold, 28.0, PAD, head_y + 6.0, t("More like this"), Color(0.96, 0.96, 0.97, 0.92), None);
             match &extra.cards {
                 None => {
                     for slot in 0..4 {
@@ -840,7 +616,7 @@ impl ShowPage {
                     }
                 }
                 Some(cards) if cards.is_empty() => {
-                    ui.text_centered(Font::SemiBold, 28.0, 960.0, cards_y + 80.0, t("Empty"), DIM);
+                    ui.text_centered(Font::SemiBold, 28.0, 960.0, cards_y + 80.0, t("Nothing here yet"), DIM);
                 }
                 Some(cards) => {
                     extra.scroll = row_scroll(extra.scroll, extra.focus, 3, CARD_STEP, ui.dt);
@@ -860,17 +636,14 @@ impl ShowPage {
             }
             return;
         }
-
-        if self.kind == Kind::Series {
-            self.draw_season_head(ui, head_y, focused);
-        } else {
-            ui.gfx.text(Font::SemiBold, 28.0, PAD, head_y + 6.0, t("Movies"), Color(0.96, 0.96, 0.97, 0.92), None);
+        if self.show.is_none() {
+            return;
         }
-        let cards_y = head_y + 48.0 + 6.0 + 24.0;
+        self.draw_season_head(ui, head_y, focused);
         match self.episodes() {
             None => {
-                if self.show.as_ref().is_some_and(|s| s.seasons.is_empty()) && self.kind == Kind::Series {
-                    ui.text_centered(Font::SemiBold, 28.0, 960.0, cards_y + 80.0, t("Empty"), DIM);
+                if self.show.as_ref().is_some_and(|s| s.seasons.is_empty()) {
+                    ui.text_centered(Font::SemiBold, 28.0, 960.0, cards_y + 80.0, t("Nothing here yet"), DIM);
                     return;
                 }
                 for slot in 0..4 {
@@ -881,7 +654,7 @@ impl ShowPage {
                 }
             }
             Some(list) if list.is_empty() => {
-                ui.text_centered(Font::SemiBold, 28.0, 960.0, cards_y + 80.0, t("Empty"), DIM);
+                ui.text_centered(Font::SemiBold, 28.0, 960.0, cards_y + 80.0, t("Nothing here yet"), DIM);
             }
             Some(list) => {
                 self.episode_focus = self.episode_focus.min(list.len() - 1);
@@ -905,34 +678,25 @@ impl ShowPage {
                 }
             }
         }
-        let _ = BACKDROP_WIDTH;
     }
 
     fn draw_season_head(&mut self, ui: &mut Ui, y: f32, focused: bool) {
         let Some(show) = self.show.clone() else { return };
         // the tools on the right first: the tabs get what's left
         let all_watched = self.episodes().is_some_and(|list| !list.is_empty() && list.iter().all(|c| c.watched));
-        let mark_label = t("Mark season as watched");
+        let mark_label = if all_watched { t("Mark season as unwatched") } else { t("Mark season as watched") };
         let sort_label = if self.newest_first { t("Newest first") } else { t("Oldest first") };
         let tool_w = |ui: &mut Ui, label: &str| ui.gfx.measure(Font::SemiBold, 22.0, label) + 2.0 * 20.0 + 22.0 * 1.1 + 12.0;
         let mark_w = tool_w(ui, mark_label);
         let sort_w = tool_w(ui, sort_label);
         let tools_x = 1872.0 - sort_w - 6.0 - mark_w;
         let in_tools = focused && self.zone == Zone::Tools;
-        let disabled = all_watched || self.marking;
-        let mark_look = Look::new(in_tools && self.tool == 0, false);
-        if disabled && !mark_look.focused {
-            // dimmed: drawn in the faint colour
-            ui.gfx.icon(Icon::Check, tools_x + 20.0, y + 13.0, 24.0, DIM.alpha(0.6));
-            ui.gfx.text(Font::SemiBold, 22.0, tools_x + 20.0 + 24.0 + 12.0, y + 10.0, mark_label, DIM.alpha(0.6), None);
-        } else {
-            ui.pill_plain(tools_x, y, 48.0, mark_label, Some(Icon::Check), 22.0, mark_look);
-        }
+        ui.pill_plain(tools_x, y, 48.0, mark_label, Some(Icon::Check), 22.0, Look::new(in_tools && self.tool == 0, false));
         ui.pill_plain(tools_x + mark_w + 6.0, y, 48.0, sort_label, Some(Icon::Sort), 22.0, Look::new(in_tools && self.tool == 1, false));
         ui.hit(Rect::new(tools_x, y, mark_w, 48.0), Spot::new(TOOL_AREA, 0, 0));
         ui.hit(Rect::new(tools_x + mark_w + 6.0, y, sort_w, 48.0), Spot::new(TOOL_AREA, 0, 1));
 
-        // season tabs, sliding to keep the focused one in view
+        // season tabs, sliding to keep the focused one in view; one with episodes not seen has a dot
         let strip_w = tools_x - 24.0 - PAD;
         let labels: Vec<String> = (0..show.seasons.len()).map(|i| self.label_for_season(i)).collect();
         let mut starts = Vec::with_capacity(labels.len());
@@ -985,7 +749,7 @@ impl ShowPage {
 }
 
 /// The play pill over art: a light glass at rest, white with focus. Returns its width.
-fn glass_pill(ui: &mut Ui, x: f32, y: f32, label: &str, look: Look) -> f32 {
+pub fn glass_pill(ui: &mut Ui, x: f32, y: f32, label: &str, look: Look) -> f32 {
     let w = ui.gfx.measure(Font::SemiBold, 23.0, label) + 60.0 + 26.0 + 12.0;
     let mut r = Rect::new(x, y, w, 64.0);
     if look.focused {
@@ -1001,17 +765,17 @@ fn glass_pill(ui: &mut Ui, x: f32, y: f32, label: &str, look: Look) -> f32 {
     w
 }
 
-fn glass_circle(ui: &mut Ui, cx: f32, cy: f32, icon: Icon, look: Look) {
+/// A round button over art; `selected` (a favourite, a watched title) tints it with the accent.
+pub fn glass_circle(ui: &mut Ui, cx: f32, cy: f32, icon: Icon, look: Look) {
     let d = if look.focused { 64.0 * 1.06 } else { 64.0 };
     let r = Rect::new(cx - d / 2.0, cy - d / 2.0, d, d);
     let ink = if look.focused {
         ui.gfx.rect(r, d / 2.0, TEXT);
-        BG
+        if look.selected { Color::rgb(0x0f7a70) } else { BG }
     } else {
         ui.gfx.rect(r.inset(-1.0), d / 2.0 + 1.0, Color(1.0, 1.0, 1.0, 0.10));
-        let fill = if look.selected { Color(0.45, 0.45, 0.48, 0.8) } else { Color(0.3, 0.3, 0.33, 0.72) };
-        ui.gfx.rect(r, d / 2.0, fill);
-        TEXT
+        ui.gfx.rect(r, d / 2.0, Color(0.3, 0.3, 0.33, 0.72));
+        if look.selected { ACCENT } else { TEXT }
     };
     ui.gfx.icon_centered(icon, cx, cy, 26.0, ink);
 }
@@ -1021,25 +785,40 @@ mod tests {
     use super::*;
     use crate::app::testing::{sent, state};
     use crate::app::worker::Worker;
+    use kipper_jf::model::Season;
+
+    fn series() -> Show {
+        Show {
+            card: Card { id: "S".into(), kind: Kind::Series, ..Default::default() },
+            seasons: vec![Season { id: "S1".into(), name: "Season 1".into(), number: Some(1), unplayed: None }],
+            up_next: None,
+        }
+    }
 
     #[test]
-    fn a_list_that_failed_is_asked_for_again_later() {
+    fn a_season_that_failed_is_asked_for_again_later() {
         let (worker, mut commands, _events) = Worker::detached();
         let mut state = state();
-        let card = Card { id: "M".into(), kind: Kind::MovieListing, ..Default::default() };
-        let mut page = ShowPage::new("M".into(), Kind::MovieListing, card, None);
+        let mut page = ShowPage::new("S".into(), Card { id: "S".into(), kind: Kind::Series, ..Default::default() }, None);
         page.shown(&mut Env { worker: &worker, state: &mut state });
-        assert!(sent(&mut commands).iter().any(|command| matches!(command, Command::Episodes(id, _) if id == "M")));
-        page.event(&Event::EpisodesFailed("M".into()), &mut Env { worker: &worker, state: &mut state });
+        page.event(&Event::Show(series()), &mut Env { worker: &worker, state: &mut state });
+        assert!(sent(&mut commands).iter().any(|c| matches!(c, Command::Episodes { season_id, .. } if season_id == "S1")));
+        page.event(&Event::EpisodesFailed("S1".into()), &mut Env { worker: &worker, state: &mut state });
         let now = Instant::now();
         page.retry_list(&worker, now);
         assert!(sent(&mut commands).is_empty(), "not straight away");
-        // before: "M" stayed asked for, so nothing ever asked again and the list spun for good
         page.retry_list(&worker, now + Duration::from_secs(3600));
-        assert!(matches!(&sent(&mut commands)[..], [Command::Episodes(id, _)] if id == "M"));
-        page.retry_list(&worker, now + Duration::from_secs(7200));
-        assert!(sent(&mut commands).is_empty(), "asked once, then it waits for the answer");
-        page.event(&Event::Episodes("M".into(), vec![]), &mut Env { worker: &worker, state: &mut state });
-        assert!(page.list_retry.is_none());
+        assert!(matches!(&sent(&mut commands)[..], [Command::Episodes { season_id, .. }] if season_id == "S1"));
+    }
+
+    #[test]
+    fn a_film_shows_more_like_it_in_place_of_episodes() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let mut state = state();
+        let film = Card { id: "F".into(), kind: Kind::Movie, ..Default::default() };
+        let mut page = ShowPage::new("F".into(), film.clone(), None);
+        page.event(&Event::Show(Show { card: film, seasons: vec![], up_next: None }), &mut Env { worker: &worker, state: &mut state });
+        assert!(sent(&mut commands).iter().any(|c| matches!(c, Command::Grid { query: Query::Similar(id), .. } if id == "F")));
+        assert_eq!(page.to_play().map(|c| c.id), Some("F".to_string()), "play starts the film itself");
     }
 }

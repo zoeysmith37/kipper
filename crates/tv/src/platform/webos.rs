@@ -117,7 +117,7 @@ pub fn run(mut app: impl App + 'static) -> Result<()> {
     let mut seats = Vec::new();
     let mut outputs = Vec::new();
     for global in globals.contents().clone_list() {
-        eprintln!("crunchy: global {} v{}", global.interface, global.version);
+        eprintln!("kipper: global {} v{}", global.interface, global.version);
         if global.interface == "wl_seat" {
             seats.push(globals.registry().bind::<wl_seat::WlSeat, _, _>(global.name, global.version.min(5), &qh, ()));
         }
@@ -161,11 +161,11 @@ pub fn run(mut app: impl App + 'static) -> Result<()> {
     ];
     let config = egl.choose_first_config(display, &attributes)?.context("no EGL config")?;
     let context = egl.create_context(display, config, None, &[egl::CONTEXT_CLIENT_VERSION, 2, egl::NONE])?;
-    // the size the settings ask for (CRUNCHY_SIZE=WxH or /tmp/crunchy-size override it)
+    // the size the settings ask for (KIPPER_SIZE=WxH or /tmp/kipper-size override it)
     let forced = forced_size();
     let (mut width, mut height) = forced.unwrap_or_else(super::surface_size_wanted);
     state.pointer_scale = WIDTH as f32 / width as f32;
-    eprintln!("crunchy: output {:?}, drawing at {width}x{height}", state.output);
+    eprintln!("kipper: output {:?}, drawing at {width}x{height}", state.output);
     let window = wayland_egl::WlEglSurface::new(surface.id(), width, height).context("wl_egl_window")?;
     let egl_surface = unsafe { egl.create_window_surface(display, config, window.ptr() as egl::NativeWindowType, None) }
         .context("EGL window surface")?;
@@ -180,9 +180,9 @@ pub fn run(mut app: impl App + 'static) -> Result<()> {
     renderer.resize(width as u32, height as u32);
     match background_uploads(&egl, display, config, context) {
         Ok(uploads) => renderer.uploads = Some(uploads),
-        Err(error) => eprintln!("crunchy: pictures upload between frames: {error:#}"),
+        Err(error) => eprintln!("kipper: pictures upload between frames: {error:#}"),
     }
-    eprintln!("crunchy: EGL up, {width}x{height}");
+    eprintln!("kipper: EGL up, {width}x{height}");
 
     let mut frames: u64 = 0;
     // frame pacing over the last 600 frames: the average and the slowest
@@ -219,14 +219,14 @@ pub fn run(mut app: impl App + 'static) -> Result<()> {
                 source.destroy();
                 destination.destroy();
                 video = Some(exported);
-                eprintln!("crunchy: video window asked for");
+                eprintln!("kipper: video window asked for");
             }
             (Some(_), false, _) => {
                 if let Some(exported) = video.take() {
                     exported.destroy();
                 }
                 super::set_video_window(None);
-                eprintln!("crunchy: video window let go");
+                eprintln!("kipper: video window let go");
             }
             _ => {}
         }
@@ -239,7 +239,7 @@ pub fn run(mut app: impl App + 'static) -> Result<()> {
             window.resize(width, height, 0, 0);
             renderer.resize(width as u32, height as u32);
             state.pointer_scale = WIDTH as f32 / width as f32;
-            eprintln!("crunchy: drawing at {width}x{height}");
+            eprintln!("kipper: drawing at {width}x{height}");
         }
         let input = std::mem::take(&mut state.input);
         let drawing_from = std::time::Instant::now();
@@ -252,7 +252,7 @@ pub fn run(mut app: impl App + 'static) -> Result<()> {
         draws += renderer.draw_calls;
         waiting += renderer.waited;
         if frames < 2 {
-            eprintln!("crunchy: frame {frames} drawn, swapping");
+            eprintln!("kipper: frame {frames} drawn, swapping");
         }
         unchanged = if renderer.presented || !input.is_empty() { 0 } else { unchanged.saturating_add(1) };
         if renderer.presented {
@@ -272,12 +272,12 @@ pub fn run(mut app: impl App + 'static) -> Result<()> {
         worst = worst.max(now - last_frame);
         last_frame = now;
         if frames < 3 {
-            eprintln!("crunchy: {frames} frames");
+            eprintln!("kipper: {frames} frames");
         } else if frames % 600 == 0 {
             let average = (now - window_start).as_secs_f32() * 1000.0 / 600.0;
             let per_frame = |time: Duration| time.as_secs_f32() * 1000.0 / 600.0;
             eprintln!(
-                "crunchy: {frames} frames ({presented} drawn), {average:.1} ms average, {:.1} ms worst; drawing {:.1} ms \
+                "kipper: {frames} frames ({presented} drawn), {average:.1} ms average, {:.1} ms worst; drawing {:.1} ms \
                  (waiting {:.1}), swap {:.1} ms, {:.2} screens filled, {} draws a frame",
                 worst.as_secs_f32() * 1000.0,
                 per_frame(drawing),
@@ -307,7 +307,7 @@ pub fn run(mut app: impl App + 'static) -> Result<()> {
 /// with the web app in front too): the compositor scales a bigger surface down to it, and the TV scales that up to
 /// the panel. Drawing bigger costs GPU time and gains nothing on this TV.
 fn forced_size() -> Option<(i32, i32)> {
-    let wanted = std::env::var("CRUNCHY_SIZE").ok().or_else(|| std::fs::read_to_string("/tmp/crunchy-size").ok())?;
+    let wanted = std::env::var("KIPPER_SIZE").ok().or_else(|| std::fs::read_to_string("/tmp/kipper-size").ok())?;
     let (w, h) = wanted.trim().split_once('x')?;
     Some((w.parse().ok()?, h.parse().ok()?))
 }
@@ -396,7 +396,7 @@ impl Dispatch<WlWebosForeign, ()> for State {
 impl Dispatch<WlWebosExported, ()> for State {
     fn event(_: &mut Self, _: &WlWebosExported, event: wl_webos_exported::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         let wl_webos_exported::Event::WindowIdAssigned { window_id, exported_type } = event;
-        eprintln!("crunchy: video window {window_id} (type {exported_type})");
+        eprintln!("kipper: video window {window_id} (type {exported_type})");
         super::set_video_window(Some(window_id));
     }
 }
@@ -435,10 +435,10 @@ impl Dispatch<WlWebosShellSurface, ()> for State {
         match event {
             wl_webos_shell_surface::Event::Close => state.closed = true,
             wl_webos_shell_surface::Event::StateChanged { state: shown } => {
-                eprintln!("crunchy: window state {shown} (1 minimized, 2 maximized, 3 fullscreen)");
+                eprintln!("kipper: window state {shown} (1 minimized, 2 maximized, 3 fullscreen)");
                 super::set_foreground(shown != 1);
             }
-            other => eprintln!("crunchy: shell event {other:?}"),
+            other => eprintln!("kipper: shell event {other:?}"),
         }
     }
 }
@@ -447,12 +447,12 @@ impl Dispatch<wl_output::WlOutput, ()> for State {
     fn event(state: &mut Self, _: &wl_output::WlOutput, event: wl_output::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match event {
             wl_output::Event::Mode { flags: WEnum::Value(flags), width, height, refresh } => {
-                eprintln!("crunchy: output mode {width}x{height} @{refresh} {flags:?}");
+                eprintln!("kipper: output mode {width}x{height} @{refresh} {flags:?}");
                 if flags.contains(wl_output::Mode::Current) {
                     state.output = Some((width, height));
                 }
             }
-            wl_output::Event::Scale { factor } => eprintln!("crunchy: output scale {factor}"),
+            wl_output::Event::Scale { factor } => eprintln!("kipper: output scale {factor}"),
             _ => {}
         }
     }
@@ -462,7 +462,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
     fn event(state: &mut Self, seat: &wl_seat::WlSeat, event: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         match event {
             wl_seat::Event::Capabilities { capabilities: WEnum::Value(capabilities) } => {
-                eprintln!("crunchy: seat {:?} has {capabilities:?}", seat.id());
+                eprintln!("kipper: seat {:?} has {capabilities:?}", seat.id());
                 if capabilities.contains(wl_seat::Capability::Keyboard) {
                     state.keyboards.push(seat.get_keyboard(qh, ()));
                 }
@@ -471,7 +471,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                     state.pointers.push(seat.get_pointer(qh, ()));
                 }
             }
-            wl_seat::Event::Name { name } => eprintln!("crunchy: seat {:?} is {name}", seat.id()),
+            wl_seat::Event::Name { name } => eprintln!("kipper: seat {:?} is {name}", seat.id()),
             _ => {}
         }
     }
@@ -482,15 +482,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
         match event {
             wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } => {
                 let mapped = map_key(key);
-                eprintln!("crunchy: key {key} -> {mapped:?}");
+                eprintln!("kipper: key {key} -> {mapped:?}");
                 state.input.push(Input::Key(mapped));
             }
             wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Released), .. } => {
-                crunchy_player::debug_log!("crunchy: key {key} let go");
+                crate::debug_log!("kipper: key {key} let go");
                 super::key_released();
             }
-            wl_keyboard::Event::Enter { .. } => eprintln!("crunchy: keyboard focus in"),
-            wl_keyboard::Event::Leave { .. } => eprintln!("crunchy: keyboard focus out"),
+            wl_keyboard::Event::Enter { .. } => eprintln!("kipper: keyboard focus in"),
+            wl_keyboard::Event::Leave { .. } => eprintln!("kipper: keyboard focus out"),
             _ => {}
         }
     }
@@ -506,7 +506,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
         let at = |x: f64, y: f64, scale: f32| Input::Move(x as f32 * scale, y as f32 * scale);
         match event {
             wl_pointer::Event::Enter { surface_x, surface_y, .. } => {
-                crunchy_player::debug_log!("crunchy: pointer in at {surface_x:.0},{surface_y:.0}");
+                crate::debug_log!("kipper: pointer in at {surface_x:.0},{surface_y:.0}");
                 state.input.push(at(surface_x, surface_y, state.pointer_scale));
             }
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
@@ -517,11 +517,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 state.input.push(at(surface_x, surface_y, state.pointer_scale));
             }
             wl_pointer::Event::Leave { .. } => {
-                crunchy_player::debug_log!("crunchy: pointer out");
+                crate::debug_log!("kipper: pointer out");
                 state.input.push(Input::Leave);
             }
             wl_pointer::Event::Button { button, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => {
-                eprintln!("crunchy: pointer button {button:#x}");
+                eprintln!("kipper: pointer button {button:#x}");
                 if button == BUTTON_LEFT {
                     state.input.push(Input::Click);
                 }
@@ -546,7 +546,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
 impl Dispatch<WlWebosInputManager, ()> for State {
     fn event(state: &mut Self, _: &WlWebosInputManager, event: wl_webos_input_manager::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         let wl_webos_input_manager::Event::CursorVisibility { visibility, .. } = event;
-        crunchy_player::debug_log!("crunchy: cursor {}", if visibility != 0 { "shown" } else { "hidden" });
+        crate::debug_log!("kipper: cursor {}", if visibility != 0 { "shown" } else { "hidden" });
         if visibility == 0 {
             state.input.push(Input::Leave);
         }

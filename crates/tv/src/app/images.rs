@@ -40,6 +40,8 @@ struct Upload {
 
 pub struct Images {
     slots: HashMap<String, Slot>,
+    /// BlurHash placeholders on the GPU, by hash (tiny: kept for good)
+    blurs: HashMap<String, Option<Texture>>,
     frame: u64,
     /// screen pixels per UI pixel
     scale: f32,
@@ -49,7 +51,7 @@ pub struct Images {
 
 impl Default for Images {
     fn default() -> Images {
-        Images { slots: HashMap::new(), frame: 0, scale: 1.0, queue: VecDeque::new() }
+        Images { slots: HashMap::new(), blurs: HashMap::new(), frame: 0, scale: 1.0, queue: VecDeque::new() }
     }
 }
 
@@ -77,7 +79,7 @@ impl Images {
                         gfx.invalidate();
                     }
                     Err(error) => {
-                        eprintln!("crunchy: upload: {error:#}");
+                        eprintln!("kipper: upload: {error:#}");
                         self.slots.insert(url, Slot::Failed { at: Instant::now(), tries: RETRIES });
                     }
                 }
@@ -92,7 +94,7 @@ impl Images {
                 None => match gfx.create_texture(upload.width, upload.height, upload.format) {
                     Ok(texture) => *upload.texture.insert(texture),
                     Err(error) => {
-                        eprintln!("crunchy: upload: {error:#}");
+                        eprintln!("kipper: upload: {error:#}");
                         let upload = self.queue.pop_front().expect("front");
                         self.slots.insert(upload.url, Slot::Failed { at: Instant::now(), tries: RETRIES });
                         continue;
@@ -118,7 +120,7 @@ impl Images {
         }
         let took = started.elapsed();
         if took > Duration::from_millis(12) {
-            eprintln!("crunchy: uploads took {took:?} this frame");
+            eprintln!("kipper: uploads took {took:?} this frame");
         }
     }
 
@@ -135,6 +137,21 @@ impl Images {
         }
         self.ask(worker, url, width, true);
         None
+    }
+
+    /// A BlurHash's placeholder, decoded and uploaded the first time it's drawn (a 24x24 picture: no worker needed).
+    pub fn blur(&mut self, gfx: &mut Renderer, hash: &str) -> Option<Texture> {
+        if let Some(texture) = self.blurs.get(hash) {
+            return *texture;
+        }
+        let texture = super::blurhash::decode(hash).and_then(|pixels| {
+            let size = super::blurhash::SIZE;
+            let texture = gfx.create_texture(size, size, PixelFormat::Rgba).ok()?;
+            gfx.upload_rows(&texture, 0, size, PixelFormat::Rgba, &pixels);
+            Some(texture)
+        });
+        self.blurs.insert(hash.to_string(), texture);
+        texture
     }
 
     /// Asks for a picture ahead of drawing it.

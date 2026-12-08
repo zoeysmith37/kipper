@@ -1,10 +1,10 @@
-# Tests and the TV's IPK on every push and pull request; a tag (v1.3.0) also publishes a GitHub release with the IPK,
+# Tests, the TV's IPK and the desktop Linux build on every push and pull request; a tag (v0.1.0) also publishes a GitHub release with the IPK,
 # its checksum and a webOS Homebrew Channel manifest. The tag must match pkg/appinfo.json's version.
 name: Build
 
 on:
   push:
-    branches: [main]
+    branches: [main, "iteration-*"]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -14,7 +14,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # the versions the releases so far were built with
+  # pinned so builds repeat
   ZIG_VERSION: "0.17.1"
   ZIGBUILD_VERSION: "0.24.1"
   ARES_CLI_VERSION: "3.2.6"
@@ -70,9 +70,27 @@ jobs:
           path: build/*.ipk
           if-no-files-found: error
 
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux
+      - name: Build
+        run: |
+          cargo build -p kipper --release
+          mkdir -p dist && cp target/release/kipper dist/kipper-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kipper-linux-x86_64
+          path: dist/kipper-linux-x86_64
+          if-no-files-found: error
+
   release:
     if: github.ref_type == 'tag'
-    needs: [test, ipk]
+    needs: [test, ipk, linux]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -100,8 +118,8 @@ jobs:
               "id": info["id"],
               "version": version,
               "type": "native",
-              "title": info.get("title", "Crunchyroll"),
-              "appDescription": "Crunchyroll as a native app for LG webOS TVs.",
+              "title": info.get("title", "Kipper"),
+              "appDescription": "A fast native Jellyfin client for LG webOS TVs.",
               "iconUri": f"https://raw.githubusercontent.com/{repo}/v{version}/pkg/icon.png",
               "sourceUrl": f"https://github.com/{repo}",
               "rootRequired": False,
@@ -116,6 +134,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* \
-            --title "Crunchyroll ${GITHUB_REF_NAME}" \
+            --title "Kipper ${GITHUB_REF_NAME}" \
             --notes-file notes.md \
             --verify-tag

@@ -7,6 +7,10 @@
 //! Coordinates are the UI's 1920x1080 logical pixels whatever the framebuffer is; text is rasterised at the
 //! framebuffer's scale so it stays sharp.
 
+// Until playback lands (iteration 2), the video window, upload thread and player's icons go unused, and each
+// build uses only its own half of the platform layer.
+#![allow(dead_code)]
+
 pub mod icons;
 pub mod text;
 

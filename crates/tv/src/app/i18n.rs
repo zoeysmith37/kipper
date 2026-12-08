@@ -10,7 +10,6 @@ use std::fmt::{self, Display, Write};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{LazyLock, OnceLock};
 
-use super::languages::language_name;
 
 /// The languages the interface is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,17 +52,6 @@ impl Lang {
         }
     }
 
-    /// Crunchyroll's locale for it, for what Crunchyroll words itself (the avatars' albums).
-    pub fn locale(self) -> &'static str {
-        match self {
-            Lang::En => "en-US",
-            Lang::Es => "es-419",
-            Lang::Pt => "pt-BR",
-            Lang::Fr => "fr-FR",
-            Lang::De => "de-DE",
-            Lang::It => "it-IT",
-        }
-    }
 
     /// The language of a locale ("pt-BR", "en_US", "es"), when the interface has it.
     pub fn from_code(code: &str) -> Option<Lang> {
@@ -89,7 +77,7 @@ pub fn tv_lang() -> Lang {
 pub fn apply(setting: &str) {
     let lang = Lang::from_code(setting).unwrap_or_else(tv_lang);
     CURRENT.store(lang as u8, Ordering::Relaxed);
-    eprintln!("crunchy: interface in {} (the TV's in {})", lang.code(), tv_lang().code());
+    eprintln!("kipper: interface in {} (the TV's in {})", lang.code(), tv_lang().code());
 }
 
 /// `key` in the interface's language: from the table, else the key itself (English, or a key it lacks).
@@ -141,10 +129,12 @@ fn singular_in(lang: Lang, count: u32) -> bool {
 }
 
 /// A date the short way: 04/10/25, the month first in English (10/04/25), with dots in German (04.10.25).
+#[allow(dead_code)] // for air and premiere dates (iteration 2)
 pub fn short_date(year: i32, month: u32, day: u32) -> String {
     short_date_in(lang(), year, month, day)
 }
 
+#[allow(dead_code)] // for air and premiere dates (iteration 2)
 fn short_date_in(lang: Lang, year: i32, month: u32, day: u32) -> String {
     let year = year.rem_euclid(100);
     match lang {
@@ -160,13 +150,11 @@ pub fn one_decimal(value: f32) -> String {
     if lang() == Lang::En { text } else { text.replace('.', ",") }
 }
 
-/// Text kept to draw later: a key, looked up each time it's drawn (so it follows the language), a language named in
-/// the interface's, or text that isn't ours to translate (a show's title, a genre, an error from the network).
+/// Text kept to draw later: a key, looked up each time it's drawn (so it follows the language), or text that isn't
+/// ours to translate (a show's title, a genre, an error from the network).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Text {
     Key(&'static str),
-    /// a language's code ("ja-JP")
-    Language(String),
     Plain(String),
 }
 
@@ -175,7 +163,6 @@ impl Text {
     pub fn get(&self) -> Cow<'_, str> {
         match self {
             Text::Key(key) => Cow::Borrowed(t(key)),
-            Text::Language(code) => Cow::Owned(language_name(code)),
             Text::Plain(text) => Cow::Borrowed(text),
         }
     }
@@ -186,7 +173,7 @@ impl Display for Text {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Text::Key(key) => f.write_str(key),
-            Text::Language(text) | Text::Plain(text) => f.write_str(text),
+            Text::Plain(text) => f.write_str(text),
         }
     }
 }
@@ -203,75 +190,22 @@ static ENTRIES: &[[&str; 6]] = &[
     ["Cancel", "Cancelar", "Cancelar", "Annuler", "Abbrechen", "Annulla"],
     // signing in
     ["Sign in", "Inicia sesión", "Faça login", "Connectez-vous", "Melde dich an", "Accedi"],
-    ["1. On your phone or computer, go to", "1. En tu móvil o computadora, entra en", "1. No celular ou computador, acesse",
-        "1. Sur votre téléphone ou ordinateur, allez sur", "1. Öffne auf dem Handy oder Computer", "1. Dal telefono o dal computer, vai su"],
-    ["2. Enter this code:", "2. Escribe este código:", "2. Digite este código:", "2. Saisissez ce code\u{a0}:", "2. Gib diesen Code ein:",
-        "2. Inserisci questo codice:"],
-    ["The screen will move on by itself once you enter it.", "La pantalla avanzará sola en cuanto lo escribas.",
-        "A tela vai avançar sozinha assim que você digitar.", "L’écran passera à la suite tout seul dès que vous l’aurez saisi.",
-        "Der Bildschirm geht von selbst weiter, sobald du ihn eingegeben hast.", "La schermata andrà avanti da sola appena lo inserisci."],
     ["The code expired. Press OK to get a new one.", "El código caducó. Pulsa OK para pedir otro.",
         "O código expirou. Pressione OK para gerar outro.", "Le code a expiré. Appuyez sur OK pour en obtenir un autre.",
         "Der Code ist abgelaufen. Drücke OK für einen neuen.", "Il codice è scaduto. Premi OK per riceverne un altro."],
-    ["Couldn’t reach Crunchyroll. Press OK to try again.", "No se pudo conectar con Crunchyroll. Pulsa OK para reintentar.",
-        "Não foi possível conectar à Crunchyroll. Pressione OK para tentar de novo.",
-        "Impossible de joindre Crunchyroll. Appuyez sur OK pour réessayer.",
-        "Crunchyroll ist nicht erreichbar. Drücke OK, um es erneut zu versuchen.",
-        "Impossibile raggiungere Crunchyroll. Premi OK per riprovare."],
-    ["Couldn’t load the episode", "No se pudo cargar el episodio", "Não foi possível carregar o episódio",
-        "Impossible de charger l’épisode", "Die Folge konnte nicht geladen werden", "Impossibile caricare l’episodio"],
-    ["Couldn’t load the subtitles", "No se pudieron cargar los subtítulos", "Não foi possível carregar as legendas",
-        "Impossible de charger les sous-titres", "Die Untertitel konnten nicht geladen werden",
-        "Impossibile caricare i sottotitoli"],
     ["Automatic", "Automático", "Automática", "Automatique", "Automatisch", "Automatica"],
-    ["Auto", "Automática", "Automática", "Automatique", "Automatisch", "Automatica"],
-    ["Reconnecting…", "Reconectando…", "Reconectando…", "Reconnexion…", "Verbindung wird wiederhergestellt…", "Riconnessione…"],
-    ["Open my last profile", "Abrir mi último perfil", "Abrir meu último perfil", "Ouvrir mon dernier profil",
-        "Mein letztes Profil öffnen", "Apri il mio ultimo profilo"],
     // the profiles
-    ["Who’s going on an adventure?", "¿Quién se irá de aventura?", "Quem vai embarcar na aventura?", "Qui part à l’aventure\u{a0}?",
-        "Wer zieht los ins Abenteuer?", "Chi parte all’avventura?"],
-    ["Add", "Agregar", "Adicionar", "Ajouter", "Hinzufügen", "Aggiungi"],
     ["Exit the app?", "¿Salir de la aplicación?", "Sair do aplicativo?", "Quitter l’application\u{a0}?", "App beenden?", "Uscire dall’app?"],
     ["Sign Out", "Cerrar Sesión", "Sair da conta", "Se déconnecter", "Abmelden", "Esci dall’account"],
     ["Are you sure you want to sign out?", "¿Estás seguro de que quieres cerrar sesión?", "Tem certeza de que quer sair da conta?",
         "Voulez-vous vraiment vous déconnecter\u{a0}?", "Möchtest du dich wirklich abmelden?", "Vuoi davvero uscire dall’account?"],
-    // a profile's form
-    ["Avatar", "Avatar", "Avatar", "Avatar", "Avatar", "Avatar"],
-    ["Name", "Nombre", "Nome", "Nom", "Name", "Nome"],
-    ["Username", "Nombre de usuario", "Nome de usuário", "Nom d’utilisateur", "Benutzername", "Nome utente"],
-    ["Content language", "Idioma del contenido", "Idioma do conteúdo", "Langue du contenu", "Sprache der Inhalte", "Lingua dei contenuti"],
-    ["Audio language", "Idioma de audio", "Idioma do áudio", "Langue audio", "Audiosprache", "Lingua audio"],
-    ["Subtitle language", "Idioma de subtítulos", "Idioma das legendas", "Langue des sous-titres", "Untertitelsprache", "Lingua dei sottotitoli"],
-    ["Save", "Guardar", "Salvar", "Enregistrer", "Speichern", "Salva"],
-    ["Delete", "Eliminar", "Excluir", "Supprimer", "Löschen", "Elimina"],
-    ["Only letters and numbers, at least 2 characters.", "Sólo se acepta números y letras, al menos 2 caracteres.",
-        "Use apenas letras e números, com pelo menos 2 caracteres.", "Lettres et chiffres uniquement, 2 caractères minimum.",
-        "Nur Buchstaben und Ziffern, mindestens 2 Zeichen.", "Solo lettere e numeri, almeno 2 caratteri."],
-    ["Choose an avatar and a username.", "Elige un avatar y un nombre de usuario.", "Escolha um avatar e um nome de usuário.",
-        "Choisissez un avatar et un nom d’utilisateur.", "Wähle einen Avatar und einen Benutzernamen.", "Scegli un avatar e un nome utente."],
-    ["Delete Profile", "Eliminar Perfil", "Excluir perfil", "Supprimer le profil", "Profil löschen", "Elimina profilo"],
-    ["Are you sure you want to delete this profile?", "¿Estás seguro de que deseas eliminar este perfil?",
-        "Tem certeza de que deseja excluir este perfil?", "Voulez-vous vraiment supprimer ce profil\u{a0}?",
-        "Möchtest du dieses Profil wirklich löschen?", "Vuoi davvero eliminare questo profilo?"],
-    ["Profile", "Perfil", "Perfil", "Profil", "Profil", "Profilo"],
-    ["New profile", "Nuevo perfil", "Novo perfil", "Nouveau profil", "Neues Profil", "Nuovo profilo"],
-    ["No name", "Sin nombre", "Sem nome", "Sans nom", "Ohne Namen", "Senza nome"],
-    ["Saving…", "Guardando…", "Salvando…", "Enregistrement…", "Wird gespeichert…", "Salvataggio…"],
-    ["Choose an avatar", "Elige un avatar", "Escolha um avatar", "Choisissez un avatar", "Wähle einen Avatar", "Scegli un avatar"],
-    ["Loading…", "Cargando…", "Carregando…", "Chargement…", "Wird geladen…", "Caricamento…"],
-    // subtitles turned off, as a preference
-    ["None", "Desactivar", "Desativadas", "Désactivés", "Aus", "Disattivati"],
     // the on-screen keyboard
     ["space", "espacio", "espaço", "espace", "Leerzeichen", "spazio"],
     ["Shift", "Mayús", "Shift", "Maj", "Shift", "Shift"],
     // the top bar
     ["Home", "Inicio", "Início", "Accueil", "Startseite", "Home"],
-    ["Simulcast", "Simulcast", "Simulcast", "Simulcast", "Simulcast", "Simulcast"],
     ["Series", "Series", "Séries", "Séries", "Serien", "Serie"],
-    ["Movies", "Películas", "Filmes", "Films", "Filme", "Film"],
     ["Music", "Música", "Música", "Musique", "Musik", "Musica"],
-    ["My List", "Mi Lista", "Minha lista", "Ma liste", "Meine Liste", "La mia lista"],
     ["Search", "Buscar", "Buscar", "Rechercher", "Suchen", "Cerca"],
     ["Settings", "Ajustes", "Configurações", "Paramètres", "Einstellungen", "Impostazioni"],
     ["Exit", "Salir", "Sair", "Quitter", "Beenden", "Esci"],
@@ -282,73 +216,41 @@ static ENTRIES: &[[&str; 6]] = &[
     ["{}, {}:{} PM", "{}, {}:{} p. m", "{}, {}:{} PM", "{} {}:{} PM", "{}, {}:{} PM", "{}, {}:{} PM"],
     // home rows
     ["Continue watching", "Seguir viendo", "Continuar assistindo", "Continuer à regarder", "Weiterschauen", "Continua a guardare"],
-    ["Watchlist", "Mi lista", "Minha lista", "Ma liste", "Meine Liste", "La mia lista"],
-    ["Recommended for you", "Recomendado para ti", "Recomendado para você", "Recommandé pour vous", "Für dich empfohlen", "Consigliati per te"],
-    ["Browse", "Explorar", "Explorar", "Explorer", "Entdecken", "Esplora"],
-    ["Featured", "Destacados", "Destaques", "À la une", "Highlights", "In evidenza"],
     // facts about a show or an episode
     ["S{}", "T{}", "T{}", "S{}", "S{}", "S{}"],
     ["E{}", "E{}", "E{}", "É{}", "F{}", "E{}"],
-    ["Movie", "Película", "Filme", "Film", "Film", "Film"],
     ["Artist", "Artista", "Artista", "Artiste", "Künstler", "Artista"],
     ["{} season", "{} temporada", "{} temporada", "{} saison", "{} Staffel", "{} stagione"],
     ["{} seasons", "{} temporadas", "{} temporadas", "{} saisons", "{} Staffeln", "{} stagioni"],
     ["{} episode", "{} episodio", "{} episódio", "{} épisode", "{} Folge", "{} episodio"],
     ["{} episodes", "{} episodios", "{} episódios", "{} épisodes", "{} Folgen", "{} episodi"],
-    ["Sub | Dub", "Sub | Dob", "Leg | Dub", "VOST | VF", "OmU | Synchro", "Sub | Doppiato"],
-    ["Sub", "Sub", "Leg", "VOST", "OmU", "Sub"],
-    ["Dub", "Dob", "Dub", "VF", "Synchro", "Doppiato"],
     ["{} min", "{} min", "{} min", "{} min", "{} Min.", "{} min"],
     ["{} min left", "Quedan {} min", "Restam {} min", "Encore {} min", "Noch {} Min.", "Ancora {} min"],
     // the eyebrow over a title
     ["SERIES", "SERIES", "SÉRIE", "SÉRIE", "SERIE", "SERIE"],
-    ["MOVIE", "PELÍCULA", "FILME", "FILM", "FILM", "FILM"],
-    ["MUSIC", "MÚSICA", "MÚSICA", "MUSIQUE", "MUSIK", "MUSICA"],
     ["ARTIST", "ARTISTA", "ARTISTA", "ARTISTE", "KÜNSTLER", "ARTISTA"],
     ["EPISODE", "EPISODIO", "EPISÓDIO", "ÉPISODE", "FOLGE", "EPISODIO"],
     // lists and grids
     ["Empty", "Vacío", "Vazio", "Vide", "Leer", "Vuoto"],
     ["Couldn’t load", "No se pudo cargar", "Não foi possível carregar", "Impossible de charger", "Laden fehlgeschlagen", "Impossibile caricare"],
-    ["Newest", "Reciente", "Recentes", "Récents", "Neueste", "Recenti"],
-    ["Popular", "Popular", "Populares", "Populaires", "Beliebt", "Popolari"],
-    ["Alphabetical", "Alfabético", "Alfabética", "Alphabétique", "Alphabetisch", "Alfabetico"],
     ["All", "Todo", "Todos", "Tous", "Alle", "Tutti"],
-    ["Subtitled", "Subtitulado", "Legendado", "Sous-titré", "Untertitelt", "Sottotitolato"],
-    ["Dubbed", "Doblado", "Dublado", "Doublé", "Synchronisiert", "Doppiato"],
     // a show's page
-    ["Playback is coming in a future version.", "La reproducción llegará en una próxima versión.",
-        "A reprodução chegará em uma versão futura.", "La lecture arrivera dans une prochaine version.",
-        "Die Wiedergabe kommt in einer späteren Version.", "La riproduzione arriverà in una prossima versione."],
-    ["Remove from My List", "Eliminar de mi lista", "Remover da minha lista", "Retirer de ma liste", "Von meiner Liste entfernen",
-        "Rimuovi dalla mia lista"],
-    ["Add to My List", "Agregar a mi lista", "Adicionar à minha lista", "Ajouter à ma liste", "Zu meiner Liste hinzufügen",
-        "Aggiungi alla mia lista"],
-    ["Audio and subtitles", "Audio y subtítulos", "Áudio e legendas", "Audio et sous-titres", "Audio und Untertitel", "Audio e sottotitoli"],
-    ["Similar", "Similar", "Semelhantes", "Similaires", "Ähnliche Titel", "Simili"],
     ["Mark as watched", "Marcar como visto", "Marcar como assistido", "Marquer comme vu", "Als gesehen markieren", "Segna come visto"],
-    ["Rate {}/5", "Calificar {}/5", "Avaliar {}/5", "Noter {}/5", "Mit {}/5 bewerten", "Valuta {}/5"],
     ["Watch", "Ver", "Assistir", "Regarder", "Ansehen", "Guarda"],
     ["Continue", "Continuar", "Continuar", "Reprendre", "Fortsetzen", "Continua"],
     ["Watch {}", "Ver {}", "Assistir {}", "Regarder {}", "{} ansehen", "Guarda {}"],
     ["Continue {}", "Continuar {}", "Continuar {}", "Reprendre {}", "{} fortsetzen", "Continua {}"],
     ["Season {}", "Temporada {}", "Temporada {}", "Saison {}", "Staffel {}", "Stagione {}"],
-    ["SUBTITLES", "SUBTITULO", "LEGENDAS", "SOUS-TITRES", "UNTERTITEL", "SOTTOTITOLI"],
-    ["AUDIO", "AUDIO", "ÁUDIO", "AUDIO", "AUDIO", "AUDIO"],
     ["Press Back to return.", "Pulsa Atrás para volver.", "Pressione Voltar para retornar.", "Appuyez sur Retour pour revenir.",
         "Drücke Zurück, um zurückzukehren.", "Premi Indietro per tornare."],
     ["Mark season as watched", "Marcar temporada como vista", "Marcar temporada como assistida", "Marquer la saison comme vue",
         "Staffel als gesehen markieren", "Segna la stagione come vista"],
     ["Newest first", "Más recientes primero", "Mais recentes primeiro", "Plus récents d’abord", "Neueste zuerst", "Più recenti prima"],
     ["Oldest first", "Más antiguos primero", "Mais antigos primeiro", "Plus anciens d’abord", "Älteste zuerst", "Più vecchi prima"],
-    // an artist
-    ["Videos", "Vídeos", "Vídeos", "Vidéos", "Videos", "Video"],
-    ["Concerts", "Conciertos", "Shows", "Concerts", "Konzerte", "Concerti"],
     // notices
     ["Something went wrong", "Ocurrió un error", "Ocorreu um erro", "Une erreur s’est produite", "Ein Fehler ist aufgetreten",
         "Si è verificato un errore"],
     ["Marked as watched", "Marcado como visto", "Marcado como assistido", "Marqué comme vu", "Als gesehen markiert", "Segnato come visto"],
-    ["Videos play on the TV", "Los videos se reproducen en la TV", "Os vídeos são reproduzidos na TV", "Les vidéos se lisent sur la TV",
-        "Videos laufen auf dem Fernseher", "I video si riproducono sulla TV"],
     // settings
     ["Video quality", "Calidad de vídeo", "Qualidade do vídeo", "Qualité vidéo", "Videoqualität", "Qualità video"],
     ["Subtitles", "Subtítulos", "Legendas", "Sous-titres", "Untertitel", "Sottotitoli"],
@@ -364,11 +266,6 @@ static ENTRIES: &[[&str; 6]] = &[
         "Auflösung der Oberfläche", "Risoluzione dell’interfaccia"],
     ["Interface language", "Idioma de la interfaz", "Idioma da interface", "Langue de l’interface", "Sprache der Oberfläche",
         "Lingua dell’interfaccia"],
-    ["Titles and synopses", "Títulos y sinopsis", "Títulos e sinopses", "Titres et résumés", "Titel und Beschreibungen", "Titoli e trame"],
-    ["Preferred audio", "Audio preferido", "Áudio preferido", "Audio préféré", "Bevorzugtes Audio", "Audio preferito"],
-    ["Preferred subtitles", "Subtítulos preferidos", "Legendas preferidas", "Sous-titres préférés", "Bevorzugte Untertitel",
-        "Sottotitoli preferiti"],
-    ["PLAYBACK", "REPRODUCCIÓN", "REPRODUÇÃO", "LECTURE", "WIEDERGABE", "RIPRODUZIONE"],
     ["HOME", "INICIO", "INÍCIO", "ACCUEIL", "STARTSEITE", "HOME"],
     ["DISPLAY", "PANTALLA", "TELA", "ÉCRAN", "BILDSCHIRM", "SCHERMO"],
     ["TOP BAR", "BARRA SUPERIOR", "BARRA SUPERIOR", "BARRE SUPÉRIEURE", "OBERE LEISTE", "BARRA SUPERIORE"],
@@ -397,9 +294,6 @@ static ENTRIES: &[[&str; 6]] = &[
     ["{} s later", "{} s después", "{} s depois", "{} s plus tard", "{} s später", "{} s dopo"],
     ["Detailed log", "Registro detallado", "Registro detalhado", "Journal détaillé", "Ausführliches Protokoll", "Registro dettagliato"],
     ["ADVANCED", "AVANZADO", "AVANÇADO", "AVANCÉ", "ERWEITERT", "AVANZATE"],
-    ["OK to try again · Back to return", "OK para reintentar · Atrás para volver", "OK para tentar de novo · Voltar para retornar",
-        "OK pour réessayer · Retour pour revenir", "OK für einen neuen Versuch · Zurück zum Verlassen",
-        "OK per riprovare · Indietro per tornare"],
     ["24-hour", "24 horas", "24 horas", "24 heures", "24 Stunden", "24 ore"],
     ["12-hour (AM / PM)", "12 horas (a. m. / p. m.)", "12 horas (AM / PM)", "12 heures (AM / PM)", "12 Stunden (AM / PM)", "12 ore (AM / PM)"],
     ["1080p (recommended)", "1080p (recomendada)", "1080p (recomendada)", "1080p (recommandée)", "1080p (empfohlen)", "1080p (consigliata)"],
@@ -407,106 +301,117 @@ static ENTRIES: &[[&str; 6]] = &[
     ["Hide", "Ocultar", "Ocultar", "Masquer", "Ausblenden", "Nascondi"],
     ["TV language ({})", "Idioma de la TV ({})", "Idioma da TV ({})", "Langue de la TV ({})", "TV-Sprache ({})", "Lingua della TV ({})"],
     // the player's buttons, menus and notices
-    ["Info", "Información", "Informações", "Infos", "Infos", "Info"],
-    ["Dislike", "No me gusta", "Não gostei", "Je n’aime pas", "Gefällt mir nicht", "Non mi piace"],
-    ["Like", "Me gusta", "Gostei", "J’aime", "Gefällt mir", "Mi piace"],
-    ["Previous episode", "Episodio anterior", "Episódio anterior", "Épisode précédent", "Vorherige Folge", "Episodio precedente"],
     ["Play", "Reproducir", "Reproduzir", "Lecture", "Abspielen", "Riproduci"],
-    ["Pause", "Pausar", "Pausar", "Pause", "Pause", "Pausa"],
-    // the button's name; "Next Episode" (capitals) is the button over the credits
-    ["Next episode", "Episodio siguiente", "Próximo episódio", "Épisode suivant", "Nächste Folge", "Episodio successivo"],
-    ["Audio", "Audio", "Áudio", "Audio", "Audio", "Audio"],
-    ["Quality", "Calidad", "Qualidade", "Qualité", "Qualität", "Qualità"],
-    // subtitles turned off, in the player's menu
-    ["Off", "Desactivados", "Desativadas", "Désactivés", "Aus", "Disattivati"],
-    ["There’s no next episode", "No hay un episodio siguiente", "Não há próximo episódio", "Il n’y a pas d’épisode suivant",
-        "Es gibt keine nächste Folge", "Non c’è un episodio successivo"],
-    ["There’s no previous episode", "No hay un episodio anterior", "Não há episódio anterior", "Il n’y a pas d’épisode précédent",
-        "Es gibt keine vorherige Folge", "Non c’è un episodio precedente"],
-    ["Next Episode", "Siguiente episodio", "Próximo episódio", "Épisode suivant", "Nächste Folge", "Prossimo episodio"],
-    ["Finish", "Terminar", "Encerrar", "Terminer", "Beenden", "Termina"],
-    ["Skip recap", "Saltar resumen", "Pular recapitulação", "Passer le résumé", "Rückblick überspringen", "Salta riepilogo"],
-    ["Skip intro", "Saltar intro", "Pular abertura", "Passer l’intro", "Intro überspringen", "Salta intro"],
-    ["Skip credits", "Saltar créditos", "Pular créditos", "Passer le générique", "Abspann überspringen", "Salta i titoli di coda"],
-    ["Skip preview", "Saltar avance", "Pular prévia", "Passer l’aperçu", "Vorschau überspringen", "Salta anteprima"],
-    ["Playback stopped", "Se detuvo la reproducción", "A reprodução parou", "La lecture s’est arrêtée", "Die Wiedergabe wurde angehalten",
-        "La riproduzione si è interrotta"],
-    ["OK to resume from {} · Back to return", "OK para seguir desde {} · Atrás para volver", "OK para continuar de {} · Voltar para retornar",
-        "OK pour reprendre à {} · Retour pour revenir", "OK zum Fortsetzen ab {} · Zurück zum Verlassen",
-        "OK per riprendere da {} · Indietro per tornare"],
-    ["Couldn’t play this", "No se pudo reproducir", "Não foi possível reproduzir", "Lecture impossible", "Wiedergabe nicht möglich",
-        "Impossibile riprodurre"],
-    ["Resuming from {}", "Continuando desde {}", "Continuando de {}", "Reprise à {}", "Fortsetzen ab {}", "Ripresa da {}"],
-    ["Episode {}", "Episodio {}", "Episódio {}", "Épisode {}", "Folge {}", "Episodio {}"],
-    // languages, as the player's menus name them
-    ["English (India)", "Inglés (India)", "Inglês (Índia)", "Anglais (Inde)", "Englisch (Indien)", "Inglese (India)"],
-    ["Spanish (Latin America)", "Español (América Latina)", "Espanhol (América Latina)", "Espagnol (Amérique latine)",
-        "Spanisch (Lateinamerika)", "Spagnolo (America Latina)"],
-    ["Spanish (Spain)", "Español (España)", "Espanhol (Espanha)", "Espagnol (Espagne)", "Spanisch (Spanien)", "Spagnolo (Spagna)"],
-    ["Portuguese (Brazil)", "Portugués (Brasil)", "Português (Brasil)", "Portugais (Brésil)", "Portugiesisch (Brasilien)",
-        "Portoghese (Brasile)"],
-    ["Portuguese (Portugal)", "Portugués (Portugal)", "Português (Portugal)", "Portugais (Portugal)", "Portugiesisch (Portugal)",
-        "Portoghese (Portogallo)"],
-    ["Chinese (Mandarin)", "Chino (Mandarín)", "Chinês (Mandarim)", "Chinois (mandarin)", "Chinesisch (Mandarin)", "Cinese (mandarino)"],
-    // languages
-    ["Arabic", "Árabe", "Árabe", "Arabe", "Arabisch", "Arabo"],
-    ["Bengali", "Bengalí", "Bengali", "Bengali", "Bengalisch", "Bengalese"],
-    ["Catalan", "Catalán", "Catalão", "Catalan", "Katalanisch", "Catalano"],
-    ["Chinese", "Chino", "Chinês", "Chinois", "Chinesisch", "Cinese"],
-    ["Czech", "Checo", "Tcheco", "Tchèque", "Tschechisch", "Ceco"],
-    ["Dutch", "Neerlandés", "Holandês", "Néerlandais", "Niederländisch", "Olandese"],
-    ["English", "Inglés", "Inglês", "Anglais", "Englisch", "Inglese"],
-    ["French", "Francés", "Francês", "Français", "Französisch", "Francese"],
-    ["German", "Alemán", "Alemão", "Allemand", "Deutsch", "Tedesco"],
-    ["Greek", "Griego", "Grego", "Grec", "Griechisch", "Greco"],
-    ["Hebrew", "Hebreo", "Hebraico", "Hébreu", "Hebräisch", "Ebraico"],
-    ["Hindi", "Hindi", "Hindi", "Hindi", "Hindi", "Hindi"],
-    ["Hungarian", "Húngaro", "Húngaro", "Hongrois", "Ungarisch", "Ungherese"],
-    ["Indonesian", "Indonesio", "Indonésio", "Indonésien", "Indonesisch", "Indonesiano"],
-    ["Italian", "Italiano", "Italiano", "Italien", "Italienisch", "Italiano"],
-    ["Japanese", "Japonés", "Japonês", "Japonais", "Japanisch", "Giapponese"],
-    ["Kannada", "Canarés", "Canarim", "Kannada", "Kannada", "Kannada"],
-    ["Korean", "Coreano", "Coreano", "Coréen", "Koreanisch", "Coreano"],
-    ["Malay", "Malayo", "Malaio", "Malais", "Malaiisch", "Malese"],
-    ["Malayalam", "Malayalam", "Malaiala", "Malayalam", "Malayalam", "Malayalam"],
-    ["Marathi", "Maratí", "Marati", "Marathi", "Marathi", "Marathi"],
-    ["Polish", "Polaco", "Polonês", "Polonais", "Polnisch", "Polacco"],
-    ["Portuguese", "Portugués", "Português", "Portugais", "Portugiesisch", "Portoghese"],
-    ["Romanian", "Rumano", "Romeno", "Roumain", "Rumänisch", "Rumeno"],
-    ["Russian", "Ruso", "Russo", "Russe", "Russisch", "Russo"],
-    ["Spanish", "Español", "Espanhol", "Espagnol", "Spanisch", "Spagnolo"],
-    ["Swedish", "Sueco", "Sueco", "Suédois", "Schwedisch", "Svedese"],
-    ["Tamil", "Tamil", "Tâmil", "Tamoul", "Tamil", "Tamil"],
-    ["Telugu", "Telugu", "Télugo", "Télougou", "Telugu", "Telugu"],
-    ["Thai", "Tailandés", "Tailandês", "Thaï", "Thailändisch", "Thailandese"],
-    ["Turkish", "Turco", "Turco", "Turc", "Türkisch", "Turco"],
-    ["Ukrainian", "Ucraniano", "Ucraniano", "Ukrainien", "Ukrainisch", "Ucraino"],
-    ["Vietnamese", "Vietnamita", "Vietnamita", "Vietnamien", "Vietnamesisch", "Vietnamita"],
-    // where a language is spoken
-    ["Brazil", "Brasil", "Brasil", "Brésil", "Brasilien", "Brasile"],
-    ["China", "China", "China", "Chine", "China", "Cina"],
-    ["France", "Francia", "França", "France", "Frankreich", "Francia"],
-    ["Germany", "Alemania", "Alemanha", "Allemagne", "Deutschland", "Germania"],
-    ["Hong Kong", "Hong Kong", "Hong Kong", "Hong Kong", "Hongkong", "Hong Kong"],
-    ["India", "India", "Índia", "Inde", "Indien", "India"],
-    ["Indonesia", "Indonesia", "Indonésia", "Indonésie", "Indonesien", "Indonesia"],
-    ["Italy", "Italia", "Itália", "Italie", "Italien", "Italia"],
-    ["Japan", "Japón", "Japão", "Japon", "Japan", "Giappone"],
-    ["Latin America", "Latinoamérica", "América Latina", "Amérique latine", "Lateinamerika", "America Latina"],
-    ["Malaysia", "Malasia", "Malásia", "Malaisie", "Malaysia", "Malesia"],
-    ["Mexico", "México", "México", "Mexique", "Mexiko", "Messico"],
-    ["Poland", "Polonia", "Polônia", "Pologne", "Polen", "Polonia"],
-    ["Portugal", "Portugal", "Portugal", "Portugal", "Portugal", "Portogallo"],
-    ["Russia", "Rusia", "Rússia", "Russie", "Russland", "Russia"],
-    ["Saudi Arabia", "Arabia Saudita", "Arábia Saudita", "Arabie saoudite", "Saudi-Arabien", "Arabia Saudita"],
-    ["South Korea", "Corea del Sur", "Coreia do Sul", "Corée du Sud", "Südkorea", "Corea del Sud"],
-    ["Spain", "España", "Espanha", "Espagne", "Spanien", "Spagna"],
-    ["Taiwan", "Taiwán", "Taiwan", "Taïwan", "Taiwan", "Taiwan"],
-    ["Thailand", "Tailandia", "Tailândia", "Thaïlande", "Thailand", "Thailandia"],
-    ["Turkey", "Turquía", "Turquia", "Turquie", "Türkei", "Turchia"],
-    ["United Kingdom", "Reino Unido", "Reino Unido", "Royaume-Uni", "Vereinigtes Königreich", "Regno Unito"],
-    ["United States", "Estados Unidos", "Estados Unidos", "États-Unis", "USA", "Stati Uniti"],
-    ["Vietnam", "Vietnam", "Vietnã", "Viêt Nam", "Vietnam", "Vietnam"],
+    // signing in to Jellyfin
+    ["Connect to your server", "Conéctate a tu servidor", "Conecte-se ao seu servidor",
+        "Connectez-vous à votre serveur", "Mit deinem Server verbinden", "Collegati al tuo server"],
+    ["Kipper plays your Jellyfin library. Pick a server on your network, or type its address.", "Kipper reproduce tu biblioteca de Jellyfin. Elige un servidor de tu red o escribe su dirección.", "O Kipper reproduz sua biblioteca do Jellyfin. Escolha um servidor da sua rede ou digite o endereço.",
+        "Kipper lit votre bibliothèque Jellyfin. Choisissez un serveur de votre réseau ou saisissez son adresse.", "Kipper spielt deine Jellyfin-Bibliothek ab. Wähle einen Server in deinem Netzwerk oder gib seine Adresse ein.", "Kipper riproduce la tua libreria Jellyfin. Scegli un server della tua rete o digita il suo indirizzo."],
+    ["ON YOUR NETWORK", "EN TU RED", "NA SUA REDE", "SUR VOTRE RÉSEAU", "IN DEINEM NETZWERK", "NELLA TUA RETE"],
+    ["OR TYPE ITS ADDRESS", "O ESCRIBE SU DIRECCIÓN", "OU DIGITE O ENDEREÇO",
+        "OU SAISISSEZ SON ADRESSE", "ODER GIB SEINE ADRESSE EIN", "O DIGITA IL SUO INDIRIZZO"],
+    ["Server address, e.g. 192.168.1.10:8096", "Dirección del servidor, p. ej. 192.168.1.10:8096", "Endereço do servidor, ex.: 192.168.1.10:8096",
+        "Adresse du serveur, p. ex. 192.168.1.10:8096", "Serveradresse, z. B. 192.168.1.10:8096", "Indirizzo del server, es. 192.168.1.10:8096"],
+    ["Connect", "Conectar", "Conectar", "Se connecter", "Verbinden", "Connetti"],
+    ["Connecting…", "Conectando…", "Conectando…", "Connexion…", "Verbinde…", "Connessione…"],
+    ["Try the demo library", "Probar la biblioteca de demostración", "Experimentar a biblioteca de demonstração",
+        "Essayer la bibliothèque de démo", "Demo-Bibliothek ausprobieren", "Prova la libreria demo"],
+    ["No servers answered. Type the address below.", "Ningún servidor respondió. Escribe la dirección abajo.", "Nenhum servidor respondeu. Digite o endereço abaixo.",
+        "Aucun serveur n’a répondu. Saisissez l’adresse ci-dessous.", "Kein Server hat geantwortet. Gib die Adresse unten ein.", "Nessun server ha risposto. Digita l’indirizzo qui sotto."],
+    ["Press OK on the field, or just start typing.", "Pulsa OK en el campo o empieza a escribir.", "Pressione OK no campo ou comece a digitar.",
+        "Appuyez sur OK sur le champ, ou commencez à taper.", "Drücke OK auf dem Feld oder fang einfach an zu tippen.", "Premi OK sul campo o inizia a digitare."],
+    ["Type your server’s address first.", "Primero escribe la dirección de tu servidor.", "Digite primeiro o endereço do seu servidor.",
+        "Saisissez d’abord l’adresse de votre serveur.", "Gib zuerst die Adresse deines Servers ein.", "Digita prima l’indirizzo del tuo server."],
+    ["Couldn’t reach a Jellyfin server there.", "No se encontró un servidor de Jellyfin ahí.", "Não foi possível encontrar um servidor Jellyfin aí.",
+        "Aucun serveur Jellyfin joignable à cette adresse.", "Dort war kein Jellyfin-Server erreichbar.", "Nessun server Jellyfin raggiungibile a quell’indirizzo."],
+    ["Couldn’t reach your server. Press OK to try again.", "No se pudo conectar con tu servidor. Pulsa OK para reintentar.", "Não foi possível acessar seu servidor. Pressione OK para tentar de novo.",
+        "Impossible de joindre votre serveur. Appuyez sur OK pour réessayer.", "Dein Server ist nicht erreichbar. Drücke OK, um es erneut zu versuchen.", "Impossibile raggiungere il server. Premi OK per riprovare."],
+    ["Another server", "Otro servidor", "Outro servidor", "Un autre serveur", "Anderer Server", "Un altro server"],
+    ["Who’s watching?", "¿Quién está viendo?", "Quem está assistindo?",
+        "Qui regarde ?", "Wer schaut?", "Chi sta guardando?"],
+    ["Someone else", "Otra persona", "Outra pessoa", "Quelqu’un d’autre", "Jemand anderes", "Qualcun altro"],
+    ["Quick Connect", "Quick Connect", "Quick Connect", "Quick Connect", "Quick Connect", "Quick Connect"],
+    ["Press Back to choose another server.", "Pulsa Atrás para elegir otro servidor.", "Pressione Voltar para escolher outro servidor.",
+        "Appuyez sur Retour pour choisir un autre serveur.", "Drücke Zurück, um einen anderen Server zu wählen.", "Premi Indietro per scegliere un altro server."],
+    ["Sign in as {}", "Iniciar sesión como {}", "Entrar como {}",
+        "Se connecter en tant que {}", "Als {} anmelden", "Accedi come {}"],
+    ["USER NAME", "NOMBRE DE USUARIO", "NOME DE USUÁRIO", "NOM D’UTILISATEUR", "BENUTZERNAME", "NOME UTENTE"],
+    ["Your user name", "Tu nombre de usuario", "Seu nome de usuário",
+        "Votre nom d’utilisateur", "Dein Benutzername", "Il tuo nome utente"],
+    ["PASSWORD", "CONTRASEÑA", "SENHA", "MOT DE PASSE", "PASSWORT", "PASSWORD"],
+    ["Password", "Contraseña", "Senha", "Mot de passe", "Passwort", "Password"],
+    ["Leave the password empty if there isn’t one.", "Deja la contraseña vacía si no tienes.", "Deixe a senha em branco se não houver uma.",
+        "Laissez le mot de passe vide s’il n’y en a pas.", "Lass das Passwort leer, wenn es keins gibt.", "Lascia vuota la password se non ce n’è una."],
+    ["Type your user name first.", "Primero escribe tu nombre de usuario.", "Digite primeiro seu nome de usuário.",
+        "Saisissez d’abord votre nom d’utilisateur.", "Gib zuerst deinen Benutzernamen ein.", "Digita prima il tuo nome utente."],
+    ["Signing in…", "Iniciando sesión…", "Entrando…", "Connexion…", "Anmeldung…", "Accesso…"],
+    ["That name and password didn’t work.", "Ese nombre y contraseña no funcionaron.", "Esse nome e senha não funcionaram.",
+        "Ce nom et ce mot de passe n’ont pas fonctionné.", "Name und Passwort haben nicht gepasst.", "Nome e password non sono corretti."],
+    ["1. On your phone or computer, open {} and sign in.", "1. En tu móvil o computadora, abre {} e inicia sesión.", "1. No celular ou computador, abra {} e entre.",
+        "1. Sur votre téléphone ou ordinateur, ouvrez {} et connectez-vous.", "1. Öffne {} auf dem Handy oder Computer und melde dich an.", "1. Dal telefono o dal computer, apri {} e accedi."],
+    ["2. Go to your profile, then Quick Connect.", "2. Ve a tu perfil y luego a Quick Connect.", "2. Vá ao seu perfil e depois a Quick Connect.",
+        "2. Allez dans votre profil, puis Quick Connect.", "2. Geh zu deinem Profil, dann zu Quick Connect.", "2. Vai al tuo profilo, poi su Quick Connect."],
+    ["3. Enter this code:", "3. Escribe este código:", "3. Digite este código:",
+        "3. Saisissez ce code :", "3. Gib diesen Code ein:", "3. Inserisci questo codice:"],
+    ["The screen will move on by itself once you approve it.", "La pantalla avanzará sola en cuanto lo apruebes.", "A tela vai avançar sozinha assim que você aprovar.",
+        "L’écran passera à la suite tout seul dès que vous l’aurez approuvé.", "Der Bildschirm geht von selbst weiter, sobald du ihn bestätigt hast.", "La schermata andrà avanti da sola appena lo approvi."],
+    ["Press OK to get a new code, or Back to choose again.", "Pulsa OK para pedir otro código o Atrás para volver a elegir.", "Pressione OK para gerar outro código ou Voltar para escolher de novo.",
+        "Appuyez sur OK pour un nouveau code, ou sur Retour pour choisir à nouveau.", "Drücke OK für einen neuen Code oder Zurück, um neu zu wählen.", "Premi OK per un nuovo codice o Indietro per scegliere di nuovo."],
+    ["Signed in", "Sesión iniciada", "Conectado", "Connecté", "Angemeldet", "Accesso eseguito"],
+    ["{} on {}", "{} en {}", "{} em {}", "{} sur {}", "{} auf {}", "{} su {}"],
+    ["Exit Kipper?", "¿Salir de Kipper?", "Sair do Kipper?",
+        "Quitter Kipper ?", "Kipper beenden?", "Uscire da Kipper?"],
+    // browsing
+    ["Films", "Películas", "Filmes", "Films", "Filme", "Film"],
+    ["Favourites", "Favoritos", "Favoritos", "Favoris", "Favoriten", "Preferiti"],
+    ["Next up", "A continuación", "A seguir", "À suivre", "Als Nächstes", "Prossimo"],
+    ["My libraries", "Mis bibliotecas", "Minhas bibliotecas",
+        "Mes bibliothèques", "Meine Bibliotheken", "Le mie librerie"],
+    ["Latest in {}", "Lo último en {}", "Novidades em {}", "Nouveautés dans {}", "Neu in {}", "Novità in {}"],
+    ["Nothing here yet", "Aún no hay nada aquí", "Nada aqui ainda",
+        "Rien ici pour l’instant", "Hier ist noch nichts", "Ancora niente qui"],
+    ["Films, series, episodes, albums, artists and songs", "Películas, series, episodios, álbumes, artistas y canciones", "Filmes, séries, episódios, álbuns, artistas e músicas",
+        "Films, séries, épisodes, albums, artistes et titres", "Filme, Serien, Folgen, Alben, Künstler und Songs", "Film, serie, episodi, album, artisti e brani"],
+    ["A–Z", "A–Z", "A–Z", "A–Z", "A–Z", "A–Z"],
+    ["Recently added", "Añadido recientemente", "Adicionados recentemente",
+        "Ajouts récents", "Kürzlich hinzugefügt", "Aggiunti di recente"],
+    ["Release date", "Fecha de estreno", "Data de lançamento", "Date de sortie", "Erscheinungsdatum", "Data di uscita"],
+    ["Rating", "Calificación", "Avaliação", "Note", "Bewertung", "Valutazione"],
+    ["Unwatched", "Sin ver", "Não assistidos", "Non vus", "Ungesehen", "Non visti"],
+    ["Albums", "Álbumes", "Álbuns", "Albums", "Alben", "Album"],
+    ["Artists", "Artistas", "Artistas", "Artistes", "Künstler", "Artisti"],
+    ["Playlists", "Listas", "Playlists", "Playlists", "Playlists", "Playlist"],
+    ["{} items", "{} elementos", "{} itens", "{} éléments", "{} Einträge", "{} elementi"],
+    ["{} results", "{} resultados", "{} resultados", "{} résultats", "{} Ergebnisse", "{} risultati"],
+    ["{} titles", "{} títulos", "{} títulos", "{} titres", "{} Titel", "{} titoli"],
+    ["{} tracks", "{} pistas", "{} faixas", "{} pistes", "{} Titel", "{} brani"],
+    ["{} h {} min", "{} h {} min", "{} h {} min", "{} h {} min", "{} Std. {} Min.", "{} h {} min"],
+    ["on {}", "en {}", "em {}", "sur {}", "auf {}", "su {}"],
+    ["Film", "Película", "Filme", "Film", "Film", "Film"],
+    ["Collection", "Colección", "Coleção", "Collection", "Sammlung", "Collezione"],
+    ["Playlist", "Lista", "Playlist", "Playlist", "Playlist", "Playlist"],
+    ["Library", "Biblioteca", "Biblioteca", "Bibliothèque", "Bibliothek", "Libreria"],
+    ["FILM", "PELÍCULA", "FILME", "FILM", "FILM", "FILM"],
+    ["ALBUM", "ÁLBUM", "ÁLBUM", "ALBUM", "ALBUM", "ALBUM"],
+    ["SONG", "CANCIÓN", "MÚSICA", "TITRE", "SONG", "BRANO"],
+    ["COLLECTION", "COLECCIÓN", "COLEÇÃO", "COLLECTION", "SAMMLUNG", "COLLEZIONE"],
+    ["PLAYLIST", "LISTA", "PLAYLIST", "PLAYLIST", "PLAYLIST", "PLAYLIST"],
+    ["LIBRARY", "BIBLIOTECA", "BIBLIOTECA", "BIBLIOTHÈQUE", "BIBLIOTHEK", "LIBRERIA"],
+    // a title's page
+    ["More like this", "Más títulos similares", "Mais como este", "Dans le même genre", "Mehr davon", "Altri simili"],
+    ["Add to favourites", "Añadir a favoritos", "Adicionar aos favoritos",
+        "Ajouter aux favoris", "Zu Favoriten hinzufügen", "Aggiungi ai preferiti"],
+    ["Remove from favourites", "Quitar de favoritos", "Remover dos favoritos",
+        "Retirer des favoris", "Aus Favoriten entfernen", "Rimuovi dai preferiti"],
+    ["Mark as unwatched", "Marcar como no visto", "Marcar como não assistido",
+        "Marquer comme non vu", "Als ungesehen markieren", "Segna come non visto"],
+    ["Marked as unwatched", "Marcado como no visto", "Marcado como não assistido",
+        "Marqué comme non vu", "Als ungesehen markiert", "Segnato come non visto"],
+    ["Mark season as unwatched", "Marcar temporada como no vista", "Marcar temporada como não assistida",
+        "Marquer la saison comme non vue", "Staffel als ungesehen markieren", "Segna la stagione come non vista"],
+    ["Shuffle", "Aleatorio", "Aleatório", "Lecture aléatoire", "Zufallswiedergabe", "Riproduzione casuale"],
+    ["Playback arrives in the next version of Kipper.", "La reproducción llega en la próxima versión de Kipper.", "A reprodução chega na próxima versão do Kipper.",
+        "La lecture arrive dans la prochaine version de Kipper.", "Die Wiedergabe kommt mit der nächsten Kipper-Version.", "La riproduzione arriva con la prossima versione di Kipper."],
 ];
 
 #[cfg(test)]
@@ -624,22 +529,6 @@ mod tests {
         assert_eq!(translate(Lang::En, "Season {}"), "Season {}");
     }
 
-    #[test]
-    fn locales_name_their_language() {
-        assert_eq!(Lang::from_code("en-US"), Some(Lang::En));
-        assert_eq!(Lang::from_code("es-419"), Some(Lang::Es));
-        assert_eq!(Lang::from_code("pt_BR"), Some(Lang::Pt));
-        assert_eq!(Lang::from_code("FR"), Some(Lang::Fr));
-        assert_eq!(Lang::from_code("de-AT"), Some(Lang::De));
-        assert_eq!(Lang::from_code("it"), Some(Lang::It));
-        assert_eq!(Lang::from_code("ko-KR"), None);
-        assert_eq!(Lang::from_code("auto"), None);
-        assert_eq!(Lang::from_code(""), None);
-        for lang in Lang::ALL {
-            assert_eq!(Lang::from_code(lang.code()), Some(lang));
-            assert_eq!(Lang::from_code(lang.locale()), Some(lang));
-        }
-    }
 
     #[test]
     fn french_counts_none_as_one() {

@@ -1,14 +1,14 @@
 {
-  "id": "com.crunchyroll.webos.native",
-  "version": "1.3.0",
-  "vendor": "Ian",
+  "id": "org.kipper.tv",
+  "version": "0.1.0",
+  "vendor": "Kipper",
   "type": "native",
-  "main": "crunchy",
-  "title": "Crunchy",
-  "appDescription": "Native Crunchyroll client (unofficial)",
+  "main": "kipper",
+  "title": "Kipper",
+  "appDescription": "A fast native Jellyfin client (unofficial)",
   "icon": "icon.png",
   "largeIcon": "largeIcon.png",
-  "iconColor": "#f26a10",
+  "iconColor": "#0b0d10",
   "transparent": true,
   "requiredMemory": 160
 }

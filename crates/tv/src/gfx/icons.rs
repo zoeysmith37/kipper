@@ -1,7 +1,11 @@
-//! Icons and the Crunchyroll logo: SVG path data rasterised by tiny-skia into the text atlas the first time each is
+//! Icons and the Kipper mark: SVG path data rasterised by tiny-skia into the text atlas the first time each is
 //! drawn at a size, then tinted like text. The icons are Framework7 Icons (`assets/icons/open-icons.json`, MIT),
 //! drawn after Apple's SF Symbols, or the SF Symbols themselves as the web app generates them
 //! (`assets/icons/sf-symbols.json`, local only: not in git) in a build that asks for them; see build.rs.
+
+// Until playback lands (iteration 2), the video window, upload thread and player's icons go unused, and each
+// build uses only its own half of the platform layer.
+#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -51,7 +55,7 @@ pub enum Icon {
     ThumbsDown,
     ThumbsUpOutline,
     ThumbsDownOutline,
-    /// the Crunchyroll wordmark with its symbol, 303x52
+    /// Kipper's mark: a fish, square
     Logo,
 }
 
@@ -110,9 +114,9 @@ impl Icon {
 
 /// SF Symbols share one 230-unit box (100 pt symbols), so they keep Apple's relative optical sizes.
 const SF_BOX: f32 = 230.0;
-const LOGO_W: f32 = 303.0;
+const LOGO_W: f32 = 52.0;
 const LOGO_H: f32 = 52.0;
-const LOGO_SVG: &str = include_str!("../../../../assets/icons/crunchyroll-logo.svg");
+const LOGO_SVG: &str = include_str!("../../../../assets/icons/kipper-logo.svg");
 
 struct Glyph {
     w: f32,
@@ -154,7 +158,7 @@ pub fn rasterize(icon: Icon, height: u32) -> Option<(u32, u32, Vec<u8>)> {
     let (width, d, transform, rule, bold) = if icon == Icon::Logo {
         let scale = height as f32 / LOGO_H;
         let d = LOGO_SVG.split(" d=\"").nth(1)?.split('"').next()?;
-        ((LOGO_W * scale).ceil() as u32, d, Transform::from_scale(scale, scale), FillRule::Winding, 0.0)
+        ((LOGO_W * scale).ceil() as u32, d, Transform::from_scale(scale, scale), FillRule::EvenOdd, 0.0)
     } else {
         let glyph = glyphs().get(icon.glyph_name())?;
         let scale = height as f32 / SF_BOX;

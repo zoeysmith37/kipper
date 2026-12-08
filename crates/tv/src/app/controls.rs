@@ -183,6 +183,23 @@ impl SearchField {
         }
     }
 
+    /// A character typed on a real keyboard (backspace as `\u{8}`). Returns whether the field took it: a
+    /// backspace with nothing left to delete is Back.
+    pub fn type_char(&mut self, c: char) -> bool {
+        if c == '\u{8}' {
+            if self.text.pop().is_none() {
+                return false;
+            }
+        } else {
+            self.text.push(c);
+        }
+        if let Some(keyboard) = self.keyboard.as_mut() {
+            keyboard.text = self.text.clone();
+        }
+        self.changed_at = Some(Instant::now());
+        true
+    }
+
     /// Searches once typing has paused.
     pub fn tick(&mut self) -> bool {
         if let Some(at) = self.changed_at
@@ -288,5 +305,104 @@ impl PillRow {
     /// The pointer is on a pill.
     pub fn hover(&mut self, index: usize) {
         self.focus = index.min(self.labels.len().saturating_sub(1));
+    }
+}
+
+/// A field to type into (a server's address, a name, a password): OK opens the on-screen keyboard under it, a real
+/// keyboard types straight in. A password shows as dots.
+pub struct TextField {
+    pub text: String,
+    pub keyboard: Option<Keyboard>,
+    pub placeholder: Text,
+    pub masked: bool,
+    pub width: f32,
+}
+
+pub enum TextNav {
+    Used,
+    /// Done on the keyboard (or Enter on a real one): the form can go on
+    Done,
+    Pass,
+}
+
+impl TextField {
+    pub fn new(placeholder: Text, masked: bool, width: f32) -> TextField {
+        TextField { text: String::new(), keyboard: None, placeholder, masked, width }
+    }
+
+    pub fn key(&mut self, key: Key) -> TextNav {
+        let Some(keyboard) = self.keyboard.as_mut() else {
+            if key == Key::Ok {
+                let mut keyboard = Keyboard::with_text(&self.text);
+                keyboard.done_label = "Done";
+                self.keyboard = Some(keyboard);
+                return TextNav::Used;
+            }
+            return TextNav::Pass;
+        };
+        match keyboard.handle(key) {
+            Outcome::None => TextNav::Used,
+            Outcome::Changed => {
+                self.text = keyboard.text.clone();
+                TextNav::Used
+            }
+            Outcome::Done => {
+                self.keyboard = None;
+                if key == Key::Back { TextNav::Used } else { TextNav::Done }
+            }
+            Outcome::LeaveUp => {
+                self.keyboard = None;
+                TextNav::Used
+            }
+        }
+    }
+
+    /// A character from a real keyboard; `false` for a backspace with nothing to delete.
+    pub fn type_char(&mut self, c: char) -> bool {
+        if c == '\u{8}' {
+            if self.text.pop().is_none() {
+                return false;
+            }
+        } else {
+            self.text.push(c);
+        }
+        if let Some(keyboard) = self.keyboard.as_mut() {
+            keyboard.text = self.text.clone();
+        }
+        true
+    }
+
+    pub fn draw(&self, ui: &mut Ui, x: f32, y: f32, focused: bool, area_index: usize) {
+        let r = Rect::new(x, y, self.width, FIELD_H);
+        ui.hit(r, Spot::new(FIELD_AREA, 0, area_index));
+        let active = focused || self.keyboard.is_some();
+        if active {
+            ui.gfx.rect(r.inset(-3.0), FIELD_H / 2.0 + 3.0, TEXT);
+        }
+        ui.gfx.rect(r, FIELD_H / 2.0, if active { Color::rgb(0xffffff) } else { Color(1.0, 1.0, 1.0, 0.12) });
+        let (ink, hint) = if active { (Color::rgb(0x000000), Color::rgb(0x8a8a8a)) } else { (TEXT, Color(0.92, 0.92, 0.96, 0.5)) };
+        let text_x = r.x + 28.0;
+        if self.text.is_empty() {
+            ui.gfx.text(Font::Regular, 26.0, text_x, r.y + 17.0, &self.placeholder.get(), hint, Some(r.w - 56.0));
+        } else {
+            let shown = if self.masked { "•".repeat(self.text.chars().count()) } else { self.text.clone() };
+            let w = ui.gfx.text(Font::Regular, 26.0, text_x, r.y + 17.0, &shown, ink, Some(r.w - 56.0));
+            if active && (ui.t * 2.0) as i32 % 2 == 0 {
+                ui.gfx.rect(Rect::new(text_x + w + 2.0, r.y + 16.0, 2.0, 32.0), 0.0, ink);
+            }
+        }
+    }
+
+    pub fn draw_keyboard(&self, ui: &mut Ui) {
+        if let Some(keyboard) = &self.keyboard {
+            let w = Keyboard::width();
+            keyboard.draw_in(ui, (1920.0 - w) / 2.0, 1080.0 - keyboard::HEIGHT - 24.0);
+        }
+    }
+
+    pub fn hover(&mut self, spot: Spot) {
+        if let Some(keyboard) = self.keyboard.as_mut() {
+            keyboard.hover(spot);
+        }
     }
 }

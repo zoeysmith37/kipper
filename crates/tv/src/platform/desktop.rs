@@ -1,9 +1,10 @@
-//! The simulator: a 960x540 window (1920x1080 pixels on a Retina screen) with desktop OpenGL, arrow keys, Enter
-//! and Escape/Backspace for Back. `CRUNCHY_SHOT=<file.png>` saves frame `CRUNCHY_SHOT_FRAME` (default 90) and quits.
-//! `CRUNCHY_KEYS=ok,right,w60,down` presses keys on its own, one every 12 frames from frame 30 (`wN` waits N frames;
-//! `m960:540` moves the pointer there, in UI pixels, `click` clicks, `wheel2`/`wheel-1` turns the wheel). The mouse
+//! The desktop build: a resizable window (1280x720 to start, `KIPPER_WINDOW=1920x1080` for another size; F11 for
+//! full screen) with desktop OpenGL, arrow keys, Enter and Escape for Back; letters typed go straight into fields
+//! (Backspace deletes there, and is Back elsewhere). `KIPPER_SHOT=<file.png>` saves frame `KIPPER_SHOT_FRAME` (default 90) and quits.
+//! `KIPPER_KEYS=ok,right,w60,down` presses keys on its own, one every 12 frames from frame 30 (`wN` waits N frames;
+//! `m960:540` moves the pointer there, in UI pixels, `click` clicks, `wheel2`/`wheel-1` turns the wheel, `t:word` types it). The mouse
 //! is the Magic Remote's pointer: its button clicks and its wheel scrolls.
-//! `CRUNCHY_LANG=en` (or es, pt, fr, de, it) stands in for the TV's menu language.
+//! `KIPPER_LANG=en` (or es, pt, fr, de, it) stands in for the TV's menu language.
 
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
@@ -50,11 +51,11 @@ struct Simulator<A: App> {
 pub fn run(app: impl App + 'static) -> Result<()> {
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let shot = std::env::var("CRUNCHY_SHOT").ok().map(|path| {
-        let frame = std::env::var("CRUNCHY_SHOT_FRAME").ok().and_then(|f| f.parse().ok()).unwrap_or(90);
+    let shot = std::env::var("KIPPER_SHOT").ok().map(|path| {
+        let frame = std::env::var("KIPPER_SHOT_FRAME").ok().and_then(|f| f.parse().ok()).unwrap_or(90);
         (path, frame)
     });
-    let script = std::env::var("CRUNCHY_KEYS")
+    let script = std::env::var("KIPPER_KEYS")
         .map(|keys| keys.split(',').map(|key| key.trim().to_lowercase()).filter(|key| !key.is_empty()).collect())
         .unwrap_or_default();
     let mut simulator =
@@ -69,9 +70,10 @@ pub fn run(app: impl App + 'static) -> Result<()> {
 impl<A: App> Simulator<A> {
     fn create(&mut self, event_loop: &ActiveEventLoop) -> Result<Running> {
         let attributes = Window::default_attributes()
-            .with_title("Crunchy (simulator)")
-            .with_inner_size(LogicalSize::new(960.0, 540.0))
-            .with_resizable(false);
+            .with_title("Kipper")
+            .with_inner_size(window_size())
+            .with_min_inner_size(LogicalSize::new(640.0, 360.0))
+            .with_resizable(true);
         let (window, config) = DisplayBuilder::new()
             .with_window_attributes(Some(attributes))
             .build(event_loop, ConfigTemplateBuilder::new().with_alpha_size(8), |mut configs| {
@@ -112,6 +114,10 @@ impl<A: App> Simulator<A> {
                 "ok" => Input::Key(Key::Ok),
                 "back" => Input::Key(Key::Back),
                 "click" => Input::Click,
+                typed if typed.starts_with("t:") => {
+                    self.input.extend(typed[2..].chars().map(Input::Text));
+                    continue;
+                }
                 wheel if wheel.starts_with("wheel") => Input::Wheel(wheel[5..].parse().unwrap_or(1)),
                 at if at.starts_with('m') && at.contains(':') => {
                     let (x, y) = at[1..].split_once(':').unwrap_or_default();
@@ -175,13 +181,29 @@ impl<A: App> ApplicationHandler for Simulator<A> {
                     WinitKey::Named(NamedKey::ArrowLeft) => Key::Left,
                     WinitKey::Named(NamedKey::ArrowRight) => Key::Right,
                     WinitKey::Named(NamedKey::Enter) => Key::Ok,
-                    WinitKey::Named(NamedKey::Escape | NamedKey::Backspace) => Key::Back,
-                    _ => return,
+                    WinitKey::Named(NamedKey::Escape) => Key::Back,
+                    WinitKey::Named(NamedKey::Backspace) => {
+                        self.input.push(Input::Text('\u{8}'));
+                        return;
+                    }
+                    WinitKey::Named(NamedKey::F11) => {
+                        if let Some(running) = self.running.as_ref() {
+                            let full = running.window.fullscreen().is_some();
+                            running.window.set_fullscreen((!full).then_some(winit::window::Fullscreen::Borderless(None)));
+                        }
+                        return;
+                    }
+                    _ => {
+                        for c in event.text.as_deref().unwrap_or("").chars().filter(|c| !c.is_control()) {
+                            self.input.push(Input::Text(c));
+                        }
+                        return;
+                    }
                 };
                 self.input.push(Input::Key(key));
             }
             WindowEvent::CursorMoved { position, .. } => {
-                // the window's physical pixels to the UI's 1920 across
+                // the window's physical pixels to the UI's 1920 across (a window that isn't 16:9 stretches the UI: keep it 16:9 for now)
                 let width = self.running.as_ref().map_or(1920, |running| running.window.inner_size().width).max(1);
                 let scale = 1920.0 / width as f64;
                 if let Some(Input::Move(..)) = self.input.last() {
@@ -210,6 +232,18 @@ impl<A: App> ApplicationHandler for Simulator<A> {
             }
             _ => {}
         }
+    }
+}
+
+/// The window's starting size: `KIPPER_WINDOW=WxH` (physical pixels: screenshots come out that size), else 1280x720.
+fn window_size() -> winit::dpi::Size {
+    let wanted = std::env::var("KIPPER_WINDOW").ok().and_then(|text| {
+        let (w, h) = text.split_once('x')?;
+        Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
+    });
+    match wanted {
+        Some((w, h)) => winit::dpi::PhysicalSize::new(w, h).into(),
+        None => LogicalSize::new(1280.0, 720.0).into(),
     }
 }
 

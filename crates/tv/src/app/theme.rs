@@ -1,7 +1,8 @@
-//! Colours, sizes and the text the screens share.
+//! Colours, sizes and the text the screens share. The Crunchy fork's look (near-black, picture-led, a white pill for
+//! the focus) with Kipper's mint in place of Crunchyroll orange.
 
-use crunchy_core::catalog::RowSpec;
-use crunchy_core::model::{Card, Kind};
+use kipper_jf::api::RowSpec;
+use kipper_jf::model::{Card, Kind};
 
 use crate::gfx::Color;
 
@@ -12,7 +13,8 @@ pub const TEXT: Color = Color::rgb(0xf5f5f7);
 pub const MUTED: Color = Color(0.92, 0.92, 0.96, 0.6);
 pub const DIM: Color = Color(0.92, 0.92, 0.96, 0.42);
 pub const SURFACE: Color = Color::rgb(0x1c1c21);
-pub const ACCENT: Color = Color::rgb(0xff5e00);
+/// Kipper's accent: eyebrows, progress, badges, the mark.
+pub const ACCENT: Color = Color::rgb(0x4fd1c5);
 pub const GOLD: Color = Color::rgb(0xffc94d);
 /// A control at rest: a light veil over whatever is behind.
 pub const VEIL: Color = Color(1.0, 1.0, 1.0, 0.12);
@@ -26,20 +28,17 @@ pub const CARD_H: f32 = 216.0;
 pub const CARD_STEP: f32 = 432.0;
 pub const RADIUS: f32 = 14.0;
 
-/// A home row's title: ours for the rows we name, Crunchyroll's for the curated ones.
+/// A home row's title, in the interface's language for the rows we name.
 pub fn row_title(spec: &RowSpec) -> Text {
     match spec {
         RowSpec::ContinueWatching => Text::Key("Continue watching"),
-        RowSpec::Watchlist => Text::Key("Watchlist"),
-        RowSpec::Recommendations => Text::Key("Recommended for you"),
-        RowSpec::Series { title, .. } => Text::Plain(title.clone()),
-        RowSpec::Browse { .. } => Text::Key("Browse"),
-        RowSpec::SimilarTo { title, .. } => Text::Plain(title.clone()),
-        RowSpec::Featured(_) => Text::Key("Featured"),
+        RowSpec::NextUp => Text::Key("Next up"),
+        RowSpec::Libraries => Text::Key("My libraries"),
+        RowSpec::Latest { name, .. } => Text::Plain(tr!("Latest in {}", name)),
     }
 }
 
-/// The line under a card's title: "S1 · E5 — Name", "2023 · 2 seasons", "Movie".
+/// The line under a card's title: "S1 · E5 — Name", "2023 · 2 seasons", "2019 · Film", an album's artist.
 pub fn card_subtitle(card: &Card) -> String {
     match card.kind {
         Kind::Episode => match &card.episode {
@@ -65,15 +64,22 @@ pub fn card_subtitle(card: &Card) -> String {
             }
             parts.join(" · ")
         }
-        Kind::MovieListing | Kind::Movie => match card.year {
-            Some(year) => format!("{year} · {}", t("Movie")),
-            None => t("Movie").into(),
+        Kind::Movie | Kind::Video => match card.year {
+            Some(year) => format!("{year} · {}", t("Film")),
+            None => t("Film").into(),
         },
-        Kind::MusicVideo | Kind::Concert => {
-            let minutes = card.episode.as_ref().map(|e| e.duration_secs).filter(|d| *d > 0).map(|d| tr!("{} min", ((d as f32 / 60.0).round() as u32).max(1)));
-            [card.artist.clone(), minutes].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+        Kind::Album => {
+            let mut parts: Vec<String> = card.artist.iter().cloned().collect();
+            if let Some(year) = card.year {
+                parts.push(year.to_string());
+            }
+            parts.join(" · ")
         }
+        Kind::Song => card.artist.clone().unwrap_or_default(),
         Kind::Artist => t("Artist").into(),
+        Kind::BoxSet => card.episode_count.map(|n| tr!("{} items", n)).unwrap_or_else(|| t("Collection").into()),
+        Kind::Playlist => card.episode_count.map(|n| tr!("{} items", n)).unwrap_or_else(|| t("Playlist").into()),
+        Kind::Library => t("Library").into(),
         Kind::Season => String::new(),
     }
 }
@@ -86,28 +92,23 @@ pub fn episodes_text(count: u32) -> String {
     if singular(count) { tr!("{} episode", count) } else { tr!("{} episodes", count) }
 }
 
-/// "Sub | Dub", "Sub", "Dub".
-pub fn audio_text(card: &Card) -> Option<&'static str> {
-    match (card.subbed, card.dubbed) {
-        (true, true) => Some(t("Sub | Dub")),
-        (true, false) => Some(t("Sub")),
-        (false, true) => Some(t("Dub")),
-        (false, false) => None,
-    }
-}
-
-/// "4.8", or "4,8" where the decimal mark is a comma.
+/// "7.8", or "7,8" where the decimal mark is a comma.
 pub fn rating_text(rating: f32) -> String {
     i18n::one_decimal(rating)
 }
 
-/// What kind of show it is, for the eyebrow over a hero.
+/// What kind of thing it is, for the eyebrow over a hero.
 pub fn eyebrow(kind: Kind) -> &'static str {
     match kind {
-        Kind::MovieListing | Kind::Movie => t("MOVIE"),
-        Kind::MusicVideo | Kind::Concert => t("MUSIC"),
+        Kind::Movie | Kind::Video => t("FILM"),
+        Kind::Album => t("ALBUM"),
         Kind::Artist => t("ARTIST"),
-        _ => t("SERIES"),
+        Kind::Song => t("SONG"),
+        Kind::BoxSet => t("COLLECTION"),
+        Kind::Playlist => t("PLAYLIST"),
+        Kind::Library => t("LIBRARY"),
+        Kind::Episode => t("EPISODE"),
+        Kind::Series | Kind::Season => t("SERIES"),
     }
 }
 

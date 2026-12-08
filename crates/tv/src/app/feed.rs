@@ -1,11 +1,10 @@
 //! A feed: a hero for the focused card over its art, and under it a shelf showing one row at a time (Up/Down slide
-//! the next row in). The home and the music tab are feeds.
+//! the next row in). The home is a feed. Every card carries its own backdrop and logo (resolved down their fallback
+//! chains by the Jellyfin side), so the hero never waits on a second lookup.
 
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use crunchy_core::content::Hero;
-use crunchy_core::model::{BACKDROP_WIDTH, Card, Kind};
+use kipper_jf::model::{BACKDROP_WIDTH, Card, LOGO_WIDTH};
 
 use crate::gfx::{Color, Font, Rect};
 use crate::platform::Key;
@@ -17,6 +16,8 @@ use super::worker::Command;
 use super::ui::{Backdrop, CARD_PICTURE, HeroSize, HeroView, Shade, Ui, row_arrow_spots, row_scroll};
 
 pub struct FeedRow {
+    /// which row of the page's list this is (answers come by it, and rows that came back empty are dropped)
+    pub index: usize,
     pub title: Text,
     pub cards: Option<Vec<Card>>,
     pub requested: bool,
@@ -29,7 +30,7 @@ pub struct FeedRow {
 
 impl FeedRow {
     pub fn new(title: Text) -> FeedRow {
-        FeedRow { title, cards: None, requested: false, focus: 0, scroll: 0.0, failures: 0, retry_at: None }
+        FeedRow { index: 0, title, cards: None, requested: false, focus: 0, scroll: 0.0, failures: 0, retry_at: None }
     }
 }
 
@@ -57,9 +58,6 @@ pub struct Feed {
     pending: Option<(Card, Instant)>,
     /// when the hero last changed: a moment later the art around the focus loads
     preload_at: Option<Instant>,
-    /// the audio episodes are looked up ahead in (the page sets it): an episode the hero rests on is, so OK starts
-    /// it sooner
-    pub warm_audio: Option<String>,
     /// where the hero's text starts
     hero_top: f32,
 }
@@ -69,7 +67,10 @@ const ROW_H: f32 = 400.0;
 const CARD_X: f32 = 48.0;
 
 impl Feed {
-    pub fn new(rows: Vec<FeedRow>, hero_top: f32) -> Feed {
+    pub fn new(mut rows: Vec<FeedRow>, hero_top: f32) -> Feed {
+        for (index, row) in rows.iter_mut().enumerate() {
+            row.index = index;
+        }
         Feed {
             rows,
             row: 0,
@@ -78,7 +79,6 @@ impl Feed {
             hero: None,
             pending: None,
             preload_at: None,
-            warm_audio: None,
             hero_top,
         }
     }
@@ -97,19 +97,30 @@ impl Feed {
     fn wanted_at(&mut self, now: Instant) -> Vec<usize> {
         let mut out = Vec::new();
         let end = (self.row + 3).min(self.rows.len());
-        for index in self.row.saturating_sub(1)..end {
-            let row = &mut self.rows[index];
+        for position in self.row.saturating_sub(1)..end {
+            let row = &mut self.rows[position];
             if !row.requested && row.retry_at.is_none_or(|at| now >= at) {
                 row.requested = true;
-                out.push(index);
+                out.push(row.index);
             }
         }
         out
     }
 
+    /// Rows that came back with nothing in them (no Continue watching yet) aren't shown.
+    pub fn drop_empty(&mut self) {
+        let focused = self.rows.get(self.row).map(|row| row.index);
+        let before = self.rows.len();
+        self.rows.retain(|row| row.cards.as_ref().is_none_or(|cards| !cards.is_empty()));
+        if self.rows.len() != before {
+            self.row = focused.and_then(|index| self.rows.iter().position(|row| row.index == index)).unwrap_or(0);
+            self.row_pos = self.row as f32;
+        }
+    }
+
     /// The row's cards arrived.
     pub fn loaded(&mut self, index: usize, cards: Vec<Card>) {
-        if let Some(row) = self.rows.get_mut(index) {
+        if let Some(row) = self.rows.iter_mut().find(|row| row.index == index) {
             row.cards = Some(cards);
             row.failures = 0;
             row.retry_at = None;
@@ -122,7 +133,7 @@ impl Feed {
     }
 
     fn load_failed_at(&mut self, index: usize, now: Instant) {
-        if let Some(row) = self.rows.get_mut(index).filter(|row| row.cards.is_none()) {
+        if let Some(row) = self.rows.iter_mut().find(|row| row.index == index).filter(|row| row.cards.is_none()) {
             row.requested = false;
             row.failures += 1;
             row.retry_at = Some(now + retry_delay(row.failures));
@@ -187,16 +198,7 @@ impl Feed {
         FeedNav::Stay
     }
 
-    /// The id whose keyart a card uses: its series for an episode.
-    fn art_id(card: &Card) -> Option<&str> {
-        match card.kind {
-            Kind::Series | Kind::MovieListing => Some(&card.id),
-            Kind::Episode | Kind::Movie | Kind::Season => card.series_id.as_deref(),
-            _ => None,
-        }
-    }
-
-    pub fn draw(&mut self, ui: &mut Ui, heroes: &HashMap<String, Hero>, focused: bool) {
+    pub fn draw(&mut self, ui: &mut Ui, focused: bool) {
         // the hero follows the focus once it has rested a moment (at once the first time)
         let now = Instant::now();
         if let Some(card) = self.focused().cloned() {
@@ -220,32 +222,21 @@ impl Feed {
         // the hero's own picture gets the network first; then what's around it
         if self.preload_at.is_some_and(|at| now.duration_since(at) >= PRELOAD_AFTER) {
             self.preload_at = None;
-            self.preload_around(ui, heroes);
-            if let Some(card) = self.hero.as_ref().filter(|card| card.kind == Kind::Episode) {
-                ui.worker.send(Command::Warm { id: card.id.clone(), audio: self.warm_audio.clone() });
-            }
+            self.preload_around(ui);
         }
 
         let hero = self.hero.clone();
-        let art = hero.as_ref().and_then(|card| Self::art_id(card).and_then(|id| heroes.get(id)));
-        // a show's own hero art; while its facts are on the way the backdrop stays as it was (the card's picture
-        // has the logo printed on it, so it's no backdrop), and things with no show use their own picture
-        let wanted = hero.as_ref().and_then(|card| match Self::art_id(card) {
-            Some(_) => art.map(|a| a.hero.clone().or(a.card.backdrop.clone()).or(card.backdrop.clone()))?,
-            None => card.backdrop.clone().or(card.image.clone()),
-        });
-        let preview = art.and_then(|a| a.preview.clone());
+        // the card's own backdrop (an episode's is its series'); the card picture, smaller, stands in while it loads
+        let wanted = hero.as_ref().and_then(|card| card.backdrop.clone().or(card.image.clone()));
+        let preview = hero.as_ref().and_then(|card| card.image.clone());
         ui.backdrop(&mut self.backdrop, wanted, preview, &HOME_SHADE);
 
         match &hero {
             Some(card) => {
-                // a series card gets its facts (rating, counts) from the keyart call
-                let facts = if matches!(card.kind, Kind::Series | Kind::MovieListing) { art.map(|a| &a.card) } else { None };
-                let shown = facts.unwrap_or(card);
                 let view = HeroView {
-                    card: shown,
-                    logo: art.and_then(|a| a.logo.as_deref()),
-                    logo_known: art.is_some() || Self::art_id(card).is_none(),
+                    card,
+                    logo: card.logo.as_deref(),
+                    logo_known: true,
                     size: HeroSize::Home,
                     lines: 3,
                     width: 940.0,
@@ -361,23 +352,19 @@ impl Feed {
 
     /// The art of what's around the focus (the web app's preload): the nearest few decoded and on the GPU, so the
     /// hero shows them the moment the focus moves there; the rest only downloaded, a press away from that.
-    fn preload_around(&self, ui: &mut Ui, heroes: &HashMap<String, Hero>) {
+    fn preload_around(&self, ui: &mut Ui) {
         let mut downloads = Vec::new();
         for (index, card) in self.around().into_iter().enumerate() {
-            let Some(art) = Self::art_id(card).and_then(|id| heroes.get(id)) else { continue };
-            let backdrop = art.hero.clone().or(art.card.backdrop.clone());
+            let backdrop = card.backdrop.clone();
             if index < DECODED_AROUND {
-                if let Some(url) = &art.preview {
-                    ui.images.prefetch(ui.worker, url, 640);
-                }
                 if let Some(url) = &backdrop {
                     ui.images.prefetch(ui.worker, url, BACKDROP_WIDTH);
                 }
-                if let Some(url) = &art.logo {
-                    ui.images.prefetch(ui.worker, url, 900);
+                if let Some(url) = &card.logo {
+                    ui.images.prefetch(ui.worker, url, LOGO_WIDTH);
                 }
             } else {
-                downloads.extend([backdrop, art.logo.clone()].into_iter().flatten().filter(|url| !ui.images.is_ready(url)));
+                downloads.extend([backdrop, card.logo.clone()].into_iter().flatten().filter(|url| !ui.images.is_ready(url)));
             }
         }
         ui.worker.send(Command::Download(downloads));
@@ -405,8 +392,6 @@ pub const DETAIL_SHADE: Shade = Shade {
     down: &[(0.0, 0.35), (0.16, 0.0), (0.36, 0.0), (0.56, 0.90), (0.68, 1.0)],
 };
 
-/// The detail backdrop dimmed under the audio view.
-pub const DETAIL_DIM_SHADE: Shade = Shade { across: &[], down: &[(0.0, 0.78), (0.45, 0.90), (0.80, 1.0)] };
 
 #[cfg(test)]
 mod tests {

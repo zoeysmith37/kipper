@@ -1,45 +1,56 @@
-//! The grid tabs: Buscar, Series and Películas (a search field, Orden, Presentación, genre pills, then the titles),
-//! Simulcast (a season to step through) and Mi Lista (a banner for the focused show over the grid). The grid holds
-//! four wide cards a row and asks for pages of 25 as they come into view.
+//! The grid pages: Films and Series (a library switcher, sort and a filter over 2:3 posters), Music (albums, artists
+//! or playlists as square covers), Favourites, Search (a field over the results), and the pages opened from a
+//! library, a collection or an artist. A grid is seven posters a row and asks for pages of 50 as they come into view
+//! (Speed first: ask for less, and only what's near).
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use crunchy_core::content::{Audio, Browse, Named, Sort};
-use crunchy_core::model::{Card, Kind};
+use kipper_jf::api::{Browse, Sort};
+use kipper_jf::model::{Card, Kind};
 
-use crate::gfx::{Color, Font, Icon, Rect};
+use crate::gfx::{Font, Rect};
 use crate::platform::Key;
 
 use super::controls::{DROPDOWN_AREA, DropNav, Dropdown, FIELD_AREA, FieldNav, OPTION_AREA, PILL_AREA, PillRow, SearchField};
-use super::i18n::{Text, t};
+use super::i18n::{Text, t, tr};
 use super::keyboard::KEY_AREA;
 use super::pointer::{self, Spot};
 use super::theme::*;
-use super::topbar::{Tab, local_date, parse_iso, short_datetime};
-use super::ui::{CARD_PICTURE, HeroSize, HeroView, Look, Ui};
+use super::topbar::Tab;
+use super::ui::{Ui, poster_height};
 use super::worker::{Command, Event, Query};
 use super::{Env, Nav, Page, State};
 
-const PAGE: usize = 25;
-const COLS: usize = 4;
-const CELL_W: f32 = 468.0;
-const CELL_H: f32 = 340.0;
-const ART_W: f32 = 420.0;
-const ART_H: f32 = 236.0;
-const LIFT: f32 = 24.0;
+/// Cards asked for at once.
+pub const PAGE: usize = 50;
+const COLS: usize = 7;
+const GAP: f32 = 32.0;
+const ART_W: f32 = (1920.0 - 2.0 * PAD - (COLS as f32 - 1.0) * GAP) / COLS as f32;
+/// Room under the art for the title and its line.
+const TEXT_H: f32 = 84.0;
 
-static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
+/// The pointer's area for a grid's card.
+pub const CARD_AREA: u8 = 10;
 
-/// The pointer's area for the simulcast's previous and next season buttons (`index` their place in the header).
-const SEASON_AREA: u8 = 40;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// 2:3 posters
+    Poster,
+    /// square covers (music)
+    Square,
+}
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Subtitle {
-    /// "2019 · 3 temporadas", else the synopsis
-    Facts,
-    /// when it was last updated ("04/10/25, 7:30 p. m")
-    Date,
+impl Shape {
+    fn art_h(self) -> f32 {
+        match self {
+            Shape::Poster => ART_W * 1.5,
+            Shape::Square => ART_W,
+        }
+    }
+
+    fn cell_h(self) -> f32 {
+        self.art_h() + TEXT_H + 20.0
+    }
 }
 
 pub enum GridNav {
@@ -49,18 +60,16 @@ pub enum GridNav {
     Open(Card),
 }
 
-/// A grid of wide cards, filled a page at a time.
+/// A grid of posters, filled a page at a time.
 pub struct CardGrid {
     key: u64,
     pub query: Query,
+    shape: Shape,
     slots: Vec<Option<Card>>,
     total: Option<usize>,
     asked: HashSet<usize>,
     pub focus: usize,
     scroll: f32,
-    subtitle: Subtitle,
-    /// load every page at once and sort by date, newest first (simulcast)
-    by_date: bool,
     failed: bool,
     /// the first page arrived since the last reset
     pub arrived: bool,
@@ -68,28 +77,28 @@ pub struct CardGrid {
     visible_rows: usize,
 }
 
-/// The pointer's area for a grid's card.
-pub const CARD_AREA: u8 = 10;
-
 impl CardGrid {
-    pub fn new(query: Query, subtitle: Subtitle, by_date: bool) -> CardGrid {
+    pub fn new(query: Query, shape: Shape) -> CardGrid {
         CardGrid {
-            key: NEXT_KEY.fetch_add(1, Ordering::Relaxed),
+            key: super::worker::next_key(),
             query,
+            shape,
             slots: Vec::new(),
             total: None,
             asked: HashSet::new(),
             focus: 0,
             scroll: 0.0,
-            subtitle,
-            by_date,
             failed: false,
             arrived: false,
             visible_rows: 1,
         }
     }
 
-    /// The pointer is on a card.
+    /// Starts over with another query.
+    pub fn reset(&mut self, query: Query, shape: Shape) {
+        *self = CardGrid::new(query, shape);
+    }
+
     pub fn hover(&mut self, index: usize) {
         if index < self.len() {
             self.focus = index;
@@ -104,7 +113,7 @@ impl CardGrid {
             return None;
         }
         let visible = self.visible_rows.max(1);
-        let first = (self.scroll / CELL_H).round() as usize;
+        let first = (self.scroll / self.shape.cell_h()).round() as usize;
         let last_row = (len - 1) / COLS;
         let row = if down {
             (first + visible).min(last_row)
@@ -114,16 +123,10 @@ impl CardGrid {
             }
             0
         } else {
-            // the focus stays on the bottom row in view, so the view starts a row higher
             first - 1 + visible - 1
         };
         self.focus = (row * COLS + self.focus % COLS).min(len - 1);
         Some(GridNav::Stay)
-    }
-
-    /// Starts over with another query.
-    pub fn reset(&mut self, query: Query) {
-        *self = CardGrid::new(query, self.subtitle, self.by_date);
     }
 
     fn ask(&mut self, worker: &super::worker::Worker, page: usize) {
@@ -132,31 +135,11 @@ impl CardGrid {
         }
     }
 
-    pub fn event(&mut self, event: &Event, worker: &super::worker::Worker) {
+    pub fn event(&mut self, event: &Event) {
         match event {
             Event::Grid { key, start, page } if *key == self.key => {
                 self.arrived = true;
-                let total = if matches!(self.query, Query::MyList) {
-                    // shows of the watchlist: duplicates fold, so the count is what came
-                    self.slots.iter().flatten().count() + page.cards.len()
-                } else {
-                    page.total.max(start + page.cards.len())
-                };
-                if matches!(self.query, Query::MyList) {
-                    let mut cards: Vec<Card> = self.slots.drain(..).flatten().collect();
-                    for card in &page.cards {
-                        if !cards.iter().any(|c| c.id == card.id) {
-                            cards.push(card.clone());
-                        }
-                    }
-                    self.slots = cards.into_iter().map(Some).collect();
-                    self.total = Some(self.slots.len());
-                    // the next page of the watchlist, if there's more
-                    if page.total > start + PAGE {
-                        self.ask(worker, start / PAGE + 1);
-                    }
-                    return;
-                }
+                let total = page.total.max(start + page.cards.len());
                 self.total = Some(total);
                 if self.slots.len() < total {
                     self.slots.resize(total, None);
@@ -166,27 +149,21 @@ impl CardGrid {
                         *slot = Some(card.clone());
                     }
                 }
-                if self.by_date {
-                    for page in 0..total.div_ceil(PAGE) {
-                        self.ask(worker, page);
-                    }
-                    let mut cards: Vec<Card> = self.slots.iter().flatten().cloned().collect();
-                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-                    // newest first; dates still to come after the ones already out
-                    cards.sort_by_key(|card| {
-                        match card.date.as_deref().and_then(parse_iso) {
-                            Some(at) if at <= now => (0, -at),
-                            Some(at) => (1, at),
-                            None => (2, 0),
-                        }
-                    });
-                    let loaded = cards.len();
-                    self.slots = cards.into_iter().map(Some).chain(std::iter::repeat_n(None, total.saturating_sub(loaded))).collect();
-                }
             }
             Event::GridFailed(key) if *key == self.key => {
                 self.failed = true;
                 self.total.get_or_insert(0);
+            }
+            Event::Favourite(id, on) => {
+                for card in self.slots.iter_mut().flatten().filter(|card| card.id == *id) {
+                    card.favourite = *on;
+                }
+            }
+            Event::Played(id, on) => {
+                for card in self.slots.iter_mut().flatten().filter(|card| card.id == *id) {
+                    card.watched = *on;
+                    card.unplayed = if *on { Some(0) } else { card.unplayed };
+                }
             }
             _ => {}
         }
@@ -231,31 +208,33 @@ impl CardGrid {
         GridNav::Stay
     }
 
-    /// Draws the grid between `top` and `bottom`, with soft edges when `fades`.
-    pub fn draw(&mut self, ui: &mut Ui, top: f32, bottom: f32, focused: bool, fades: bool) {
+    /// Draws the grid between `top` and `bottom`, with soft edges.
+    pub fn draw(&mut self, ui: &mut Ui, top: f32, bottom: f32, focused: bool) {
+        let cell_h = self.shape.cell_h();
+        let x_of = |col: usize| PAD + col as f32 * (ART_W + GAP);
         if self.total.is_none() {
             self.ask(ui.worker, 0);
             for row in 0..2 {
                 for col in 0..COLS {
-                    bone(ui, 48.0 + col as f32 * CELL_W, top + LIFT + row as f32 * CELL_H);
+                    bone(ui, x_of(col), top + 24.0 + row as f32 * cell_h, self.shape.art_h());
                 }
             }
             return;
         }
         let len = self.len();
         if len == 0 {
-            let text = if self.failed { t("Couldn’t load") } else { t("Empty") };
+            let text = if self.failed { t("Couldn’t load") } else { t("Nothing here yet") };
             ui.text_centered(Font::SemiBold, 28.0, 960.0, top + 120.0, text, DIM);
             return;
         }
         self.focus = self.focus.min(len - 1);
         let height = bottom - top;
-        let visible_rows = ((height - LIFT) / CELL_H).floor().max(1.0) as usize;
+        let visible_rows = ((height - 24.0) / cell_h).floor().max(1.0) as usize;
         self.visible_rows = visible_rows;
         let focus_row = self.focus / COLS;
-        let target = focus_row.saturating_sub(visible_rows.saturating_sub(1)) as f32 * CELL_H;
+        let target = focus_row.saturating_sub(visible_rows.saturating_sub(1)) as f32 * cell_h;
         self.scroll = approach(self.scroll, pointer::follow(self.scroll, target), ui.dt, 14.0);
-        let first_row = (self.scroll / CELL_H).floor() as usize;
+        let first_row = (self.scroll / cell_h).floor() as usize;
         ui.gfx.clip(Some(Rect::new(0.0, top, 1920.0, height)));
         for row in first_row..=(first_row + visible_rows + 1) {
             for col in 0..COLS {
@@ -263,203 +242,219 @@ impl CardGrid {
                 if index >= len {
                     break;
                 }
-                let x = 48.0 + col as f32 * CELL_W;
-                let y = top + LIFT + row as f32 * CELL_H - self.scroll;
-                ui.hit(Rect::new(x, y, ART_W, CELL_H - 24.0), Spot::new(CARD_AREA, 0, index));
+                let (x, y) = (x_of(col), top + 24.0 + row as f32 * cell_h - self.scroll);
+                ui.hit(Rect::new(x, y, ART_W, cell_h - 20.0), Spot::new(CARD_AREA, 0, index));
                 match self.slots.get(index).and_then(|slot| slot.as_ref()) {
                     Some(card) => {
-                        let subtitle = match self.subtitle {
-                            Subtitle::Date => card.date.as_deref().and_then(short_datetime).unwrap_or_else(|| card_subtitle(card)),
-                            Subtitle::Facts => {
-                                let facts = card_subtitle(card);
-                                if facts.is_empty() { card.description.replace('\n', " ") } else { facts }
-                            }
-                        };
-                        wide_card(ui, card, Rect::new(x, y, ART_W, ART_H), focused && index == self.focus, &subtitle);
+                        let h = if self.shape == Shape::Square { ART_W } else { poster_height(Some(card), ART_W) };
+                        ui.poster(card, Rect::new(x, y, ART_W, h), focused && index == self.focus, &card_subtitle(card));
                     }
                     None => {
-                        if self.by_date {
-                            // all pages are on their way
-                        } else {
-                            let page = index / PAGE;
-                            self.ask(ui.worker, page);
-                        }
-                        bone(ui, x, y);
+                        self.ask(ui.worker, index / PAGE);
+                        bone(ui, x, y, self.shape.art_h());
                     }
                 }
             }
         }
-        // the next rows' pictures
-        for card in self.slots.iter().skip((first_row + visible_rows + 1) * COLS).take(COLS).flatten() {
-            if let Some(url) = &card.image {
-                ui.images.prefetch(ui.worker, url, CARD_PICTURE);
+        // the next page is asked for a few rows before it's needed, so scrolling never meets blank cards
+        let ahead = ((first_row + visible_rows + 4) * COLS).min(len - 1);
+        if self.slots.get(ahead).is_none_or(|slot| slot.is_none()) {
+            self.ask(ui.worker, ahead / PAGE);
+        }
+        // the next rows' pictures load before they scroll in
+        for card in self.slots.iter().skip((first_row + visible_rows + 1) * COLS).take(COLS * 2).flatten() {
+            if let Some(url) = card.poster.as_ref().or(card.image.as_ref()) {
+                ui.images.prefetch(ui.worker, url, kipper_jf::model::POSTER_WIDTH);
             }
         }
         ui.gfx.clip(None);
-        if fades {
-            ui.gfx.gradient(Rect::new(0.0, top, 1920.0, 32.0), BG, BG.alpha(0.0), true);
-            ui.gfx.gradient(Rect::new(0.0, bottom - 32.0, 1920.0, 32.0), BG.alpha(0.0), BG, true);
-        }
+        ui.gfx.gradient(Rect::new(0.0, top, 1920.0, 24.0), BG, BG.alpha(0.0), true);
+        ui.gfx.gradient(Rect::new(0.0, bottom - 32.0, 1920.0, 32.0), BG.alpha(0.0), BG, true);
     }
 }
 
-fn bone(ui: &mut Ui, x: f32, y: f32) {
-    ui.skeleton(Rect::new(x, y, ART_W, ART_H), RADIUS);
-    ui.skeleton(Rect::new(x, y + ART_H + 22.0, ART_W * 0.72, 20.0), 6.0);
-    ui.skeleton(Rect::new(x, y + ART_H + 54.0, ART_W * 0.46, 16.0), 6.0);
+/// A poster's place while it loads: the BlurHash isn't known yet, so a pulse.
+fn bone(ui: &mut Ui, x: f32, y: f32, art_h: f32) {
+    ui.skeleton(Rect::new(x, y, ART_W, art_h), RADIUS);
+    ui.skeleton(Rect::new(x, y + art_h + 22.0, ART_W * 0.72, 20.0), 6.0);
+    ui.skeleton(Rect::new(x, y + art_h + 52.0, ART_W * 0.46, 16.0), 6.0);
 }
 
-/// A grid card: art with no overlays, the title and one line under it.
-fn wide_card(ui: &mut Ui, card: &Card, r: Rect, focused: bool, subtitle: &str) {
-    let art = if focused { r.scaled(1.08) } else { r };
-    if focused {
-        ui.gfx.rect(art.inset(-4.0), RADIUS + 4.0, TEXT);
-    }
-    ui.picture(card.image.as_deref(), art, RADIUS, 1.0, CARD_PICTURE);
-    let text_y = r.y + r.h + 18.0;
-    let title = card.title.replace('\n', " ");
-    let color = if focused { TEXT } else { Color(0.96, 0.96, 0.97, 0.92) };
-    ui.gfx.text(Font::SemiBold, 22.0, r.x, text_y, &title, color, Some(r.w));
-    if !subtitle.is_empty() {
-        ui.gfx.text(Font::Regular, 19.0, r.x, text_y + 32.0, subtitle, DIM, Some(r.w));
-    }
+/// What a grid page is.
+#[derive(Clone, Debug, PartialEq)]
+enum Kind2 {
+    /// Films or Series: a library switcher, sort and a filter
+    Catalog { types: &'static str, collection: &'static str },
+    /// Music: albums, artists or playlists
+    Music,
+    Favourites,
+    Search,
+    /// a library, collection, playlist or artist opened from a card
+    Folder { title: String, browse: Browse, shape: Shape },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Zone {
+    /// the field (Search) or a dropdown, by place in the header
     Header(usize),
     Pills,
     Grid,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind2 {
-    /// Buscar, Series or Películas
-    Catalog,
-    Simulcast,
-    MyList,
-}
-
 pub struct GridPage {
-    tab: Tab,
     kind: Kind2,
     zone: Zone,
     grid: CardGrid,
     field: SearchField,
     sort: Dropdown,
-    audio: Dropdown,
+    filter: Dropdown,
     pills: PillRow,
-    categories: Vec<Named>,
-    seasons: Vec<Named>,
-    season: usize,
+    /// the libraries behind the pills (after "All")
+    libraries: Vec<Card>,
+    libraries_key: u64,
     started: bool,
     /// focus moves into the grid once the first page arrives
     grab: bool,
-    /// Mi Lista: the banner's genres for the focused show
-    genres: Option<(String, Vec<String>)>,
 }
 
-const SORTS: [(Text, Sort); 3] =
-    [(Text::Key("Newest"), Sort::NewlyAdded), (Text::Key("Popular"), Sort::Popularity), (Text::Key("Alphabetical"), Sort::Alphabetical)];
-const AUDIOS: [(Text, Audio); 3] =
-    [(Text::Key("All"), Audio::All), (Text::Key("Subtitled"), Audio::Subbed), (Text::Key("Dubbed"), Audio::Dubbed)];
+const SORTS: [(Text, Sort); 4] = [
+    (Text::Key("A–Z"), Sort::Name),
+    (Text::Key("Recently added"), Sort::DateAdded),
+    (Text::Key("Release date"), Sort::Released),
+    (Text::Key("Rating"), Sort::Rating),
+];
+const FILTERS: [Text; 2] = [Text::Key("All"), Text::Key("Unwatched")];
+const MUSIC_PILLS: [(Text, &str); 3] =
+    [(Text::Key("Albums"), "MusicAlbum"), (Text::Key("Artists"), "MusicArtist"), (Text::Key("Playlists"), "Playlist")];
+const FAVOURITE_PILLS: [(Text, &str); 4] = [
+    (Text::Key("All"), "Movie,Series,MusicAlbum,MusicArtist,BoxSet,Playlist"),
+    (Text::Key("Films"), "Movie"),
+    (Text::Key("Series"), "Series"),
+    (Text::Key("Music"), "MusicAlbum,MusicArtist,Audio"),
+];
+const SEARCH_TYPES: &str = "Movie,Series,Episode,MusicAlbum,MusicArtist,Audio,BoxSet,Playlist";
 
 impl GridPage {
-    fn base(tab: Tab, kind: Kind2, query: Query, subtitle: Subtitle, sort: usize) -> GridPage {
-        let sorts = SORTS.into_iter().map(|(name, _)| name).collect();
-        let audios = AUDIOS.into_iter().map(|(name, _)| name).collect();
-        let by_date = kind == Kind2::Simulcast;
-        GridPage {
-            tab,
+    fn base(kind: Kind2, pills: Vec<Text>) -> GridPage {
+        let mut page = GridPage {
             kind,
             zone: Zone::Grid,
-            grid: CardGrid::new(query, subtitle, by_date),
-            field: SearchField::new(720.0),
-            sort: Dropdown::new(sorts, sort, 300.0),
-            audio: Dropdown::new(audios, 0, 300.0),
-            pills: PillRow::new(vec![Text::Key("All")]),
-            categories: Vec::new(),
-            seasons: Vec::new(),
-            season: 0,
+            grid: CardGrid::new(Query::Browse(Browse::default()), Shape::Poster),
+            field: SearchField::new(900.0),
+            sort: Dropdown::new(SORTS.iter().map(|(name, _)| name.clone()).collect(), 0, 330.0),
+            filter: Dropdown::new(FILTERS.to_vec(), 0, 280.0),
+            pills: PillRow::new(pills),
+            libraries: Vec::new(),
+            libraries_key: 0,
             started: false,
             grab: true,
-            genres: None,
-        }
-    }
-
-    pub fn catalog(tab: Tab) -> GridPage {
-        let mut page = GridPage::base(tab, Kind2::Catalog, Query::Browse(Browse::default()), Subtitle::Facts, 1);
-        page.grid.query = page.browse();
+        };
+        let (query, shape) = page.query();
+        page.grid = CardGrid::new(query, shape);
         page
     }
 
-    pub fn simulcast() -> GridPage {
-        GridPage::base(Tab::Simulcast, Kind2::Simulcast, Query::Browse(Browse::default()), Subtitle::Date, 0)
+    /// The page for a tab.
+    pub fn tab(tab: Tab) -> GridPage {
+        match tab {
+            Tab::Movies => GridPage::base(Kind2::Catalog { types: "Movie", collection: "movies" }, vec![Text::Key("All")]),
+            Tab::Series => GridPage::base(Kind2::Catalog { types: "Series", collection: "tvshows" }, vec![Text::Key("All")]),
+            Tab::Music => GridPage::base(Kind2::Music, MUSIC_PILLS.iter().map(|(name, _)| name.clone()).collect()),
+            Tab::Favourites => GridPage::base(Kind2::Favourites, FAVOURITE_PILLS.iter().map(|(name, _)| name.clone()).collect()),
+            _ => {
+                let mut page = GridPage::base(Kind2::Search, Vec::new());
+                page.zone = Zone::Header(0);
+                page
+            }
+        }
     }
 
-    pub fn my_list() -> GridPage {
-        GridPage::base(Tab::MyList, Kind2::MyList, Query::MyList, Subtitle::Facts, 0)
-    }
-
-    fn browse(&self) -> Query {
-        let media = match self.tab {
-            Tab::Series => Some("series"),
-            Tab::Movies => Some("movie_listing"),
-            _ => None,
+    /// A page for a card that holds other things: a library, a collection, a playlist, an artist.
+    pub fn folder(card: &Card) -> GridPage {
+        let (types, recursive, shape) = match (card.kind, card.collection.as_deref()) {
+            (Kind::Library, Some("movies")) => ("Movie", true, Shape::Poster),
+            (Kind::Library, Some("tvshows")) => ("Series", true, Shape::Poster),
+            (Kind::Library, Some("music")) => ("MusicAlbum", true, Shape::Square),
+            (Kind::Library, Some("boxsets")) => ("BoxSet", false, Shape::Poster),
+            (Kind::Library, Some("playlists")) => ("Playlist", false, Shape::Square),
+            (Kind::Playlist, _) => ("", false, Shape::Square),
+            (Kind::Artist, _) => ("MusicAlbum", true, Shape::Square),
+            _ => ("", false, Shape::Poster),
         };
-        let category = self.pills.selected.checked_sub(1).and_then(|i| self.categories.get(i)).map(|c| c.id.clone());
-        let seasonal_tag = (self.kind == Kind2::Simulcast).then(|| self.seasons.get(self.season).map(|s| s.id.clone())).flatten();
-        Query::Browse(Browse {
-            media,
-            sort: SORTS[self.sort.selected].1,
-            audio: AUDIOS[self.audio.selected].1,
-            category,
-            seasonal_tag,
-            query: Some(self.field.applied.clone()).filter(|q| !q.trim().is_empty()),
-        })
+        let browse = Browse {
+            types: types.into(),
+            parent: (card.kind != Kind::Artist).then(|| card.id.clone()),
+            artist: (card.kind == Kind::Artist).then(|| card.id.clone()),
+            recursive,
+            ..Default::default()
+        };
+        GridPage::base(Kind2::Folder { title: card.title.clone(), browse, shape }, Vec::new())
+    }
+
+    /// The query the controls make, and the shape its cards are.
+    fn query(&self) -> (Query, Shape) {
+        let sort = SORTS[self.sort.selected.min(SORTS.len() - 1)].1;
+        let pill = self.pills.selected;
+        match &self.kind {
+            Kind2::Catalog { types, .. } => {
+                let parent = pill.checked_sub(1).and_then(|i| self.libraries.get(i)).map(|library| library.id.clone());
+                let browse = Browse { types: (*types).into(), parent, sort, unwatched_only: self.filter.selected == 1, recursive: true, ..Default::default() };
+                (Query::Browse(browse), Shape::Poster)
+            }
+            Kind2::Music => {
+                let browse = Browse { types: MUSIC_PILLS[pill.min(2)].1.into(), sort, recursive: true, ..Default::default() };
+                (Query::Browse(browse), Shape::Square)
+            }
+            Kind2::Favourites => {
+                let browse = Browse { types: FAVOURITE_PILLS[pill.min(3)].1.into(), sort, favourites_only: true, recursive: true, ..Default::default() };
+                (Query::Browse(browse), if pill == 3 { Shape::Square } else { Shape::Poster })
+            }
+            Kind2::Search => {
+                let search = Some(self.field.applied.trim().to_string()).filter(|s| !s.is_empty());
+                (Query::Browse(Browse { types: SEARCH_TYPES.into(), search, recursive: true, ..Default::default() }), Shape::Poster)
+            }
+            Kind2::Folder { browse, shape, .. } => (Query::Browse(Browse { sort, ..browse.clone() }), *shape),
+        }
     }
 
     fn refresh(&mut self) {
-        let query = self.browse();
+        let (query, shape) = self.query();
         if query != self.grid.query {
-            self.grid.reset(query);
+            self.grid.reset(query, shape);
         }
+    }
+
+    fn has_pills(&self) -> bool {
+        !self.pills.labels.is_empty() && !(matches!(self.kind, Kind2::Catalog { .. }) && self.libraries.len() < 2)
     }
 
     /// The header's controls, left to right.
     fn header_len(&self) -> usize {
         match self.kind {
-            Kind2::Catalog => 3,
-            Kind2::Simulcast => 4,
-            Kind2::MyList => 0,
+            Kind2::Catalog { .. } => 2,
+            Kind2::Search => 1,
+            _ => 1,
+        }
+    }
+
+    fn title(&self) -> String {
+        match &self.kind {
+            Kind2::Catalog { types: "Movie", .. } => t("Films").into(),
+            Kind2::Catalog { .. } => t("Series").into(),
+            Kind2::Music => t("Music").into(),
+            Kind2::Favourites => t("Favourites").into(),
+            Kind2::Search => t("Search").into(),
+            Kind2::Folder { title, .. } => title.clone(),
         }
     }
 
     fn grid_top(&self) -> f32 {
-        match self.kind {
-            Kind2::Catalog => 292.0,
-            Kind2::Simulcast => 216.0,
-            Kind2::MyList => 596.0,
-        }
+        if self.has_pills() { 296.0 } else { 226.0 }
     }
 
-    /// The season the simulcast opens on: the newest, unless it hasn't started yet by the calendar.
-    fn initial_season(seasons: &[Named]) -> usize {
-        let (_, month, day) = local_date();
-        let md = month * 100 + day;
-        let current = if !(321..1221).contains(&md) {
-            "winter"
-        } else if md < 621 {
-            "spring"
-        } else if md < 923 {
-            "summer"
-        } else {
-            "fall"
-        };
-        match seasons.first() {
-            Some(first) if first.id.starts_with(current) => 0,
-            _ => 1.min(seasons.len().saturating_sub(1)),
-        }
+    /// Searching an empty field shows nothing: a hint instead of the whole library.
+    fn waiting_for_search(&self) -> bool {
+        self.kind == Kind2::Search && self.field.applied.trim().is_empty()
     }
 }
 
@@ -467,36 +462,28 @@ impl Page for GridPage {
     fn shown(&mut self, env: &mut Env) {
         if !self.started {
             self.started = true;
-            match self.kind {
-                Kind2::Catalog => env.worker.send(Command::Categories),
-                Kind2::Simulcast => env.worker.send(Command::SeasonalTags),
-                Kind2::MyList => {}
+            if matches!(self.kind, Kind2::Catalog { .. }) {
+                self.libraries_key = super::worker::next_key();
+                env.worker.send(Command::Libraries { key: self.libraries_key });
             }
-        } else if self.kind == Kind2::MyList {
-            // the list may have changed on a show's page
-            self.grid.reset(Query::MyList);
+        } else if self.kind == Kind2::Favourites {
+            // favourites may have changed on a page opened from here
+            let (query, shape) = self.query();
+            self.grid.reset(query, shape);
         }
-        self.grab = true;
+        self.grab = self.kind != Kind2::Search;
     }
 
-    fn event(&mut self, event: &Event, env: &mut Env) {
+    fn event(&mut self, event: &Event, _env: &mut Env) {
         match event {
-            Event::Categories(list) if self.kind == Kind2::Catalog => {
-                self.categories = list.clone();
+            Event::Libraries { key, cards } if *key == self.libraries_key => {
+                let Kind2::Catalog { collection, .. } = &self.kind else { return };
+                self.libraries = cards.iter().filter(|c| c.collection.as_deref() == Some(*collection)).cloned().collect();
                 let mut labels = vec![Text::Key("All")];
-                labels.extend(list.iter().map(|c| Text::Plain(c.title.clone())));
+                labels.extend(self.libraries.iter().map(|library| Text::Plain(library.title.clone())));
                 self.pills.labels = labels;
             }
-            Event::SeasonalTags(list) if self.kind == Kind2::Simulcast => {
-                if self.seasons.is_empty() {
-                    self.seasons = list.clone();
-                    self.season = Self::initial_season(list);
-                    self.refresh();
-                }
-            }
-            Event::Genres(id, genres) if self.kind == Kind2::MyList => self.genres = Some((id.clone(), genres.clone())),
-            Event::Watchlist(..) if self.kind == Kind2::MyList => self.grid.reset(Query::MyList),
-            other => self.grid.event(other, env.worker),
+            other => self.grid.event(other),
         }
     }
 
@@ -511,31 +498,26 @@ impl Page for GridPage {
 
     fn hover(&mut self, spot: Spot) {
         self.grab = false;
-        // an open keyboard or list takes the pointer as it takes the keys
         if self.field.keyboard.is_some() {
             if spot.area == KEY_AREA {
                 self.field.hover(spot);
             }
             return;
         }
-        if self.sort.open.is_some() || self.audio.open.is_some() {
+        if self.sort.open.is_some() || self.filter.open.is_some() {
             if spot.area == OPTION_AREA {
-                let open = if spot.row == 0 { &mut self.sort } else { &mut self.audio };
+                let open = if spot.row == 0 { &mut self.sort } else { &mut self.filter };
                 open.hover(spot.index);
             }
             return;
         }
-        // the header's controls by position: catalog field, Orden, Presentación; simulcast Orden, Presentación,
-        // previous, next
-        let offset = if self.kind == Kind2::Catalog { 0 } else { 1 };
         match spot.area {
             CARD_AREA => {
                 self.zone = Zone::Grid;
                 self.grid.hover(spot.index);
             }
             FIELD_AREA => self.zone = Zone::Header(0),
-            DROPDOWN_AREA => self.zone = Zone::Header(spot.row + 1 - offset),
-            SEASON_AREA => self.zone = Zone::Header(spot.index),
+            DROPDOWN_AREA => self.zone = Zone::Header(spot.row),
             PILL_AREA => {
                 self.zone = Zone::Pills;
                 self.pills.hover(spot.index);
@@ -547,31 +529,38 @@ impl Page for GridPage {
     fn click(&mut self, spot: Spot, _at: (f32, f32), env: &mut Env) -> Option<Nav> {
         // a click away from an open keyboard or list closes it (as Back does)
         let keyboard = self.field.keyboard.is_some() && spot.area != KEY_AREA;
-        let list = (self.sort.open.is_some() || self.audio.open.is_some()) && spot.area != OPTION_AREA;
+        let list = (self.sort.open.is_some() || self.filter.open.is_some()) && spot.area != OPTION_AREA;
         (keyboard || list).then(|| self.key(Key::Back, env))
     }
 
     fn wheel(&mut self, down: bool, _env: &mut Env) -> Option<Nav> {
-        if self.zone != Zone::Grid || self.field.keyboard.is_some() || self.sort.open.is_some() || self.audio.open.is_some() {
+        if self.zone != Zone::Grid || self.field.keyboard.is_some() || self.sort.open.is_some() || self.filter.open.is_some() {
             return None;
         }
         self.grid.wheel(down).map(|_| Nav::Stay)
     }
 
-    fn key(&mut self, key: Key, env: &mut Env) -> Nav {
+    fn text(&mut self, c: char) -> bool {
+        if self.kind != Kind2::Search {
+            return false;
+        }
+        self.zone = Zone::Header(0);
+        self.field.type_char(c)
+    }
+
+    fn key(&mut self, key: Key, _env: &mut Env) -> Nav {
         self.grab = false;
         // an open keyboard or dropdown takes every key
         if self.field.keyboard.is_some() {
-            match self.field.key(key) {
-                FieldNav::Search => self.refresh(),
-                FieldNav::Up | FieldNav::Used | FieldNav::Pass => {}
+            if let FieldNav::Search = self.field.key(key) {
+                self.refresh();
             }
             return Nav::Stay;
         }
         let open = if self.sort.open.is_some() {
             Some(&mut self.sort)
-        } else if self.audio.open.is_some() {
-            Some(&mut self.audio)
+        } else if self.filter.open.is_some() {
+            Some(&mut self.filter)
         } else {
             None
         };
@@ -583,37 +572,26 @@ impl Page for GridPage {
         }
         match self.zone {
             Zone::Header(i) => {
-                // catalog: field, Orden, Presentación; simulcast: Orden, Presentación, previous, next
-                let control = if self.kind == Kind2::Catalog { i } else { i + 1 };
                 if key == Key::Ok {
-                    match control {
-                        0 => {
+                    match (&self.kind, i) {
+                        (Kind2::Search, _) => {
                             self.field.key(Key::Ok);
                         }
-                        1 => {
+                        (_, 0) => {
                             self.sort.key(Key::Ok);
                         }
-                        2 => {
-                            self.audio.key(Key::Ok);
+                        _ => {
+                            self.filter.key(Key::Ok);
                         }
-                        3 if self.season + 1 < self.seasons.len() => {
-                            self.season += 1;
-                            self.refresh();
-                        }
-                        4 if self.season > 0 => {
-                            self.season -= 1;
-                            self.refresh();
-                        }
-                        _ => {}
                     }
                     return Nav::Stay;
                 }
                 match key {
                     Key::Left => self.zone = Zone::Header(i.saturating_sub(1)),
                     Key::Right => self.zone = Zone::Header((i + 1).min(self.header_len() - 1)),
-                    Key::Up => return Nav::Bar,
+                    Key::Up => return if matches!(self.kind, Kind2::Folder { .. }) { Nav::Stay } else { Nav::Bar },
                     Key::Down => {
-                        self.zone = if self.kind == Kind2::Catalog {
+                        self.zone = if self.has_pills() {
                             self.pills.focus = self.pills.selected;
                             Zone::Pills
                         } else {
@@ -637,14 +615,14 @@ impl Page for GridPage {
                 _ => {}
             },
             Zone::Grid => match self.grid.key(key) {
-                GridNav::Up => match self.kind {
-                    Kind2::Catalog => {
+                GridNav::Up => {
+                    self.zone = if self.has_pills() {
                         self.pills.focus = self.pills.selected;
-                        self.zone = Zone::Pills;
-                    }
-                    Kind2::Simulcast => self.zone = Zone::Header(0),
-                    Kind2::MyList => return Nav::Bar,
-                },
+                        Zone::Pills
+                    } else {
+                        Zone::Header(0)
+                    };
+                }
                 GridNav::Open(card) => return Nav::Open(card),
                 GridNav::Stay => {
                     if key == Key::Back {
@@ -653,93 +631,56 @@ impl Page for GridPage {
                 }
             },
         }
-        let _ = env;
         Nav::Stay
     }
 
-    fn draw(&mut self, ui: &mut Ui, state: &State, focused: bool) {
+    fn draw(&mut self, ui: &mut Ui, _state: &State, focused: bool) {
         if self.field.tick() {
             self.refresh();
         }
-        let header_y = 136.0 + (72.0 - 64.0) / 2.0;
-        let mut drop_lists: Vec<(&Dropdown, f32)> = Vec::new();
-        match self.kind {
-            Kind2::Catalog => {
-                let focus = |i| focused && self.zone == Zone::Header(i);
-                self.field.draw(ui, 48.0, header_y, focus(0));
-                let sort_x = 48.0 + 720.0 + 24.0;
-                self.sort.draw(ui, sort_x, header_y + 2.0, focus(1), 0);
-                let audio_x = sort_x + 300.0 + 16.0;
-                self.audio.draw(ui, audio_x, header_y + 2.0, focus(2), 1);
-                drop_lists.push((&self.sort, sort_x));
-                drop_lists.push((&self.audio, audio_x));
-                self.pills.draw(ui, 48.0, 232.0, 1824.0, focused && self.zone == Zone::Pills);
+        let folder = matches!(self.kind, Kind2::Folder { .. });
+        let header_y = if folder { 64.0 } else { 136.0 };
+        let focus = |zone| focused && self.zone == zone;
+        let mut lists: Vec<(&Dropdown, f32, usize)> = Vec::new();
+        if self.kind == Kind2::Search {
+            self.field.draw(ui, PAD, header_y, focus(Zone::Header(0)));
+            if self.grid.arrived && !self.waiting_for_search() {
+                let count = tr!("{} results", self.grid.len());
+                ui.gfx.text(Font::Regular, 26.0, PAD + 900.0 + 28.0, header_y + 17.0, &count, MUTED, None);
             }
-            Kind2::Simulcast => {
-                let focus = |i| focused && self.zone == Zone::Header(i);
-                let mut x = 48.0;
-                self.sort.draw(ui, x, header_y + 2.0, focus(0), 0);
-                drop_lists.push((&self.sort, x));
-                x += 300.0 + 16.0;
-                self.audio.draw(ui, x, header_y + 2.0, focus(1), 1);
-                drop_lists.push((&self.audio, x));
-                x += 300.0 + 16.0;
-                let cy = 136.0 + 36.0;
-                let older = self.season + 1 < self.seasons.len();
-                let newer = self.season > 0;
-                if older {
-                    ui.circle_button(x + 24.0, cy, 48.0, Icon::Back, Look::new(focus(2), false));
-                    ui.hit(Rect::new(x, cy - 28.0, 48.0, 56.0), Spot::new(SEASON_AREA, 0, 2));
-                }
-                x += 48.0 + 16.0;
-                let title = self.seasons.get(self.season).map(|s| s.title.as_str()).unwrap_or(t("Simulcast"));
-                x += ui.gfx.text(Font::SemiBold, 28.0, x, cy - 18.0, title, TEXT, Some(600.0)) + 16.0;
-                if newer {
-                    ui.circle_button(x + 24.0, cy, 48.0, Icon::ChevronRight, Look::new(focus(3), false));
-                    ui.hit(Rect::new(x, cy - 28.0, 48.0, 56.0), Spot::new(SEASON_AREA, 0, 3));
-                }
+        } else {
+            let title = self.title();
+            let w = ui.gfx.text(Font::Bold, 52.0, PAD, header_y - 2.0, &title, TEXT, Some(900.0));
+            if self.grid.arrived {
+                let count = tr!("{} titles", self.grid.len());
+                ui.gfx.text(Font::Regular, 26.0, PAD + w + 22.0, header_y + 22.0, &count, MUTED, None);
             }
-            Kind2::MyList => self.draw_banner(ui, state),
+            // the dropdowns on the right
+            let mut x = 1920.0 - PAD;
+            if matches!(self.kind, Kind2::Catalog { .. }) {
+                x -= self.filter.width;
+                self.filter.draw(ui, x, header_y, focus(Zone::Header(1)), 1);
+                lists.push((&self.filter, x, 1));
+                x -= 16.0;
+            }
+            x -= self.sort.width;
+            self.sort.draw(ui, x, header_y, focus(Zone::Header(0)), 0);
+            lists.push((&self.sort, x, 0));
         }
-        let top = self.grid_top();
-        let fades = self.kind != Kind2::MyList;
-        self.grid.draw(ui, top, 1056.0, focused && self.zone == Zone::Grid, fades);
-        for (which, (dropdown, x)) in drop_lists.into_iter().enumerate() {
-            dropdown.draw_list(ui, x, header_y + 2.0, which);
+        if self.has_pills() {
+            self.pills.draw(ui, PAD, header_y + 90.0, 1824.0, focus(Zone::Pills));
+        }
+        let top = if folder { self.grid_top() - 72.0 } else { self.grid_top() };
+        if self.waiting_for_search() {
+            ui.text_centered(Font::SemiBold, 30.0, 960.0, top + 140.0, t("Films, series, episodes, albums, artists and songs"), DIM);
+            ui.text_centered(Font::Regular, 24.0, 960.0, top + 190.0, t("Press OK on the field, or just start typing."), DIM);
+        } else {
+            self.grid.draw(ui, top, 1080.0, focus(Zone::Grid));
+        }
+        for (dropdown, x, which) in lists {
+            dropdown.draw_list(ui, x, header_y, which);
         }
         self.field.draw_keyboard(ui);
-    }
-}
-
-impl GridPage {
-    /// Mi Lista's top half: the focused show's logo, facts and synopsis, its genres and its art.
-    fn draw_banner(&mut self, ui: &mut Ui, state: &State) {
-        let Some(card) = self.grid.focused().cloned() else { return };
-        if !state.settings.lite && self.genres.as_ref().is_none_or(|(id, _)| *id != card.id) {
-            self.genres = Some((card.id.clone(), Vec::new()));
-            ui.worker.send(Command::Genres(card.id.clone()));
-        }
-        let x = 48.0 + 16.0;
-        let view = HeroView {
-            card: &card,
-            logo: card.logo.as_deref(),
-            logo_known: true,
-            size: HeroSize::Compact,
-            lines: 3,
-            width: 1000.0 - 48.0,
-        };
-        let bottom = ui.hero(x, 136.0 + 8.0, &view, 1.0);
-        if !state.settings.lite {
-            if let Some((id, genres)) = &self.genres
-                && *id == card.id
-                && !genres.is_empty()
-            {
-                ui.gfx.text(Font::Regular, 20.0, x, bottom + 14.0, &genres.join(" · "), DIM, Some(1000.0 - 48.0));
-            }
-            let poster = Rect::new(1896.0 - 16.0 - 560.0, 136.0 + 8.0, 560.0, 315.0);
-            ui.picture(card.backdrop.as_deref().or(card.image.as_deref()), poster, RADIUS, 1.0, 900);
-        }
-        let _ = Kind::Series;
     }
 }
 
@@ -747,36 +688,56 @@ impl GridPage {
 mod tests {
     use super::*;
     use crate::app::worker::Worker;
-    use crunchy_core::content::Page as CardPage;
+    use kipper_jf::api::Page as CardPage;
 
     fn grid(cards: usize) -> CardGrid {
-        let (worker, _commands, _events) = Worker::detached();
-        let mut grid = CardGrid::new(Query::MyList, Subtitle::Facts, false);
-        let cards: Vec<Card> = (0..cards).map(|i| Card { id: format!("c{i}"), ..Default::default() }).collect();
-        let total = cards.len();
-        grid.event(&Event::Grid { key: grid.key, start: 0, page: CardPage { cards, total } }, &worker);
+        let mut grid = CardGrid::new(Query::Browse(Browse::default()), Shape::Poster);
+        let list: Vec<Card> = (0..cards).map(|i| Card { id: format!("c{i}"), ..Default::default() }).collect();
+        grid.event(&Event::Grid { key: grid.key, start: 0, page: CardPage { total: list.len(), cards: list } });
         grid.visible_rows = 2;
         grid
     }
 
     #[test]
-    fn the_wheel_brings_a_row_into_view_a_notch() {
+    fn arrows_move_seven_across() {
         let mut grid = grid(20);
-        assert_eq!(grid.len(), 20);
-        grid.hover(1);
-        assert!(grid.wheel(true).is_some());
-        assert_eq!(grid.focus, 9, "the row just out of view, same column");
-        grid.scroll = CELL_H;
-        assert!(grid.wheel(true).is_some());
-        assert_eq!(grid.focus, 13);
-        grid.scroll = 2.0 * CELL_H;
-        assert!(grid.wheel(false).is_some());
-        assert_eq!(grid.focus, 9, "up: the view starts a row higher, the focus on its bottom row");
-        grid.scroll = 0.0;
-        grid.focus = 1;
-        assert!(grid.wheel(false).is_none(), "at the top it's Up (to the header)");
-        assert!(grid.wheel(true).is_some());
-        grid.hover(99);
-        assert_eq!(grid.focus, 9, "a card that isn't there isn't focused");
+        assert!(matches!(grid.key(Key::Up), GridNav::Up), "up from the top row leaves the grid");
+        grid.key(Key::Down);
+        assert_eq!(grid.focus, COLS);
+        for _ in 0..COLS {
+            grid.key(Key::Right);
+        }
+        assert_eq!(grid.focus, 2 * COLS - 1, "right stops at the row's end");
+        grid.key(Key::Down);
+        assert_eq!(grid.focus, 19, "down onto a short last row lands on its last card");
+        grid.key(Key::Down);
+        assert_eq!(grid.focus, 19, "down from the last row stays");
+        for _ in 0..10 {
+            grid.key(Key::Right);
+        }
+        assert_eq!(grid.focus, 19);
+    }
+
+    #[test]
+    fn a_page_far_down_is_asked_for_only_when_it_comes_into_view() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let mut grid = CardGrid::new(Query::Browse(Browse::default()), Shape::Poster);
+        grid.ask(&worker, 0);
+        grid.ask(&worker, 0);
+        let sent = crate::app::testing::sent(&mut commands);
+        assert_eq!(sent.len(), 1, "a page is asked for once");
+        assert!(matches!(&sent[0], Command::Grid { start: 0, count: PAGE, .. }));
+    }
+
+    #[test]
+    fn a_folder_page_looks_where_the_card_says() {
+        let library = Card { id: "lib".into(), kind: Kind::Library, collection: Some("music".into()), title: "Music".into(), ..Default::default() };
+        let page = GridPage::folder(&library);
+        let (Query::Browse(browse), shape) = page.query() else { panic!() };
+        assert_eq!((browse.types.as_str(), browse.parent.as_deref(), browse.recursive), ("MusicAlbum", Some("lib"), true));
+        assert!(shape == Shape::Square);
+        let artist = Card { id: "ar".into(), kind: Kind::Artist, ..Default::default() };
+        let (Query::Browse(browse), _) = GridPage::folder(&artist).query() else { panic!() };
+        assert_eq!((browse.artist.as_deref(), browse.parent), (Some("ar"), None));
     }
 }

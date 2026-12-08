@@ -1,5 +1,5 @@
-//! The top bar: the logo, a centred track of tabs (the search tab last, as an icon), the clock and the profile's
-//! avatar, whose menu has Settings and Exit. Left/Right move along it, OK switches the page.
+//! The top bar: the mark and wordmark, a centred track of tabs (the search tab last, as an icon), the clock and the
+//! user's avatar, whose menu has Settings and Exit. Left/Right move along it, OK switches the page.
 //!
 //! Styled after PlxNative's tab bar (the tvOS idiom): the tabs are 60-pixel pills with 28-pixel labels set in a
 //! recessed near-black track, the current one on a light plate, the focused one solid white; the avatar sits in a
@@ -18,27 +18,25 @@ use super::{Nav, State};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tab {
     Home,
-    Simulcast,
-    Series,
     Movies,
+    Series,
     Music,
-    MyList,
+    Favourites,
     Search,
     Settings,
 }
 
 impl Tab {
     /// The tabs with a name in the capsule, in order (search follows as an icon).
-    pub const NAMED: [Tab; 6] = [Tab::Home, Tab::Simulcast, Tab::Series, Tab::Movies, Tab::Music, Tab::MyList];
+    pub const NAMED: [Tab; 5] = [Tab::Home, Tab::Movies, Tab::Series, Tab::Music, Tab::Favourites];
 
     pub fn label(self) -> &'static str {
         match self {
             Tab::Home => t("Home"),
-            Tab::Simulcast => t("Simulcast"),
+            Tab::Movies => t("Films"),
             Tab::Series => t("Series"),
-            Tab::Movies => t("Movies"),
             Tab::Music => t("Music"),
-            Tab::MyList => t("My List"),
+            Tab::Favourites => t("Favourites"),
             Tab::Search => t("Search"),
             Tab::Settings => t("Settings"),
         }
@@ -48,11 +46,10 @@ impl Tab {
     pub fn key(self) -> &'static str {
         match self {
             Tab::Home => "home",
-            Tab::Simulcast => "simulcast",
+            Tab::Movies => "films",
             Tab::Series => "series",
-            Tab::Movies => "movies",
-            Tab::Music => "musics",
-            Tab::MyList => "my_list",
+            Tab::Music => "music",
+            Tab::Favourites => "favourites",
             Tab::Search => "search",
             Tab::Settings => "config",
         }
@@ -206,7 +203,7 @@ impl TopBar {
 
     pub fn draw(&mut self, ui: &mut Ui, state: &State, focused: bool) {
         let mid = BAND_Y + BAND_H / 2.0;
-        ui.gfx.icon(Icon::Logo, PAD, mid - 19.0, 38.0, ACCENT);
+        brand(ui, mid);
 
         // the pills' widths first, to centre the track (labels measured in the heavier weight, so a tab turning
         // current doesn't move the others)
@@ -245,7 +242,7 @@ impl TopBar {
         // the avatar in its ring, unfurling leftward into the profile's name while it has the focus (or its menu
         // is open), and the clock to the left of that
         let avatar_focus = focused && self.items[self.focus] == Item::Avatar && self.menu.is_none();
-        let name = state.account.profile().map(|p| p.name.clone()).unwrap_or_default();
+        let name = state.account.as_ref().map(|a| a.user_name.clone()).unwrap_or_default();
         let name_w = ui.gfx.measure(Font::SemiBold, 26.0, &name).min(280.0);
         let open = if (avatar_focus || self.menu.is_some()) && !name.is_empty() { name_w + 16.0 + 22.0 } else { 0.0 };
         self.unfurl = approach(self.unfurl, open, ui.dt, 16.0);
@@ -260,8 +257,12 @@ impl TopBar {
             ui.gfx.text(Font::SemiBold, 26.0, avatar.x - 16.0 - name_w, mid - 15.0, &name, ink, Some(280.0));
             ui.gfx.clip(None);
         }
-        let url = state.account.profile().and_then(|p| p.avatar_url());
-        ui.picture(url.as_deref(), avatar, AVATAR_D / 2.0, 1.0, AVATAR_PICTURE / 2);
+        let url = state.account.as_ref().and_then(|a| a.avatar.clone());
+        if !ui.picture(url.as_deref(), avatar, AVATAR_D / 2.0, 1.0, AVATAR_PICTURE / 2) {
+            // no picture: the name's first letter on the disc
+            let initial: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+            ui.text_centered(Font::SemiBold, 28.0, avatar.x + AVATAR_D / 2.0, avatar.y + 13.0, &initial, TEXT);
+        }
         let clock_right = chip.x - 22.0;
         let (clock, suffix) = clock_text(state.settings.clock_24h);
         let suffix_w = if suffix.is_empty() { 0.0 } else { ui.gfx.measure(Font::SemiBold, 20.0, suffix) + 6.0 };
@@ -291,6 +292,12 @@ impl TopBar {
             }
         }
     }
+}
+
+/// Kipper's mark and wordmark, where the top bar has them (`mid`: the bar's middle).
+pub fn brand(ui: &mut Ui, mid: f32) {
+    ui.gfx.icon(Icon::Logo, PAD, mid - 21.0, 42.0, ACCENT);
+    ui.gfx.text(Font::Bold, 38.0, PAD + 52.0, mid - 24.0, "kipper", TEXT, None);
 }
 
 /// The bar's material: the recessed track (and the avatar's ring); its rim turns white with the focus.
@@ -333,12 +340,14 @@ fn local_time() -> (i32, i32) {
 }
 
 /// Today: (year, month 1..=12, day).
+#[allow(dead_code)] // for air and premiere dates (iteration 2)
 pub fn local_date() -> (i32, u32, u32) {
     let tm = local(None);
     (tm.0, tm.1, tm.2)
 }
 
 /// "10/04/25, 7:30 PM" for an RFC 3339 time, in the TV's time zone (always 12-hour, like the web app's simulcast).
+#[allow(dead_code)] // for air and premiere dates (iteration 2)
 pub fn short_datetime(iso: &str) -> Option<String> {
     let secs = parse_iso(iso)?;
     let (year, month, day, hour, minute) = local(Some(secs));
@@ -351,6 +360,7 @@ pub fn short_datetime(iso: &str) -> Option<String> {
 }
 
 /// Seconds since 1970 of "2026-10-19T13:00:00.000Z" (UTC).
+#[allow(dead_code)] // for air and premiere dates (iteration 2)
 pub fn parse_iso(iso: &str) -> Option<i64> {
     let n = |range: std::ops::Range<usize>| iso.get(range)?.parse::<i64>().ok();
     let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);

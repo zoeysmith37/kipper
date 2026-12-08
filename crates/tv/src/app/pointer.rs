@@ -44,7 +44,8 @@ pub enum Act {
     Focus,
     /// an arrow at a row's end: a click focuses the spot and lets the row scroll to it (hovering does nothing)
     Scroll,
-    /// a click is this key (hovering does nothing)
+    /// a click is this key (hovering does nothing): the player's buttons (iteration 2)
+    #[allow(dead_code)]
     Press(Key),
     /// a panel's background: takes the click so it doesn't reach what's under the panel
     Nothing,

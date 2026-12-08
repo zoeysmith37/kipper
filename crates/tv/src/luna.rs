@@ -8,7 +8,7 @@
 //! The binary exports `LSRegister` and `LSRegisterPubPriv` (build.rs puts them in its dynamic symbol table), so every
 //! library's calls to them come here first. Each call goes to libluna-service2 unchanged; only when one under the
 //! wrapper's name is refused is it tried again anonymously. Nothing else changes: the app's own registration and
-//! LG's media pipeline's pass straight through. `CRUNCHY_LUNA_FALLBACK=0` turns the retry off.
+//! LG's media pipeline's pass straight through. `KIPPER_LUNA_FALLBACK=0` turns the retry off.
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::OnceLock;
@@ -59,7 +59,7 @@ unsafe fn as_fn<T: Copy>(pointer: *mut c_void) -> Option<T> {
 
 fn fallback_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("CRUNCHY_LUNA_FALLBACK").map_or(true, |value| value != "0"))
+    *ENABLED.get_or_init(|| std::env::var("KIPPER_LUNA_FALLBACK").map_or(true, |value| value != "0"))
 }
 
 /// Whether a refused registration under `name` is tried again anonymously.
@@ -157,15 +157,15 @@ mod tests {
     }
 
     /// A fake wrapper that won't make a CDM unless it registers on (a fake) luna under its own name, which the fake
-    /// bus refuses: the retry has to rescue it. Skipped unless `CRUNCHY_FAKE_LUNA_CDM` names that library
+    /// bus refuses: the retry has to rescue it. Skipped unless `KIPPER_FAKE_LUNA_CDM` names that library
     /// (tools/test-fake-cdm.sh builds both and runs this).
     #[test]
     fn a_refused_wrapper_registration_is_retried_anonymously() {
-        let Ok(library) = std::env::var("CRUNCHY_FAKE_LUNA_CDM") else {
-            eprintln!("CRUNCHY_FAKE_LUNA_CDM not set: skipped (tools/test-fake-cdm.sh runs it)");
+        let Ok(library) = std::env::var("KIPPER_FAKE_LUNA_CDM") else {
+            eprintln!("KIPPER_FAKE_LUNA_CDM not set: skipped (tools/test-fake-cdm.sh runs it)");
             return;
         };
-        unsafe { std::env::set_var("CRUNCHY_CDM_LIBRARY", &library) };
+        unsafe { std::env::set_var("KIPPER_CDM_LIBRARY", &library) };
         let cdm = crunchy_player::cdm::Widevine::new();
         assert!(cdm.is_ok(), "the CDM was made: {:?}", cdm.err());
         assert_eq!(counter("libluna-service2.so.3", "fake_luna_refused"), 1, "the wrapper's name was tried first");

@@ -1,10 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/player", "crates/tv"]
+# crates/player (the Starfish feeding code from the Crunchy fork) rejoins in iteration 2, when playback lands
+members = ["crates/jf", "crates/tv"]
+exclude = ["crates/player"]
 
 [workspace.package]
 edition = "2024"
-version = "1.3.0"
+version = "0.1.0"
 license = "MIT"
 
 [profile.release]
@@ -13,7 +15,3 @@ lto = "thin"
 codegen-units = 4
 panic = "abort"
 strip = true
-
-# crunchyroll-rs with one field more: the stream's seek thumbnails (vendor/crunchyroll-rs/PATCHED.md)
-[patch.crates-io]
-crunchyroll-rs = { path = "vendor/crunchyroll-rs" }

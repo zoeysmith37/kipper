@@ -2,7 +2,7 @@
 //! 2:3 poster), the line of facts under a title, skeletons. Everything draws through [`Ui`], which carries the
 //! renderer, the picture cache and the worker for one frame.
 
-use crunchy_core::model::{BACKDROP_WIDTH, Card, Kind};
+use kipper_jf::model::{BACKDROP_WIDTH, Card, Kind, POSTER_WIDTH, clock};
 
 use crate::gfx::{Color, Font, Icon, Rect, Renderer};
 
@@ -23,8 +23,6 @@ pub struct Ui<'a> {
     pub dt: f32,
     /// seconds since launch, for pulses
     pub t: f32,
-    /// the account pays: no Premium badges
-    pub premium: bool,
     /// what this frame can be clicked on, and where the pointer is
     pub hits: &'a mut Hits,
 }
@@ -94,16 +92,21 @@ impl Ui<'_> {
 
     /// A picture filling `r`, or a placeholder until it arrives. Returns whether it drew the picture.
     pub fn picture(&mut self, url: Option<&str>, r: Rect, radius: f32, alpha: f32, width: u32) -> bool {
-        match url.and_then(|url| self.images.get(self.worker, url, width)) {
-            Some(texture) => {
-                self.gfx.image(&texture, r, radius, alpha);
-                true
-            }
-            None => {
-                self.gfx.rect(r, radius, SURFACE.alpha(alpha));
-                false
-            }
+        self.picture_blurred(url, None, r, radius, alpha, width)
+    }
+
+    /// A picture filling `r`; until it arrives, its BlurHash (the right colours at once, never a spinner), else a
+    /// plain placeholder. Returns whether it drew the picture.
+    pub fn picture_blurred(&mut self, url: Option<&str>, blur: Option<&str>, r: Rect, radius: f32, alpha: f32, width: u32) -> bool {
+        if let Some(texture) = url.and_then(|url| self.images.get(self.worker, url, width)) {
+            self.gfx.image(&texture, r, radius, alpha);
+            return true;
         }
+        match blur.and_then(|hash| self.images.blur(self.gfx, hash)) {
+            Some(texture) => self.gfx.image(&texture, r, radius, alpha),
+            None => self.gfx.rect(r, radius, SURFACE.alpha(alpha)),
+        }
+        false
     }
 
     /// A picture kept at its own aspect inside `max` (logos), anchored at the box's left and bottom. Returns the
@@ -168,6 +171,7 @@ impl Ui<'_> {
     }
 
     /// A round button with an icon, centred on `cx`, `cy`.
+#[allow(dead_code)] // the player's controls (iteration 2)
     pub fn circle_button(&mut self, cx: f32, cy: f32, d: f32, icon: Icon, look: Look) {
         let d = if look.focused { d * 1.08 } else { d };
         let (fill, ink) = if look.focused {
@@ -197,12 +201,23 @@ impl Ui<'_> {
         }
         let mut parts: Vec<String> = Vec::new();
         match card.kind {
-            Kind::Episode | Kind::Movie | Kind::MusicVideo | Kind::Concert => {
+            Kind::Episode | Kind::Movie | Kind::Video => {
                 if let Some(year) = card.year.or_else(|| card.date.as_ref().and_then(|d| d.get(0..4)?.parse().ok())) {
                     parts.push(year.to_string());
                 }
                 if let Some(duration) = card.episode.as_ref().map(|e| e.duration_secs).filter(|d| *d > 0) {
-                    parts.push(tr!("{} min", ((duration as f32 / 60.0).round() as u32).max(1)));
+                    parts.push(duration_text(duration));
+                }
+            }
+            Kind::Album | Kind::Song | Kind::Artist | Kind::Playlist => {
+                if let Some(artist) = card.artist.clone().filter(|_| card.kind != Kind::Artist) {
+                    parts.push(artist);
+                }
+                if let Some(year) = card.year {
+                    parts.push(year.to_string());
+                }
+                if let Some(tracks) = card.episode_count.filter(|n| *n > 0) {
+                    parts.push(tr!("{} tracks", tracks));
                 }
             }
             _ => {
@@ -216,9 +231,6 @@ impl Ui<'_> {
                     parts.push(episodes_text(episodes));
                 }
             }
-        }
-        if let Some(audio) = audio_text(card) {
-            parts.push(audio.to_string());
         }
         let text_y = y + line_h / 2.0 - size * 0.62;
         for part in &parts {
@@ -243,7 +255,7 @@ impl Ui<'_> {
         33.0
     }
 
-    /// The orange eyebrow over a hero ("SERIES"). Returns its height.
+    /// The accent eyebrow over a hero ("SERIES"). Returns its height.
     pub fn eyebrow(&mut self, text: &str, x: f32, y: f32, alpha: f32) -> f32 {
         let mut cx = x;
         for ch in text.chars() {
@@ -258,11 +270,8 @@ impl Ui<'_> {
         if focused {
             self.gfx.rect(art.inset(-4.0), RADIUS + 4.0, TEXT.alpha(alpha));
         }
-        self.picture(card.image.as_deref(), art, RADIUS, alpha, CARD_PICTURE);
+        self.picture_blurred(card.image.as_deref(), card.blur.as_deref(), art, RADIUS, alpha, CARD_PICTURE);
         self.progress(card, art, alpha);
-        if card.premium_only && !self.premium {
-            self.premium_badge(art, alpha);
-        }
         let text_y = r.y + r.h + 18.0;
         let title_color = if focused { TEXT } else { Color(0.96, 0.96, 0.97, 0.92) };
         self.gfx.text(Font::SemiBold, 22.0, r.x, text_y, &card.title, title_color.alpha(alpha), Some(r.w));
@@ -272,15 +281,8 @@ impl Ui<'_> {
         }
     }
 
-    fn premium_badge(&mut self, art: Rect, alpha: f32) {
-        let w = self.gfx.measure(Font::Bold, 16.0, "Premium") + 20.0;
-        let badge = Rect::new(art.x + 12.0, art.y + 12.0, w, 28.0);
-        self.gfx.rect(badge, 8.0, Color(0.0, 0.0, 0.0, 0.66 * alpha));
-        self.gfx.text(Font::Bold, 16.0, badge.x + 10.0, badge.y + 4.0, "Premium", GOLD.alpha(alpha), None);
-    }
-
     fn progress(&mut self, card: &Card, art: Rect, alpha: f32) {
-        if let Some(progress) = card.progress.filter(|p| *p > 0.0) {
+        if let Some(progress) = card.progress.filter(|p| *p > 0.0 && *p < 1.0) {
             let bar = Rect::new(art.x + 16.0, art.y + art.h - 20.0, art.w - 32.0, 6.0);
             self.gfx.rect(bar, 3.0, Color(1.0, 1.0, 1.0, 0.3 * alpha));
             self.gfx.rect(Rect::new(bar.x, bar.y, (bar.w * progress).max(6.0), bar.h), 3.0, ACCENT.alpha(alpha));
@@ -294,7 +296,7 @@ impl Ui<'_> {
         if focused {
             self.gfx.rect(art.inset(-4.0), RADIUS + 4.0, TEXT.alpha(alpha));
         }
-        self.picture(card.image.as_deref(), art, RADIUS, alpha, CARD_PICTURE);
+        self.picture_blurred(card.image.as_deref(), card.blur.as_deref(), art, RADIUS, alpha, CARD_PICTURE);
         let episode = card.episode.clone().unwrap_or_default();
         if episode.duration_secs > 0 {
             let label = tr!("{} min", ((episode.duration_secs as f32 / 60.0).round() as u32).max(1));
@@ -308,9 +310,6 @@ impl Ui<'_> {
             let c = Rect::new(art.x + art.w - d - 12.0, art.y + 12.0, d, d);
             self.gfx.rect(c, d / 2.0, Color(0.0, 0.0, 0.0, 0.62 * alpha));
             self.gfx.icon_centered(Icon::Check, c.x + d / 2.0, c.y + d / 2.0, 20.0, TEXT.alpha(alpha));
-        }
-        if card.premium_only && !self.premium {
-            self.premium_badge(art, alpha);
         }
         self.progress(card, art, alpha);
         let text_y = r.y + r.h + 18.0;
@@ -498,7 +497,7 @@ impl Ui<'_> {
             Kind::Episode => card.episode.as_ref().map(|e| {
                 if e.number.is_empty() { tr!("S{}", e.season) } else { format!("{} · {}", tr!("S{}", e.season), tr!("E{}", e.number)) }
             }),
-            Kind::MusicVideo | Kind::Concert => card.artist.clone(),
+            Kind::Album | Kind::Song => card.artist.clone(),
             _ => None,
         };
         if let Some(subtitle) = subtitle {
@@ -535,4 +534,60 @@ impl Ui<'_> {
         self.gfx.text(Font::SemiBold, 21.0, x + width + 16.0, y, &tr!("{} min left", left), MUTED.alpha(alpha), None);
         true
     }
+}
+
+/// "1 h 58 min", "24 min".
+pub fn duration_text(secs: u32) -> String {
+    let minutes = ((secs as f32 / 60.0).round() as u32).max(1);
+    if minutes >= 60 { tr!("{} h {} min", minutes / 60, minutes % 60) } else { tr!("{} min", minutes) }
+}
+
+/// How tall a poster tile's art is for its width: 2:3, or square for music.
+pub fn poster_height(card: Option<&Card>, w: f32) -> f32 {
+    if card.is_some_and(|c| c.kind.is_music() || c.kind == Kind::Library) { w } else { w * 1.5 }
+}
+
+impl Ui<'_> {
+    /// A grid tile: the poster (2:3, square for music) with its badges (unwatched episodes, a tick when watched, a
+    /// bar when started), then the title and one line under it. `r` is the art's box at rest.
+    pub fn poster(&mut self, card: &Card, r: Rect, focused: bool, subtitle: &str) {
+        let art = if focused { r.scaled(1.06) } else { r };
+        if focused {
+            self.gfx.rect(art.inset(-5.0), RADIUS + 5.0, TEXT);
+        }
+        let url = card.poster.as_deref().or(card.image.as_deref());
+        let drawn = self.picture_blurred(url, card.blur.as_deref(), art, RADIUS, 1.0, POSTER_WIDTH);
+        if !drawn && card.poster.is_none() && card.image.is_none() {
+            // nothing to show: the title on the tile, so it isn't just a grey box
+            self.gfx.paragraph(Font::SemiBold, 22.0, art.x + 16.0, art.y + 16.0, &card.title, DIM, art.w - 32.0, 4, 28.0);
+        }
+        let d = 40.0;
+        if let Some(count) = card.unplayed.filter(|n| *n > 0) {
+            let label = count.to_string();
+            let w = (self.gfx.measure(Font::Bold, 20.0, &label) + 20.0).max(d);
+            let badge = Rect::new(art.x + art.w - w - 10.0, art.y + 10.0, w, d);
+            self.gfx.rect(badge, d / 2.0, ACCENT);
+            self.text_centered(Font::Bold, 20.0, badge.x + w / 2.0, badge.y + 8.0, &label, BG);
+        } else if card.watched {
+            let badge = Rect::new(art.x + art.w - d - 10.0, art.y + 10.0, d, d);
+            self.gfx.rect(badge, d / 2.0, Color(0.04, 0.04, 0.06, 0.75));
+            self.gfx.icon_centered(Icon::Check, badge.x + d / 2.0, badge.y + d / 2.0, 22.0, TEXT);
+        }
+        if let Some(progress) = card.progress.filter(|p| *p > 0.0 && *p < 1.0) {
+            let bar = Rect::new(art.x + 12.0, art.y + art.h - 18.0, art.w - 24.0, 5.0);
+            self.gfx.rect(bar, 2.5, Color(1.0, 1.0, 1.0, 0.25));
+            self.gfx.rect(Rect::new(bar.x, bar.y, (bar.w * progress).max(5.0), bar.h), 2.5, ACCENT);
+        }
+        let text_y = r.y + r.h + 16.0;
+        let color = if focused { TEXT } else { Color(0.96, 0.96, 0.97, 0.92) };
+        self.gfx.text(Font::SemiBold, 22.0, r.x, text_y, &card.title.replace('\n', " "), color, Some(r.w));
+        if !subtitle.is_empty() {
+            self.gfx.text(Font::Regular, 18.0, r.x, text_y + 30.0, subtitle, DIM, Some(r.w));
+        }
+    }
+}
+
+/// A track's length for lists.
+pub fn track_time(secs: u32) -> String {
+    clock(secs)
 }
