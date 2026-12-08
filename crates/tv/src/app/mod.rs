@@ -115,6 +115,10 @@ pub trait Page {
     /// The settings changed.
     fn settings_changed(&mut self, _env: &mut Env) {}
 
+    /// The page is leaving the stack, however it goes (Back, a tab, signing out): what it holds (a player's
+    /// stream) is let go and the server told.
+    fn closing(&mut self, _env: &mut Env) {}
+
     /// A page there's only ever one of on top (Now Playing): opening it again from the bar just goes back to it.
     fn single(&self) -> Option<&'static str> {
         None
@@ -239,13 +243,20 @@ impl KipperApp {
         self.screen = Screen::Main(Box::new(main));
     }
 
+    /// Signing out or in: every page closes (a player tells the server where it stopped) and the music stops.
+    fn close_everything(&mut self) {
+        close_all(&mut self.stack, &mut Env { worker: &self.worker, state: &mut self.state });
+        self.music.stop(&self.worker);
+        self.state.music = None;
+    }
+
     fn handle_event(&mut self, event: Event) {
         if self.music.event(&event, &self.worker) {
             return;
         }
         match event {
             Event::NeedsServer { last } => {
-                self.stack.clear();
+                self.close_everything();
                 self.state.account = None;
                 self.screen = Screen::SignIn(Box::new(SignIn::new(last, &self.worker)));
             }
@@ -258,8 +269,8 @@ impl KipperApp {
             }
             Event::SignedIn(account) => {
                 eprintln!("kipper: signed in as {} on {} {:.2} s after start", account.user_name, account.server_name, self.started.elapsed().as_secs_f32());
+                self.close_everything();
                 self.state.account = Some(account);
-                self.stack.clear();
                 self.signed_in_at = Some(Instant::now());
                 self.open_main();
             }
@@ -309,7 +320,8 @@ impl KipperApp {
                     match action {
                         AlertAction::Quit => return false,
                         AlertAction::SignOut => {
-                            self.stack.clear();
+                            // the music and any player tell the server where they stopped before the session goes
+                            self.close_everything();
                             self.screen = Screen::starting();
                             self.worker.send(Command::SignOut);
                         }
@@ -328,7 +340,7 @@ impl KipperApp {
             match main.bar.key(key) {
                 BarNav::Stay => Nav::Stay,
                 BarNav::Show(tab) => {
-                    self.stack.clear();
+                    close_all(&mut self.stack, &mut env);
                     main.bar.select(tab, env.state);
                     show_tab(main, tab, &mut env);
                     Nav::Stay
@@ -339,7 +351,7 @@ impl KipperApp {
                 }
                 BarNav::Back => {
                     main.in_bar = false;
-                    self.stack.pop();
+                    close_top(&mut self.stack, &mut env);
                     Nav::Stay
                 }
                 BarNav::Nav(nav) => nav,
@@ -352,7 +364,7 @@ impl KipperApp {
                     Nav::Stay
                 }
                 Nav::Back | Nav::Bar => {
-                    self.stack.pop();
+                    close_top(&mut self.stack, &mut env);
                     Nav::Stay
                 }
                 other => other,
@@ -515,6 +527,20 @@ impl KipperApp {
             Kind::Video => return self.apply(Nav::Play(card)),
         };
         self.apply(Nav::Push(page));
+    }
+}
+
+/// Takes the top page off the stack, letting it close.
+fn close_top(stack: &mut Vec<Box<dyn Page>>, env: &mut Env) {
+    if let Some(mut page) = stack.pop() {
+        page.closing(env);
+    }
+}
+
+/// Takes every page off the stack, top first.
+fn close_all(stack: &mut Vec<Box<dyn Page>>, env: &mut Env) {
+    while let Some(mut page) = stack.pop() {
+        page.closing(env);
     }
 }
 
@@ -786,7 +812,7 @@ impl platform::App for KipperApp {
             page.tick(&mut Env { worker: &self.worker, state: &mut self.state });
         }
         if self.stack.last().is_some_and(|page| page.finished()) {
-            self.stack.pop();
+            close_top(&mut self.stack, &mut Env { worker: &self.worker, state: &mut self.state });
         }
         // the music moves on, and every page sees where it is; set aside for a video, it goes on once that's gone
         if self.music.suspended() && !self.stack.iter().any(|page| page.is_player()) {
@@ -954,5 +980,73 @@ mod tests {
         app.tick(Instant::now());
         app.handle_text('h');
         assert!(matches!(&app.screen, Screen::Main(main) if main.bar.tab == Tab::Search));
+    }
+
+    /// The streams asked for so far, by item: (key, item id).
+    fn asked(commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>) -> (Vec<(u64, String)>, Vec<worker::Phase>) {
+        let mut streams = Vec::new();
+        let mut reports = Vec::new();
+        for command in sent(commands) {
+            match command {
+                Command::Stream { key, item_id, .. } => streams.push((key, item_id)),
+                Command::Report { phase, .. } => reports.push(phase),
+                _ => {}
+            }
+        }
+        (streams, reports)
+    }
+
+    fn stream_for(id: &str, video: bool) -> Box<kipper_jf::playback::Stream> {
+        Box::new(kipper_jf::playback::Stream {
+            trickplay: None,
+            default_subtitle: None,
+            fonts: Vec::new(),
+            offset_secs: 0.0,
+            item_id: id.into(),
+            media_source_id: "m".into(),
+            play_session_id: "p".into(),
+            url: format!("http://x/{id}"),
+            method: kipper_jf::playback::PlayMethod::DirectPlay,
+            duration_secs: 200.0,
+            resume_secs: 0.0,
+            subtitles: Vec::new(),
+            audio: Vec::new(),
+            video,
+        })
+    }
+
+    #[test]
+    fn signing_out_stops_the_music_and_tells_the_server() {
+        let (mut app, mut commands, events) = app();
+        events.send(Event::SignedIn(account())).unwrap();
+        app.tick(Instant::now());
+        app.apply(Nav::Play(Card { id: "song".into(), kind: Kind::Song, ..Default::default() }));
+        let (streams, _) = asked(&mut commands);
+        events.send(Event::Stream { key: streams[0].0, stream: Ok(stream_for("song", false)) }).unwrap();
+        app.tick(Instant::now());
+        assert!(app.music.playing());
+        sent(&mut commands);
+        events.send(Event::NeedsServer { last: None }).unwrap();
+        app.tick(Instant::now());
+        assert!(!app.music.playing(), "no music from the last account");
+        assert!(app.state.music.is_none());
+    }
+
+    #[test]
+    fn a_player_closed_by_signing_out_reports_where_it_stopped() {
+        let (mut app, mut commands, events) = app();
+        events.send(Event::SignedIn(account())).unwrap();
+        app.tick(Instant::now());
+        app.apply(Nav::Play(Card { id: "film".into(), kind: Kind::Movie, ..Default::default() }));
+        let (streams, _) = asked(&mut commands);
+        let key = streams.iter().find(|(_, id)| id == "film").unwrap().0;
+        events.send(Event::Stream { key, stream: Ok(stream_for("film", true)) }).unwrap();
+        app.tick(Instant::now());
+        let (_, reports) = asked(&mut commands);
+        assert_eq!(reports, vec![worker::Phase::Start]);
+        events.send(Event::NeedsServer { last: None }).unwrap();
+        app.tick(Instant::now());
+        let (_, reports) = asked(&mut commands);
+        assert_eq!(reports, vec![worker::Phase::Stopped], "the player said where it got to as it went");
     }
 }

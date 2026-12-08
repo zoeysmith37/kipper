@@ -34,13 +34,63 @@ pub(super) enum Engine {
     Tv(kipper_player::uri::UriPlayer),
     #[cfg(not(webos))]
     Mpv(super::mpv::Mpv),
+    /// tests: records what it's told, plays nothing
+    #[cfg(test)]
+    Fake(fake::Fake),
+}
+
+/// The engine the tests use: what it was told goes in a log, and its state is theirs to set.
+#[cfg(test)]
+pub(super) mod fake {
+    use std::cell::RefCell;
+    use std::sync::{Arc, Mutex};
+
+    use kipper_player::{State, Status};
+
+    thread_local! {
+        static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static LAST: RefCell<Option<Arc<Mutex<Status>>>> = const { RefCell::new(None) };
+    }
+
+    pub struct Fake {
+        pub status: Arc<Mutex<Status>>,
+    }
+
+    pub fn log(line: String) {
+        LOG.with(|log| log.borrow_mut().push(line));
+    }
+
+    /// What the engines were told since the last call.
+    pub fn take() -> Vec<String> {
+        LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
+    }
+
+    pub fn open(url: &str) -> Fake {
+        log(format!("open {url}"));
+        let status = Arc::new(Mutex::new(Status { state: State::Playing, position: std::time::Duration::ZERO }));
+        LAST.with(|last| *last.borrow_mut() = Some(status.clone()));
+        Fake { status }
+    }
+
+    /// Sets the state of the engine opened last (it ends, fails…).
+    pub fn set_state(state: State) {
+        LAST.with(|last| {
+            if let Some(status) = last.borrow().as_ref() {
+                status.lock().unwrap().state = state;
+            }
+        });
+    }
 }
 
 impl Engine {
     /// Opens `url` from `from`: on the TV through its media service (into `window` for video), on the desktop in
     /// mpv (with `subs` beside it).
-    #[allow(unused_variables)]
+    #[allow(unused_variables, unreachable_code)]
     pub(super) fn open(url: &str, title: &str, from: Duration, video: bool, window: Option<&str>, subs: &[String], fullscreen: bool) -> Result<Engine, String> {
+        #[cfg(test)]
+        {
+            return Ok(Engine::Fake(fake::open(url)));
+        }
         #[cfg(webos)]
         {
             kipper_player::uri::UriPlayer::start(url, &crate::platform::app_id(), window, from).map(Engine::Tv).map_err(|e| format!("{e:#}"))
@@ -58,6 +108,8 @@ impl Engine {
             Engine::Tv(player) => player.status(),
             #[cfg(not(webos))]
             Engine::Mpv(mpv) => mpv.status(),
+            #[cfg(test)]
+            Engine::Fake(fake) => fake.status.lock().unwrap().clone(),
         }
     }
     pub(super) fn pause(&self) {
@@ -66,6 +118,8 @@ impl Engine {
             Engine::Tv(player) => player.pause(),
             #[cfg(not(webos))]
             Engine::Mpv(mpv) => mpv.pause(),
+            #[cfg(test)]
+            Engine::Fake(_) => fake::log("pause".into()),
         }
     }
     pub(super) fn resume(&self) {
@@ -74,6 +128,8 @@ impl Engine {
             Engine::Tv(player) => player.resume(),
             #[cfg(not(webos))]
             Engine::Mpv(mpv) => mpv.resume(),
+            #[cfg(test)]
+            Engine::Fake(_) => fake::log("resume".into()),
         }
     }
     pub(super) fn seek(&self, to: Duration) {
@@ -82,6 +138,8 @@ impl Engine {
             Engine::Tv(player) => player.seek(to),
             #[cfg(not(webos))]
             Engine::Mpv(mpv) => mpv.seek(to),
+            #[cfg(test)]
+            Engine::Fake(_) => fake::log(format!("seek {}", to.as_secs())),
         }
     }
 }
@@ -658,6 +716,10 @@ impl Page for PlayerPage {
 
     fn finished(&self) -> bool {
         self.done
+    }
+
+    fn closing(&mut self, env: &mut Env) {
+        self.stop(env);
     }
 
     fn event(&mut self, event: &Event, env: &mut Env) {

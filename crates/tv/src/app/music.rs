@@ -75,6 +75,9 @@ pub struct Music {
     /// the next song's stream, asked for near the end of this one so it starts the moment this one ends:
     /// its key, its place in the queue, and the stream once it's here
     next: Option<(u64, usize, Option<Stream>)>,
+    /// the listener wants it paused: held while a song loads and across a video, so a song that opens late
+    /// opens paused
+    paused: bool,
 }
 
 /// How long before a song ends the next one's stream is asked for.
@@ -89,6 +92,7 @@ impl Music {
     pub fn play(&mut self, queue: Vec<Card>, at: usize, worker: &Worker) {
         self.stop(worker);
         self.start_from = 0.0;
+        self.paused = false;
         if queue.is_empty() {
             return;
         }
@@ -128,12 +132,20 @@ impl Music {
         }
     }
 
-    /// Sets the music aside for a video, keeping the queue and where it was.
+    /// Sets the music aside for a video, keeping the queue and where it was. A song still loading is set aside
+    /// too: its stream, when it comes, is for nothing (it would play over the video).
     pub fn suspend(&mut self, worker: &Worker) {
+        if !self.playing() || self.suspended.is_some() {
+            return;
+        }
         if self.engine.take().is_some() {
             self.report(worker, Phase::Stopped);
-            self.suspended = Some(self.position);
         }
+        let at = if self.stream.is_none() { self.start_from.max(self.position) } else { self.position };
+        self.suspended = Some(at);
+        self.key = next_key();
+        self.next = None;
+        self.state = Some(PlayState::Loading);
     }
 
     pub fn suspended(&self) -> bool {
@@ -145,8 +157,8 @@ impl Music {
         if let Some(at) = self.suspended.take()
             && self.playing()
         {
-            self.load(worker);
             self.start_from = at;
+            self.load(worker);
             self.position = at;
         }
     }
@@ -177,13 +189,14 @@ impl Music {
         }
         match action {
             MusicAction::Toggle => {
+                self.paused = !self.paused;
                 if let Some(engine) = &self.engine {
-                    if self.state == Some(PlayState::Paused) {
-                        engine.resume();
-                        self.state = Some(PlayState::Playing);
-                    } else {
+                    if self.paused {
                         engine.pause();
                         self.state = Some(PlayState::Paused);
+                    } else {
+                        engine.resume();
+                        self.state = Some(PlayState::Playing);
                     }
                     self.report(worker, Phase::Progress);
                 }
@@ -236,6 +249,10 @@ impl Music {
         let from = Duration::from_secs_f64(std::mem::take(&mut self.start_from));
         match Engine::open(&stream.url, &card.title, from, false, None, &[], false) {
             Ok(engine) => {
+                if self.paused {
+                    engine.pause();
+                    self.state = Some(PlayState::Paused);
+                }
                 self.engine = Some(engine);
                 self.stream = Some(*stream);
                 self.report(worker, Phase::Start);
@@ -303,7 +320,7 @@ impl Music {
             at: self.at,
             position: self.position,
             duration: self.stream.as_ref().map_or(0.0, |s| s.duration_secs),
-            paused: self.state == Some(PlayState::Paused) || self.suspended.is_some(),
+            paused: self.paused || self.suspended.is_some(),
             loading: self.engine.is_none() || self.state == Some(PlayState::Loading),
             quality,
             failed: self.failed.clone(),
@@ -586,5 +603,103 @@ impl Page for NowPlayingPage {
             }
         }
         ui.gfx.clip(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::player::fake;
+    use crate::app::worker::Worker;
+    use kipper_jf::model::Kind;
+
+    fn song(id: &str) -> Card {
+        Card { id: id.into(), kind: Kind::Song, title: id.into(), ..Default::default() }
+    }
+
+    fn stream(id: &str) -> Stream {
+        Stream {
+            trickplay: None,
+            default_subtitle: None,
+            fonts: Vec::new(),
+            offset_secs: 0.0,
+            item_id: id.into(),
+            media_source_id: "m".into(),
+            play_session_id: "p".into(),
+            url: format!("http://x/{id}"),
+            method: PlayMethod::DirectPlay,
+            duration_secs: 200.0,
+            resume_secs: 0.0,
+            subtitles: Vec::new(),
+            audio: Vec::new(),
+            video: false,
+        }
+    }
+
+    /// The key of the last stream asked for.
+    fn asked(commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>) -> u64 {
+        crate::app::testing::sent(commands)
+            .into_iter()
+            .filter_map(|c| match c {
+                Command::Stream { key, .. } => Some(key),
+                _ => None,
+            })
+            .last()
+            .expect("a stream was asked for")
+    }
+
+    fn answer(music: &mut Music, worker: &Worker, key: u64, id: &str) {
+        music.event(&Event::Stream { key, stream: Ok(Box::new(stream(id))) }, worker);
+    }
+
+    fn opened() -> usize {
+        fake::take().iter().filter(|line| line.starts_with("open")).count()
+    }
+
+    #[test]
+    fn a_song_still_loading_when_a_video_starts_waits_for_the_video() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let mut music = Music::default();
+        music.play(vec![song("a")], 0, &worker);
+        let key = asked(&mut commands);
+        fake::take();
+        music.suspend(&worker);
+        assert!(music.suspended(), "set aside even before it started");
+        answer(&mut music, &worker, key, "a");
+        assert_eq!(opened(), 0, "the late answer doesn't start the song over the video");
+        music.resume(&worker);
+        let key = asked(&mut commands);
+        answer(&mut music, &worker, key, "a");
+        assert_eq!(opened(), 1, "it starts once the video's done");
+    }
+
+    #[test]
+    fn music_paused_before_a_video_is_still_paused_after_it() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let mut music = Music::default();
+        music.play(vec![song("a")], 0, &worker);
+        let key = asked(&mut commands);
+        answer(&mut music, &worker, key, "a");
+        music.act(MusicAction::Toggle, &worker);
+        music.suspend(&worker);
+        music.resume(&worker);
+        fake::take();
+        let key = asked(&mut commands);
+        answer(&mut music, &worker, key, "a");
+        assert_eq!(fake::take(), vec!["open http://x/a".to_string(), "pause".to_string()]);
+        assert!(music.snapshot().unwrap().paused);
+    }
+
+    #[test]
+    fn pause_pressed_while_a_song_loads_holds() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let mut music = Music::default();
+        music.play(vec![song("a")], 0, &worker);
+        let key = asked(&mut commands);
+        music.act(MusicAction::Toggle, &worker);
+        assert!(music.snapshot().unwrap().paused, "shown paused at once");
+        fake::take();
+        answer(&mut music, &worker, key, "a");
+        assert_eq!(fake::take(), vec!["open http://x/a".to_string(), "pause".to_string()]);
     }
 }
