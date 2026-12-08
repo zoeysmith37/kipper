@@ -342,7 +342,12 @@ impl TopBar {
 
 /// Kipper's mark and wordmark, where the top bar has them (`mid`: the bar's middle).
 pub fn brand(ui: &mut Ui, mid: f32) {
-    ui.gfx.icon(Icon::Logo, PAD, mid - 21.0, 42.0, ACCENT);
+    match ui.images.logo(ui.gfx) {
+        Some(mark) => ui.gfx.image(&mark, Rect::new(PAD - 4.0, mid - 26.0, 52.0, 52.0), 0.0, 1.0),
+        None => {
+            ui.gfx.icon(Icon::Logo, PAD, mid - 21.0, 42.0, ACCENT);
+        }
+    }
     ui.gfx.text(Font::Bold, 38.0, PAD + 52.0, mid - 24.0, "kipper", TEXT, None);
 }
 

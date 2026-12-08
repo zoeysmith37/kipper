@@ -154,6 +154,23 @@ impl Images {
         texture
     }
 
+    /// Kipper's own mark, in colour, for the top bar (decoded and uploaded once).
+    pub fn logo(&mut self, gfx: &mut Renderer) -> Option<Texture> {
+        const KEY: &str = "kipper:logo";
+        if let Some(texture) = self.blurs.get(KEY) {
+            return *texture;
+        }
+        let texture = image::load_from_memory(include_bytes!("../../../../assets/icons/kipper-mark.png")).ok().and_then(|picture| {
+            let picture = picture.to_rgba8();
+            let (w, h) = picture.dimensions();
+            let texture = gfx.create_texture(w, h, PixelFormat::Rgba).ok()?;
+            gfx.upload_rows(&texture, 0, h, PixelFormat::Rgba, picture.as_raw());
+            Some(texture)
+        });
+        self.blurs.insert(KEY.to_string(), texture);
+        texture
+    }
+
     /// Asks for a picture ahead of drawing it.
     pub fn prefetch(&mut self, worker: &Worker, url: &str, width: u32) {
         self.ask(worker, url, width, false);

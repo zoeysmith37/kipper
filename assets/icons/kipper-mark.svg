@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="body" cx="540" cy="610" r="540" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#08b0dc"/>
+      <stop offset="0.42" stop-color="#4a8bd2"/>
+      <stop offset="1" stop-color="#ad5ac6"/>
+    </radialGradient>
+    <linearGradient id="tail" x1="690" y1="170" x2="800" y2="440" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#a65ec8"/>
+      <stop offset="1" stop-color="#2f97d8"/>
+    </linearGradient>
+    <linearGradient id="fin" x1="90" y1="680" x2="400" y2="850" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#b05ac6"/>
+      <stop offset="1" stop-color="#7a6fcf"/>
+    </linearGradient>
+    <linearGradient id="inner" x1="510" y1="420" x2="560" y2="590" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2f9ad8"/>
+      <stop offset="1" stop-color="#07b3dd"/>
+    </linearGradient>
+  </defs>
+  <g stroke="#0b0b0e" stroke-width="18" stroke-linejoin="round">
+    <!-- lower fin, swept back under the belly -->
+    <path fill="url(#fin)" d="M70 668 C120 652 170 648 206 660 C260 720 330 790 410 846
+      C360 868 300 876 258 866 C200 820 130 750 70 668 Z"/>
+    <!-- body: a crescent from the tail's root round to the head -->
+    <path fill="url(#body)" d="M668 226
+      C592 174 432 168 318 226 C196 290 140 410 146 540
+      C152 700 262 830 420 870 C560 906 700 880 790 806
+      C852 754 886 690 894 604
+      C846 584 790 578 736 586 C706 590 684 598 664 606
+      C628 612 600 612 578 606
+      C510 580 462 530 446 464 C432 400 452 340 498 300
+      C552 256 612 248 660 250 Z"/>
+    <!-- tail: a forked sweep off the body's end -->
+    <path fill="url(#tail)" d="M676 232 C700 200 752 184 812 178
+      C860 184 908 198 952 216 C904 232 852 248 806 264
+      C800 310 790 360 776 414 C760 410 748 404 738 392
+      C710 346 686 298 670 256 C668 246 670 238 676 232 Z"/>
+    <!-- inner fin -->
+    <path fill="url(#inner)" d="M456 486 C474 460 494 436 514 414 C524 420 530 428 532 440
+      C534 470 540 494 552 514 C566 532 578 552 580 576 C580 588 578 596 572 602
+      C540 588 516 572 496 556 C478 534 466 510 456 486 Z"/>
+  </g>
+  <!-- gill and eye -->
+  <path d="M664 606 C640 632 632 664 642 702 C652 738 664 768 676 792" fill="none" stroke="#0b0b0e" stroke-width="18" stroke-linecap="round"/>
+  <circle cx="752" cy="708" r="42" fill="#0b0b0e"/>
+  <circle cx="738" cy="694" r="10" fill="#ffffff" fill-opacity="0.85"/>
+</svg>
