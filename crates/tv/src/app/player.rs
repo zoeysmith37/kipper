@@ -99,6 +99,8 @@ enum Menu {
 /// The control row's buttons.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Button {
+    Favourite,
+    Watched,
     Back,
     PlayPause,
     Forward,
@@ -155,7 +157,7 @@ const PLAYHEAD_AREA: u8 = 81;
 const MENU_AREA: u8 = 82;
 const BAR_X: f32 = PAD;
 const BAR_W: f32 = 1920.0 - 2.0 * PAD;
-const BAR_Y: f32 = 900.0;
+const BAR_Y: f32 = 880.0;
 
 pub struct PlayerPage {
     queue: Vec<Card>,
@@ -172,6 +174,8 @@ pub struct PlayerPage {
     ass: Option<kipper_player::ass::Ass>,
     ass_scale: f64,
     ass_fresh: bool,
+    /// how far the dialogue is lifted (clear of the controls while they show)
+    ass_lift: f64,
     /// where to start the next engine (a track change starts the stream again from here)
     start_at: Option<Duration>,
     controls_until: Instant,
@@ -221,6 +225,7 @@ impl PlayerPage {
             ass: None,
             ass_scale: 1.0,
             ass_fresh: false,
+            ass_lift: 0.0,
             start_at: None,
             controls_until: Instant::now() + CONTROLS_FOR,
             zone: Zone::Controls(1),
@@ -258,8 +263,14 @@ impl PlayerPage {
         self.stream.as_ref().is_some_and(|s| s.method == PlayMethod::Transcode)
     }
 
+    /// The row, left to right: the title's own (favourite, watched) on the left, playing in the middle, the
+    /// settings on the right.
     fn buttons(&self) -> Vec<Button> {
-        let mut out = vec![Button::Back, Button::PlayPause, Button::Forward];
+        let mut out = vec![Button::Favourite];
+        if self.card().kind != Kind::Song {
+            out.push(Button::Watched);
+        }
+        out.extend([Button::Back, Button::PlayPause, Button::Forward]);
         if self.next_card.is_some() {
             out.push(Button::NextEpisode);
         }
@@ -462,6 +473,19 @@ impl PlayerPage {
     fn press(&mut self, button: Button, env: &mut Env) {
         let now = self.last.position.as_secs_f64();
         match button {
+            Button::Favourite => {
+                let at = self.at.min(self.queue.len() - 1);
+                let card = &mut self.queue[at];
+                card.favourite = !card.favourite;
+                env.worker.send(Command::SetFavourite(card.id.clone(), card.favourite));
+            }
+            Button::Watched => {
+                let at = self.at.min(self.queue.len() - 1);
+                let card = &mut self.queue[at];
+                card.watched = !card.watched;
+                env.worker.send(Command::SetPlayed(card.id.clone(), card.watched));
+                env.state.watched += 1;
+            }
             Button::Back => self.seek_to(Duration::from_secs_f64((now - 10.0).max(0.0)), env.worker),
             Button::Forward => self.seek_to(Duration::from_secs_f64(now + 30.0), env.worker),
             Button::PlayPause => self.toggle_pause(),
@@ -577,6 +601,8 @@ fn clock(secs: f64) -> String {
 
 fn button_icon(button: Button, paused: bool) -> Icon {
     match button {
+        Button::Favourite => Icon::Heart,
+        Button::Watched => Icon::Check,
         Button::Back => Icon::Rewind,
         Button::PlayPause if paused => Icon::Play,
         Button::PlayPause => Icon::Pause,
@@ -591,6 +617,8 @@ fn button_icon(button: Button, paused: bool) -> Icon {
 
 fn button_label(button: Button) -> &'static str {
     match button {
+        Button::Favourite => t("Favourite"),
+        Button::Watched => t("Watched"),
         Button::Back => t("Back 10 s"),
         Button::PlayPause => t("Play / pause"),
         Button::Forward => t("Forward 30 s"),
@@ -678,6 +706,7 @@ impl Page for PlayerPage {
                         Ok(ass) => {
                             self.ass = Some(ass);
                             self.ass_scale = 0.0;
+                            self.ass_lift = -1.0;
                             self.ass_fresh = true;
                         }
                         Err(error) => eprintln!("subtitles: {error:#}; drawn plainly"),
@@ -853,6 +882,11 @@ impl Page for PlayerPage {
             if scale != self.ass_scale {
                 ass.set_scale(scale);
                 self.ass_scale = scale;
+            }
+            let lift = if will_show { 22.0 } else { 0.0 };
+            if lift != self.ass_lift {
+                ass.set_line_position(lift);
+                self.ass_lift = lift;
             }
             let fresh = std::mem::take(&mut self.ass_fresh);
             if let Some(layer) = ui.images.subtitle_layer(ui.gfx, fresh) {
@@ -1053,27 +1087,58 @@ impl PlayerPage {
         if !status.is_empty() {
             ui.text_centered(Font::SemiBold, 26.0, 960.0, bar.y + 22.0, status, TEXT);
         }
-        // the control row
+        // the control row: the title's own on the left, playing in the middle, settings on the right
         let buttons = self.buttons();
         let paused = *state_now == PlayState::Paused;
-        let d = 72.0;
-        let gap = 24.0;
-        let total = buttons.len() as f32 * d + (buttons.len() - 1) as f32 * gap;
-        let mut x = 960.0 - total / 2.0;
-        let y = 980.0;
+        let card = self.card().clone();
+        let size = |b: Button| match b {
+            Button::PlayPause => 96.0,
+            Button::Back | Button::Forward => 76.0,
+            _ => 64.0,
+        };
+        let group = |b: Button| match b {
+            Button::Favourite | Button::Watched => 0,
+            Button::Back | Button::PlayPause | Button::Forward | Button::NextEpisode => 1,
+            _ => 2,
+        };
+        let gap = 20.0;
+        let width = |g: usize| -> f32 {
+            let sizes: Vec<f32> = buttons.iter().filter(|b| group(**b) == g).map(|b| size(*b)).collect();
+            sizes.iter().sum::<f32>() + gap * sizes.len().saturating_sub(1) as f32
+        };
+        let starts = [PAD, 960.0 - width(1) / 2.0, 1920.0 - PAD - width(2)];
+        let mut xs = starts;
+        let mid = 1010.0;
         for (index, button) in buttons.iter().enumerate() {
+            let g = group(*button);
+            let d = size(*button);
+            let x = xs[g];
+            xs[g] += d + gap;
             let focused = self.menu.is_none() && self.zone == Zone::Controls(index);
-            let big = *button == Button::PlayPause;
-            let r = Rect::new(x, y, d, d);
-            let r = if focused { r.scaled(1.12) } else { r };
-            let (fill, ink) = if focused { (TEXT, BG) } else if big { (Color(1.0, 1.0, 1.0, 0.9), BG) } else { (Color(1.0, 1.0, 1.0, 0.14), TEXT) };
+            let on = match button {
+                Button::Favourite => card.favourite,
+                Button::Watched => card.watched,
+                _ => false,
+            };
+            let r = Rect::new(x, mid - d / 2.0, d, d);
+            let r = if focused { r.scaled(1.1) } else { r };
+            let (fill, ink) = if focused {
+                (TEXT, BG)
+            } else if *button == Button::PlayPause {
+                (Color(1.0, 1.0, 1.0, 0.92), BG)
+            } else {
+                (Color(1.0, 1.0, 1.0, 0.14), if on { ACCENT } else { TEXT })
+            };
             ui.gfx.rect(r, r.w / 2.0, fill);
-            ui.gfx.icon_centered(button_icon(*button, paused), x + d / 2.0, y + d / 2.0, 30.0, ink);
-            ui.hit(Rect::new(x, y, d, d), Spot::new(BUTTON_AREA, 0, index));
+            let icon = d * if *button == Button::PlayPause { 0.38 } else { 0.42 };
+            ui.gfx.icon_centered(button_icon(*button, paused), x + d / 2.0, mid, icon, ink);
+            ui.hit(Rect::new(x, mid - d / 2.0, d, d), Spot::new(BUTTON_AREA, 0, index));
             if focused {
-                ui.text_centered(Font::SemiBold, 20.0, x + d / 2.0, y - 34.0, button_label(*button), TEXT);
+                let label = button_label(*button);
+                let lw = ui.gfx.measure(Font::SemiBold, 20.0, label);
+                let lx = (x + d / 2.0 - lw / 2.0).clamp(PAD, 1920.0 - PAD - lw);
+                ui.gfx.text(Font::SemiBold, 20.0, lx, mid - d / 2.0 - 34.0, label, TEXT, None);
             }
-            x += d + gap;
         }
         if !cfg!(webos) && self.stream.as_ref().is_some_and(|s| s.video) {
             ui.text_centered(Font::Regular, 22.0, 960.0, 180.0, t("Playing in mpv. Back stops it."), MUTED);

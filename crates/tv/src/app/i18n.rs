@@ -416,6 +416,8 @@ static ENTRIES: &[[&str; 6]] = &[
     ["Subtitle style", "Estilo de subtítulos", "Estilo das legendas", "Style des sous-titres", "Untertitelstil", "Stile sottotitoli"],
     ["Original", "Original", "Original", "Originale", "Original", "Originale"],
     ["Quality", "Calidad", "Qualidade", "Qualité", "Qualität", "Qualità"],
+    ["Favourite", "Favorito", "Favorito", "Favori", "Favorit", "Preferito"],
+    ["Watched", "Visto", "Assistido", "Vu", "Gesehen", "Visto"],
     ["Back 10 s", "Atrás 10 s", "Voltar 10 s", "Reculer de 10 s", "10 s zurück", "Indietro 10 s"],
     ["Play / pause", "Reproducir / pausa", "Reproduzir / pausar", "Lecture / pause", "Wiedergabe / Pause", "Riproduci / pausa"],
     ["Forward 30 s", "Adelante 30 s", "Avançar 30 s", "Avancer de 30 s", "30 s vor", "Avanti 30 s"],

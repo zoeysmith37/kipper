@@ -36,6 +36,7 @@ struct Api {
     set_frame_size: unsafe extern "C" fn(*mut c_void, c_int, c_int),
     set_storage_size: unsafe extern "C" fn(*mut c_void, c_int, c_int),
     set_font_scale: unsafe extern "C" fn(*mut c_void, c_double),
+    set_line_position: unsafe extern "C" fn(*mut c_void, c_double),
     set_fonts: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, c_int, *const c_char, c_int),
     read_memory: unsafe extern "C" fn(*mut c_void, *mut c_char, usize, *const c_char) -> *mut c_void,
     free_track: unsafe extern "C" fn(*mut c_void),
@@ -79,6 +80,7 @@ fn api() -> Result<&'static Api> {
                         set_frame_size: library.get("ass_set_frame_size")?,
                         set_storage_size: library.get("ass_set_storage_size")?,
                         set_font_scale: library.get("ass_set_font_scale")?,
+                        set_line_position: library.get("ass_set_line_position")?,
                         set_fonts: library.get("ass_set_fonts")?,
                         read_memory: library.get("ass_read_memory")?,
                         free_track: library.get("ass_free_track")?,
@@ -170,6 +172,12 @@ impl Ass {
     /// Subtitles this much bigger (1.0 as written).
     pub fn set_scale(&mut self, scale: f64) {
         unsafe { (self.api.set_font_scale)(self.renderer, scale) };
+    }
+
+    /// Lifts the dialogue (not positioned signs) this far up, as a percentage of the frame: clear of the
+    /// player's controls while they show.
+    pub fn set_line_position(&mut self, percent: f64) {
+        unsafe { (self.api.set_line_position)(self.renderer, percent) };
     }
 
     /// The picture at `ms` into the video, when it differs from the last one asked for.
