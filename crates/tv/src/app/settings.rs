@@ -102,6 +102,10 @@ pub struct Settings {
     pub hidden_tabs: Vec<String>,
     /// libraries pinned to the top bar, in order
     pub pinned: Vec<Pin>,
+    /// the home's rows in the order chosen (by [`RowSpec::key`]); rows not in it follow in the server's order
+    pub home_order: Vec<String>,
+    /// home rows hidden
+    pub hidden_rows: Vec<String>,
     /// the size the UI is drawn at: 1080p, 1440p or 2160p (the TV shows it at 1080p whatever it is)
     pub ui_resolution: String,
     /// the profile chosen last, focused first in the picker
@@ -134,6 +138,8 @@ impl Default for Settings {
             clock_24h: true,
             hidden_tabs: Vec::new(),
             pinned: Vec::new(),
+            home_order: Vec::new(),
+            hidden_rows: Vec::new(),
             ui_resolution: "1080p".into(),
             last_profile: None,
             open_last_profile: false,
@@ -187,6 +193,17 @@ impl Settings {
         }
     }
 
+    /// The home's rows in the order chosen, hidden ones too.
+    pub fn arrange_home(&self, specs: &[kipper_jf::api::RowSpec]) -> Vec<kipper_jf::api::RowSpec> {
+        let mut out = specs.to_vec();
+        out.sort_by_key(|spec| self.home_order.iter().position(|k| *k == spec.key()).unwrap_or(usize::MAX));
+        out
+    }
+
+    pub fn row_hidden(&self, key: &str) -> bool {
+        self.hidden_rows.iter().any(|k| k == key)
+    }
+
     pub fn tab_hidden(&self, tab: Tab) -> bool {
         self.hidden_tabs.iter().any(|key| key == tab.key())
     }
@@ -219,6 +236,8 @@ enum Row {
     RefreshLibraries,
     /// a library of the server's, by its place in the list loaded
     Pinned(u8),
+    /// a home row, by its place in the order chosen
+    HomeRow(u8),
     UiLanguage,
     /// who's signed in, and where
     Account,
@@ -242,6 +261,7 @@ impl Row {
             Row::Resolution => t("Interface resolution"),
             Row::TabShown(tab) => tab.label(),
             Row::Pinned(i) => library(i).map_or("", |(_, name, _)| name),
+            Row::HomeRow(i) => super::home::row_label(i as usize),
             Row::UiLanguage => t("Interface language"),
             Row::Account => t("Signed in"),
             Row::SignOut => t("Sign Out"),
@@ -274,6 +294,7 @@ impl Row {
             Row::Account => Icon::User,
             Row::TabShown(_) => Icon::Film,
             Row::Pinned(_) => Icon::Film,
+            Row::HomeRow(_) => Icon::Rows,
             Row::UiLanguage => Icon::Tv,
             Row::SignOut => Icon::Logout,
             Row::AutoSkip | Row::AutoNext => Icon::Skip,
@@ -349,6 +370,7 @@ fn sections() -> Vec<(&'static str, Vec<Row>)> {
             rows
         }),
         (t("HOME"), vec![Row::Clock]),
+        (t("HOME ROWS"), (0..super::home::row_count().min(40) as u8).map(Row::HomeRow).collect()),
         (t("DISPLAY"), vec![Row::Resolution]),
         (t("TOP BAR"), vec![Tab::Movies, Tab::Series, Tab::Music, Tab::Favourites].into_iter().map(Row::TabShown).collect()),
         (t("PIN LIBRARIES TO THE TOP BAR"), (0..LIBRARIES.lock().map_or(0, |l| l.len().min(24)) as u8).map(Row::Pinned).collect()),
@@ -388,6 +410,7 @@ fn options(row: Row, _state: &State) -> Vec<(String, String)> {
         Row::Resolution => pairs(&[("1080p", t("1080p (recommended)")), ("1440p", "1440p"), ("2160p", "4K (2160p)")]),
         Row::TabShown(_) => pairs(&[("show", t("Show")), ("hide", t("Hide"))]),
         Row::Pinned(_) => pairs(&[("pin", t("Pinned")), ("unpin", t("Not pinned"))]),
+        Row::HomeRow(_) => pairs(&[("show", t("Show")), ("hide", t("Hide")), ("up", t("Move up")), ("down", t("Move down"))]),
         // the TV's language first, then each by its own name
         Row::UiLanguage => std::iter::once(("auto".to_string(), tr!("TV language ({})", i18n::tv_lang().endonym())))
             .chain(Lang::ALL.iter().map(|lang| (lang.code().to_string(), lang.endonym().to_string())))
@@ -425,6 +448,7 @@ fn value(row: Row, state: &State) -> Option<String> {
             if s.pinned.iter().any(|pin| pin.id == id) { "pin" } else { "unpin" }.into()
         }
         Row::UiLanguage => Lang::from_code(&s.ui_language).map_or("auto", Lang::code).into(),
+        Row::HomeRow(i) => if s.row_hidden(super::home::row_keys().get(i as usize)?) { "hide" } else { "show" }.into(),
         Row::Account => state.account.as_ref().map(|a| tr!("{} on {}", a.user_name, a.server_name))?,
         Row::SignOut => return None,
     })
@@ -504,6 +528,30 @@ impl SettingsPage {
                 s.pinned.retain(|pin| pin.id != id);
                 if chosen == "pin" {
                     s.pinned.push(Pin { id, name: name.to_string(), collection });
+                }
+            }
+            Row::HomeRow(i) => {
+                let mut keys = super::home::row_keys();
+                let i = i as usize;
+                let Some(key) = keys.get(i).cloned() else { return Nav::Stay };
+                match chosen {
+                    "up" | "down" => {
+                        let to = if chosen == "up" { i.checked_sub(1) } else { Some(i + 1).filter(|j| *j < keys.len()) };
+                        let Some(to) = to else { return Nav::Stay };
+                        keys.swap(i, to);
+                        super::home::arrange(&keys);
+                        s.home_order = keys;
+                        // the focus goes with the row
+                        if let Some(at) = Self::rows().iter().position(|r| *r == Row::HomeRow(to as u8)) {
+                            self.focus = at;
+                        }
+                    }
+                    _ => {
+                        s.hidden_rows.retain(|k| *k != key);
+                        if chosen == "hide" {
+                            s.hidden_rows.push(key);
+                        }
+                    }
                 }
             }
             // at once: everything, this page too, draws in it from the next frame

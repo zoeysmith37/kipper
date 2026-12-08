@@ -20,6 +20,16 @@ pub enum RowSpec {
 }
 
 impl RowSpec {
+    /// What the row is called in settings (its place and whether it's shown): the same from one run to the next.
+    pub fn key(&self) -> String {
+        match self {
+            RowSpec::ContinueWatching => "continue".into(),
+            RowSpec::NextUp => "next-up".into(),
+            RowSpec::Libraries => "libraries".into(),
+            RowSpec::Latest { library_id, .. } => format!("latest:{library_id}"),
+        }
+    }
+
     /// The row's title: ours for the rows we name, the library's for the others.
     pub fn title(&self) -> String {
         match self {

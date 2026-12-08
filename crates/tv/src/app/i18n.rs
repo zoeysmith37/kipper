@@ -479,6 +479,9 @@ static ENTRIES: &[[&str; 6]] = &[
         "Hier gibt es nichts zu mixen.", "Niente da mixare qui."],
     ["Queue", "Cola", "Fila", "File d’attente", "Warteschlange", "Coda"],
     // a title's page
+    ["HOME ROWS", "FILAS DE INICIO", "LINHAS DO INÍCIO", "RANGÉES DE L’ACCUEIL", "STARTSEITEN-ZEILEN", "RIGHE DELLA HOME"],
+    ["Move up", "Subir", "Mover para cima", "Monter", "Nach oben", "Sposta su"],
+    ["Move down", "Bajar", "Mover para baixo", "Descendre", "Nach unten", "Sposta giù"],
     ["PERSON", "PERSONA", "PESSOA", "PERSONNE", "PERSON", "PERSONA"],
     ["Cast & crew", "Reparto y equipo", "Elenco e equipe", "Distribution", "Besetzung & Crew", "Cast e troupe"],
     ["Extras", "Extras", "Extras", "Bonus", "Extras", "Extra"],

@@ -14,6 +14,8 @@ use super::{Env, Nav, Page, State};
 pub struct HomePage {
     feed: Option<Feed>,
     specs: Vec<RowSpec>,
+    /// every row the server has, before the order and the hiding chosen
+    all: Vec<RowSpec>,
     requested: bool,
     /// the key of the home asked for last: answers with another (an earlier load) are dropped
     key: u64,
@@ -26,9 +28,57 @@ pub struct HomePage {
     watched: u64,
 }
 
+/// Every row the server's home has (hidden ones too), as Home last loaded them, for Settings: key, title, and
+/// whether the title is a key to translate.
+static ROWS: std::sync::Mutex<Vec<(String, &'static str, bool)>> = std::sync::Mutex::new(Vec::new());
+
+fn remember(specs: &[RowSpec]) {
+    let Ok(mut rows) = ROWS.lock() else { return };
+    let known: Vec<(String, &'static str, bool)> = std::mem::take(&mut *rows);
+    *rows = specs
+        .iter()
+        .map(|spec| {
+            let key = spec.key();
+            // a title already held is used again (they're leaked, to hand out as `&'static str`)
+            if let Some(held) = known.iter().find(|(k, ..)| *k == key) {
+                return held.clone();
+            }
+            match row_title(spec) {
+                super::i18n::Text::Key(k) => (key, k, true),
+                super::i18n::Text::Plain(text) => (key, &*Box::leak(text.into_boxed_str()), false),
+            }
+        })
+        .collect();
+}
+
+/// Puts the rows held in the order chosen.
+pub fn arrange(order: &[String]) {
+    if let Ok(mut rows) = ROWS.lock() {
+        rows.sort_by_key(|(key, ..)| order.iter().position(|k| k == key).unwrap_or(usize::MAX));
+    }
+}
+
+pub fn row_count() -> usize {
+    ROWS.lock().map_or(0, |r| r.len())
+}
+
+/// The rows' keys, in the order chosen.
+pub fn row_keys() -> Vec<String> {
+    ROWS.lock().map(|r| r.iter().map(|(key, ..)| key.clone()).collect()).unwrap_or_default()
+}
+
+/// A row's name in Settings.
+pub fn row_label(index: usize) -> &'static str {
+    match ROWS.lock().ok().and_then(|r| r.get(index).cloned()) {
+        Some((_, title, true)) => super::i18n::t(title),
+        Some((_, title, false)) => title,
+        None => "",
+    }
+}
+
 impl HomePage {
     pub fn new() -> HomePage {
-        HomePage { feed: None, specs: Vec::new(), requested: false, key: 0, failures: 0, retry_at: None, grab: true, watched: 0 }
+        HomePage { feed: None, specs: Vec::new(), all: Vec::new(), requested: false, key: 0, failures: 0, retry_at: None, grab: true, watched: 0 }
     }
 
     /// Asks for the rows' list (again), under a new key: whatever was on its way for the last one is dropped.
@@ -59,9 +109,24 @@ impl Page for HomePage {
         false
     }
 
-    fn event(&mut self, event: &Event, _env: &mut Env) {
+    fn settings_changed(&mut self, env: &mut Env) {
+        // the rows chosen changed: the home is made again in the new order
+        let wanted: Vec<String> = env.state.settings.arrange_home(&self.all).iter().map(|s| s.key()).filter(|k| !env.state.settings.row_hidden(k)).collect();
+        let have: Vec<String> = self.specs.iter().map(|s| s.key()).collect();
+        if !self.all.is_empty() && wanted != have {
+            self.load(env.worker);
+        }
+    }
+
+    fn event(&mut self, event: &Event, env: &mut Env) {
         match event {
             Event::Home { key, specs } if *key == self.key => {
+                remember(specs);
+                arrange(&env.state.settings.home_order);
+                self.all = specs.clone();
+                let specs: Vec<RowSpec> =
+                    env.state.settings.arrange_home(specs).into_iter().filter(|s| !env.state.settings.row_hidden(&s.key())).collect();
+                let specs = &specs;
                 self.specs = specs.clone();
                 self.failures = 0;
                 let rows = specs.iter().map(|spec| FeedRow::new(row_title(spec))).collect();
