@@ -59,7 +59,7 @@ The server decides how each file plays (`PlaybackInfo` against a profile of what
 play as they are, and anything else is transcoded to HLS. Playback picks up where you left off, and progress goes
 back to the server, so Continue Watching and watched marks keep up.
 
-- **TV:** LG's media pipeline is handed the stream URL and plays it into a video window under the app. Subtitles
+- **TV:** the TV's media service (`com.webos.media`) is handed the stream URL and plays it into a video window under the app. Subtitles
   (ASS, SRT, VTT) are fetched separately and drawn by Kipper, so nothing is burned in. OK pauses, Left and Right
   skip back 10 s and forward 30 s, Up picks subtitles, Down picks the audio track, and Back stops.
 - **Desktop:** [mpv](https://mpv.io) plays the file in its own window, with full ASS styling. It needs to be

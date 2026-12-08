@@ -21,10 +21,6 @@ impl Library {
         Ok(Library(handle))
     }
 
-    /// Opens `name` only if it exports `symbol`: probed privately first (`RTLD_LOCAL`), so a library of the wrong kind
-    /// (say a symlink to another Widevine build) never lends its symbols to the ones loaded after it, then made
-    /// global like [`Library::open`].
-
     /// A function pointer of type `T` (an `unsafe extern "C" fn`) for `symbol`.
     pub unsafe fn get<T: Copy>(&self, symbol: &str) -> Result<T> {
         assert_eq!(size_of::<T>(), size_of::<*mut c_void>());

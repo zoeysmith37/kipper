@@ -1,23 +1,170 @@
-//! A stream played by URL: the pipeline is loaded in `URI` transport mode (as `<video src>` is on webOS) and does
-//! the fetching, demuxing and decoding itself. Its events come back on its own thread; a thread here turns them
-//! into a [`Status`] and carries out the controls.
+//! A stream played by URL through the TV's media service, `luna://com.webos.media`: `load` hands it the URL (with
+//! the app's video window), `subscribe` brings its events (position, end, errors), and `play`, `pause`, `seek` and
+//! `unload` steer it by the media id `load` answers with. The service's own pipeline fetches, demuxes and decodes,
+//! so anything the TV plays natively plays here. This is the route plx-native proved on webOS 5 to 26; the
+//! window id must be in the `load` itself, or the pipeline fails with 104 ("fail to create AVProxy").
 //!
-//! The load payload can be overridden for testing on a TV with `KIPPER_URI_PAYLOAD`, a JSON template where
-//! `$URI`, `$APP`, `$WINDOW` and `$START_MS` are filled in.
+//! One thread owns the bus registration and pumps its private GLib context; the app talks to it through a channel.
+//! It registers as `com.webos.media.client.kipper` (the name Developer Mode lets call the media service), or
+//! anonymously if that's refused. `KIPPER_URI_PAYLOAD` overrides the load payload for testing (`$URI`, `$APP`,
+//! `$WINDOW` filled in).
 
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow, bail};
 
-use crate::starfish::{EVENT_POSITION, Event, Pipeline};
+use crate::dl::Library;
 use crate::{State, Status};
 
-const EVENT_ERROR: i32 = 18;
-const EVENT_END_OF_STREAM: i32 = 28;
-/// Load completed (the pipeline can play).
-const EVENT_LOAD_COMPLETED: i32 = 2;
+#[repr(C)]
+struct LsError {
+    error_code: c_int,
+    message: *mut c_char,
+    file: *const c_char,
+    line: c_int,
+    func: *const c_char,
+    padding: *mut c_void,
+    magic: c_ulong,
+}
+
+type Filter = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> bool;
+
+struct Api {
+    error_init: unsafe extern "C" fn(*mut LsError) -> bool,
+    error_free: unsafe extern "C" fn(*mut LsError),
+    register: unsafe extern "C" fn(*const c_char, *mut *mut c_void, *mut LsError) -> bool,
+    unregister: unsafe extern "C" fn(*mut c_void, *mut LsError) -> bool,
+    attach: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut LsError) -> bool,
+    call: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, Filter, *mut c_void, *mut c_ulong, *mut LsError) -> bool,
+    payload: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+    context_new: unsafe extern "C" fn() -> *mut c_void,
+    iteration: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+    _libraries: (Library, Library),
+}
+
+fn api() -> Result<&'static Api> {
+    static API: OnceLock<std::result::Result<Api, String>> = OnceLock::new();
+    API.get_or_init(|| {
+        let load = || -> Result<Api> {
+            let luna = Library::open("libluna-service2.so.3")?;
+            let glib = Library::open("libglib-2.0.so.0")?;
+            unsafe {
+                Ok(Api {
+                    error_init: luna.get("LSErrorInit")?,
+                    error_free: luna.get("LSErrorFree")?,
+                    register: luna.get("LSRegister")?,
+                    unregister: luna.get("LSUnregister")?,
+                    attach: luna.get("LSGmainContextAttach")?,
+                    call: luna.get("LSCall")?,
+                    payload: luna.get("LSMessageGetPayload")?,
+                    context_new: glib.get("g_main_context_new")?,
+                    iteration: glib.get("g_main_context_iteration")?,
+                    _libraries: (luna, glib),
+                })
+            }
+        };
+        load().map_err(|e| format!("{e:#}"))
+    })
+    .as_ref()
+    .map_err(|e| anyhow!("{e}"))
+}
+
+struct Error(LsError);
+
+impl Error {
+    fn new(api: &Api) -> Error {
+        let mut error: LsError = unsafe { std::mem::zeroed() };
+        unsafe { (api.error_init)(&mut error) };
+        Error(error)
+    }
+    fn text(&self) -> String {
+        if self.0.message.is_null() {
+            format!("error {}", self.0.error_code)
+        } else {
+            format!("{} ({})", unsafe { CStr::from_ptr(self.0.message) }.to_string_lossy(), self.0.error_code)
+        }
+    }
+    fn free(&mut self, api: &Api) {
+        unsafe { (api.error_free)(&mut self.0) };
+    }
+}
+
+/// A bus registration on its own GLib context.
+struct Bus {
+    handle: *mut c_void,
+    context: *mut c_void,
+}
+
+impl Bus {
+    fn register(name: Option<&str>) -> Result<Bus> {
+        let api = api()?;
+        let context = unsafe { (api.context_new)() };
+        let name = name.map(CString::new).transpose()?;
+        let mut handle = std::ptr::null_mut();
+        let mut error = Error::new(api);
+        if !unsafe { (api.register)(name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()), &mut handle, &mut error.0) } || handle.is_null() {
+            let text = error.text();
+            error.free(api);
+            bail!("register: {text}");
+        }
+        error.free(api);
+        let mut error = Error::new(api);
+        if !unsafe { (api.attach)(handle, context, &mut error.0) } {
+            let text = error.text();
+            error.free(api);
+            bail!("attach: {text}");
+        }
+        error.free(api);
+        Ok(Bus { handle, context })
+    }
+
+    /// Calls `luna://com.webos.media/<method>`; every reply (a subscription's too) goes to `replies`.
+    fn call(&self, method: &str, payload: &str, replies: &Sender<String>) -> Result<()> {
+        let api = api()?;
+        let uri = CString::new(format!("luna://com.webos.media/{method}"))?;
+        let payload = CString::new(payload)?;
+        // leaked on purpose: the bus may call back with it for as long as the registration lives
+        let context = Box::into_raw(Box::new(Mutex::new(replies.clone()))).cast::<c_void>();
+        let mut error = Error::new(api);
+        let ok = unsafe { (api.call)(self.handle, uri.as_ptr(), payload.as_ptr(), on_message, context, std::ptr::null_mut(), &mut error.0) };
+        let text = error.text();
+        error.free(api);
+        if ok { Ok(()) } else { bail!("{method}: {text}") }
+    }
+
+    fn pump(&self) {
+        if let Ok(api) = api() {
+            for _ in 0..32 {
+                if unsafe { (api.iteration)(self.context, 0) } == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn unregister(self) {
+        if let Ok(api) = api() {
+            let mut error = Error::new(api);
+            unsafe { (api.unregister)(self.handle, &mut error.0) };
+            error.free(api);
+        }
+    }
+}
+
+unsafe extern "C" fn on_message(_handle: *mut c_void, message: *mut c_void, context: *mut c_void) -> bool {
+    let Ok(api) = api() else { return true };
+    let text = unsafe { (api.payload)(message) };
+    if !text.is_null() {
+        let text = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
+        if let Ok(sender) = unsafe { &*context.cast::<Mutex<Sender<String>>>() }.lock() {
+            let _ = sender.send(text);
+        }
+    }
+    true
+}
 
 enum Control {
     Pause,
@@ -31,37 +178,33 @@ pub struct UriPlayer {
     status: Arc<Mutex<Status>>,
 }
 
-/// The payload for `url`, from `from`, into the video window `window` (none for music).
-pub fn payload(url: &str, app_id: &str, window: Option<&str>, from: Duration) -> String {
-    let start_ms = from.as_millis() as u64;
+/// The `load` payload for `url` into the window `window` (none for music).
+pub fn payload(url: &str, app_id: &str, window: Option<&str>) -> String {
     if let Ok(template) = std::env::var("KIPPER_URI_PAYLOAD") {
-        return template
-            .replace("$URI", url)
-            .replace("$APP", app_id)
-            .replace("$WINDOW", window.unwrap_or(""))
-            .replace("$START_MS", &start_ms.to_string());
+        return template.replace("$URI", url).replace("$APP", app_id).replace("$WINDOW", window.unwrap_or(""));
     }
-    let mut option = serde_json::json!({
-        "appId": app_id,
-        "queryPosition": true,
-        "transmission": {"playTime": {"start": start_ms}},
-    });
-    if let Some(window) = window {
-        option["windowId"] = window.into();
+    let mut option = serde_json::json!({ "appId": app_id });
+    match window {
+        Some(window) => option["windowId"] = window.into(),
+        // music: nothing to show, and no window to ask for
+        None => option["windowType"] = "NoWindow".into(),
     }
-    serde_json::json!({"args": [{"uri": url, "mediaTransportType": "URI", "option": option}]}).to_string()
+    serde_json::json!({"uri": url, "type": "media", "payload": {"option": option}}).to_string()
 }
 
 impl UriPlayer {
     pub fn start(url: &str, app_id: &str, window: Option<&str>, from: Duration) -> Result<UriPlayer> {
-        let payload = payload(url, app_id, window, from);
-        crate::debug_log!("player: load {payload}");
-        let mut pipeline = Pipeline::new()?;
-        let events = pipeline.load(&payload)?;
+        api()?;
+        let load = payload(url, app_id, window);
         let status = Arc::new(Mutex::new(Status { state: State::Loading, position: from }));
         let (control, controls) = channel();
         let thread_status = status.clone();
-        std::thread::Builder::new().name("player".into()).spawn(move || run(pipeline, events, controls, thread_status, from))?;
+        std::thread::Builder::new().name("player".into()).spawn(move || {
+            if let Err(error) = run(&load, controls, &thread_status, from) {
+                eprintln!("player: {error:#}");
+                thread_status.lock().unwrap().state = State::Failed(format!("{error:#}"));
+            }
+        })?;
         Ok(UriPlayer { control, status })
     }
 
@@ -88,76 +231,165 @@ impl Drop for UriPlayer {
     }
 }
 
-fn run(mut pipeline: Pipeline, events: Receiver<Event>, controls: Receiver<Control>, status: Arc<Mutex<Status>>, from: Duration) {
-    let set = |state: State| status.lock().unwrap().state = state;
+/// What one message from the service says.
+#[derive(Debug, Default, PartialEq)]
+pub struct Message {
+    pub media_id: Option<String>,
+    pub return_value: Option<bool>,
+    pub error: Option<String>,
+    pub position_ms: Option<i64>,
+    pub load_completed: bool,
+    pub ended: bool,
+    pub playing: bool,
+    pub paused: bool,
+}
+
+pub fn parse(text: &str) -> Message {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(text) else { return Message::default() };
+    let error_of = |v: &serde_json::Value| {
+        let code = v.get("errorCode").map(|c| c.to_string());
+        let text = v.get("errorText").and_then(|t| t.as_str()).map(String::from);
+        match (text, code) {
+            (Some(text), Some(code)) => Some(format!("{text} ({code})")),
+            (Some(text), None) => Some(text),
+            (None, Some(code)) => Some(format!("error {code}")),
+            (None, None) => None,
+        }
+    };
+    let number = |v: &serde_json::Value| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)).filter(|n| *n >= 0);
+    Message {
+        media_id: json.get("mediaId").and_then(|m| m.as_str()).map(String::from),
+        return_value: json.get("returnValue").and_then(|r| r.as_bool()),
+        error: json.get("error").and_then(|e| error_of(e).or_else(|| e.as_str().map(String::from))).or_else(|| {
+            (json.get("returnValue").and_then(|r| r.as_bool()) == Some(false)).then(|| error_of(&json).unwrap_or_else(|| "refused".into()))
+        }),
+        position_ms: json.get("currentTime").and_then(|t| number(t).or_else(|| t.get("currentTime").and_then(number))),
+        load_completed: json.get("loadCompleted").is_some(),
+        ended: json.get("endOfStream").is_some(),
+        playing: json.get("playing").is_some(),
+        paused: json.get("paused").is_some(),
+    }
+}
+
+fn run(load: &str, controls: Receiver<Control>, status: &Mutex<Status>, from: Duration) -> Result<()> {
+    let (replies, inbox) = channel::<String>();
+    let mut tried_anonymous = false;
+    let mut bus = match Bus::register(Some("com.webos.media.client.kipper")) {
+        Ok(bus) => bus,
+        Err(error) => {
+            eprintln!("player: named registration refused ({error:#}); going anonymous");
+            tried_anonymous = true;
+            Bus::register(None)?
+        }
+    };
+    crate::debug_log!("player: load {load}");
+    bus.call("load", load, &replies)?;
+    let mut media: Option<String> = None;
     let mut started = false;
-    let mut paused = false;
-    loop {
-        match controls.recv_timeout(Duration::from_millis(50)) {
-            Ok(Control::Pause) => {
-                paused = pipeline.pause() || paused;
-                set(State::Paused);
+    let asked = Instant::now();
+    let set = |state: State| status.lock().unwrap().state = state;
+    let result = 'main: loop {
+        // the app's controls
+        match controls.recv_timeout(Duration::from_millis(10)) {
+            Ok(Control::Stop) | Err(RecvTimeoutError::Disconnected) => break 'main Ok(()),
+            Ok(control) => {
+                if let Some(id) = &media {
+                    let (method, body) = match control {
+                        Control::Pause => ("pause", serde_json::json!({"mediaId": id})),
+                        Control::Resume => ("play", serde_json::json!({"mediaId": id})),
+                        Control::Seek(to) => ("seek", serde_json::json!({"mediaId": id, "position": to.as_millis() as u64})),
+                        Control::Stop => unreachable!(),
+                    };
+                    if let Err(error) = bus.call(method, &body.to_string(), &replies) {
+                        eprintln!("player: {error:#}");
+                    }
+                    match method {
+                        "pause" => set(State::Paused),
+                        "play" => set(State::Playing),
+                        _ => {
+                            let mut s = status.lock().unwrap();
+                            if let Control::Seek(to) = control {
+                                s.position = to;
+                            }
+                        }
+                    }
+                }
             }
-            Ok(Control::Resume) => {
-                paused = !pipeline.play() && paused;
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        bus.pump();
+        // what the service said
+        while let Ok(text) = inbox.try_recv() {
+            crate::debug_log!("player: ← {text}");
+            let message = parse(&text);
+            if media.is_none() {
+                if let Some(error) = &message.error {
+                    // a named client may register yet be denied the call: once more, anonymously
+                    if !tried_anonymous && error.to_lowercase().contains("denied") {
+                        eprintln!("player: load denied to the named client; going anonymous");
+                        tried_anonymous = true;
+                        bus.unregister();
+                        bus = Bus::register(None)?;
+                        bus.call("load", load, &replies)?;
+                        continue;
+                    }
+                    break 'main Err(anyhow!("{error}"));
+                }
+                if let Some(id) = message.media_id.clone() {
+                    eprintln!("player: loaded as {id}");
+                    bus.call("subscribe", &serde_json::json!({"mediaId": id, "subscribe": true}).to_string(), &replies)?;
+                    media = Some(id);
+                }
+                continue;
+            }
+            if let Some(error) = message.error.filter(|_| message.return_value != Some(true)) {
+                eprintln!("player: {error}");
+                // a refused control isn't the end; an error event from the pipeline is
+                if message.return_value.is_none() {
+                    set(State::Failed(error));
+                }
+                continue;
+            }
+            if message.load_completed && !started {
+                started = true;
+                let id = media.clone().unwrap_or_default();
+                if from > Duration::from_secs(1) {
+                    bus.call("seek", &serde_json::json!({"mediaId": id, "position": from.as_millis() as u64}).to_string(), &replies)?;
+                }
+                bus.call("play", &serde_json::json!({"mediaId": id}).to_string(), &replies)?;
+            }
+            if let Some(ms) = message.position_ms {
+                let mut s = status.lock().unwrap();
+                s.position = Duration::from_millis(ms as u64);
+                if s.state == State::Loading {
+                    s.state = State::Playing;
+                }
+            }
+            if message.playing {
                 set(State::Playing);
             }
-            Ok(Control::Seek(to)) => {
-                pipeline.seek(to.as_millis() as u64);
-                let mut s = status.lock().unwrap();
-                s.position = to;
-                s.state = State::Loading;
+            if message.paused {
+                set(State::Paused);
             }
-            Ok(Control::Stop) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(_) => {}
-        }
-        while let Ok(event) = events.try_recv() {
-            match event.kind {
-                EVENT_POSITION if event.number >= 0 => {
-                    let mut s = status.lock().unwrap();
-                    s.position = Duration::from_nanos(event.number as u64);
-                    if s.state == State::Loading {
-                        s.state = if paused { State::Paused } else { State::Playing };
-                    }
-                }
-                EVENT_LOAD_COMPLETED if !started => {
-                    started = true;
-                    // some firmware ignores the start time in the payload: seek there too
-                    if from > Duration::from_secs(1) {
-                        pipeline.seek(from.as_millis() as u64);
-                    }
-                    pipeline.play();
-                }
-                EVENT_END_OF_STREAM => set(State::Ended),
-                EVENT_ERROR => {
-                    eprintln!("player: pipeline error {} {}", event.number, event.text);
-                    set(State::Failed(format!("{} ({})", event.text, event.number)));
-                }
-                kind => crate::debug_log!("player: event {kind} {} {}", event.number, event.text),
+            if message.ended {
+                set(State::Ended);
             }
         }
-        // a pipeline that never says it loaded still gets told to play once it has
-        if !started && pipeline.load_completed() {
-            started = true;
-            if from > Duration::from_secs(1) {
-                pipeline.seek(from.as_millis() as u64);
-            }
-            pipeline.play();
+        if media.is_none() && asked.elapsed() > Duration::from_secs(20) {
+            break 'main Err(anyhow!("the TV's media service didn't answer"));
         }
-        // with queryPosition the pipeline sends no position events: ask (as Chromium does)
-        if started {
-            let at = pipeline.position();
-            let mut s = status.lock().unwrap();
-            if at > 0 && !matches!(s.state, State::Ended | State::Failed(_)) {
-                let now = Duration::from_nanos(at as u64);
-                if s.state == State::Loading && now != s.position {
-                    s.state = if paused { State::Paused } else { State::Playing };
-                }
-                s.position = now;
-            }
+    };
+    // unload, and let it reach the service before leaving the bus (the service unloads for a client that leaves)
+    if let Some(id) = &media {
+        let _ = bus.call("unload", &serde_json::json!({"mediaId": id}).to_string(), &replies);
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            bus.pump();
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
-    pipeline.unload();
+    bus.unregister();
+    result
 }
 
 #[cfg(test)]
@@ -165,12 +397,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_payload_names_the_uri_window_and_start() {
-        let p: serde_json::Value = serde_json::from_str(&payload("http://nas:8096/x", "org.kipper.tv", Some("_window_1"), Duration::from_secs(90))).unwrap();
-        let args = &p["args"][0];
-        assert_eq!(args["mediaTransportType"], "URI");
-        assert_eq!(args["uri"], "http://nas:8096/x");
-        assert_eq!(args["option"]["windowId"], "_window_1");
-        assert_eq!(args["option"]["transmission"]["playTime"]["start"], 90_000);
+    fn the_load_puts_the_uri_on_top_and_the_window_in_the_option() {
+        let p: serde_json::Value = serde_json::from_str(&payload("http://nas:8096/x", "org.kipper.tv", Some("_window_1"))).unwrap();
+        assert_eq!(p["uri"], "http://nas:8096/x");
+        assert_eq!(p["type"], "media");
+        assert_eq!(p["payload"]["option"]["windowId"], "_window_1");
+        assert_eq!(p["payload"]["option"]["appId"], "org.kipper.tv");
+        let music: serde_json::Value = serde_json::from_str(&payload("http://nas:8096/a", "org.kipper.tv", None)).unwrap();
+        assert_eq!(music["payload"]["option"]["windowType"], "NoWindow");
+    }
+
+    #[test]
+    fn messages_read_both_shapes_of_position_and_errors() {
+        assert_eq!(parse(r#"{"currentTime":1234,"mediaId":"_m"}"#).position_ms, Some(1234));
+        assert_eq!(parse(r#"{"currentTime":{"currentTime":99,"mediaId":"_m"}}"#).position_ms, Some(99));
+        assert_eq!(parse(r#"{"returnValue":true,"mediaId":"_m1"}"#).media_id.as_deref(), Some("_m1"));
+        assert_eq!(parse(r#"{"error":{"errorCode":200,"errorText":"Audio Codec Not Supported"}}"#).error.as_deref(), Some("Audio Codec Not Supported (200)"));
+        assert_eq!(parse(r#"{"returnValue":false,"errorText":"Denied method call"}"#).error.as_deref(), Some("Denied method call"));
+        assert!(parse(r#"{"endOfStream":{"mediaId":"_m"}}"#).ended);
+        assert!(parse(r#"{"loadCompleted":{"mediaId":"_m"}}"#).load_completed);
     }
 }

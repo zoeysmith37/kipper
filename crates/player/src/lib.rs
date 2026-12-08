@@ -1,10 +1,8 @@
-//! Video and music on the TV without a browser: LG's in-process media pipeline ([`starfish`]) handed a stream URL
-//! ([`uri`]), so the TV's own demuxers and decoders do the work and the picture goes to the app's video window.
+//! Video and music on the TV without a browser: the TV's media service is handed a stream URL ([`uri`]), so its own
+//! demuxers and decoders do the work and the picture goes to the app's video window.
 
 #[cfg(target_os = "linux")]
 mod dl;
-#[cfg(target_os = "linux")]
-pub mod starfish;
 #[cfg(target_os = "linux")]
 pub mod uri;
 
