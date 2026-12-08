@@ -503,7 +503,7 @@ impl KipperApp {
                 }
                 Box::new(grid::GridPage::folder(&card))
             }
-            Kind::BoxSet | Kind::Playlist | Kind::Artist => Box::new(grid::GridPage::folder(&card)),
+            Kind::BoxSet | Kind::Playlist | Kind::Artist | Kind::Person => Box::new(grid::GridPage::folder(&card)),
             Kind::Video => return self.apply(Nav::Play(card)),
         };
         self.apply(Nav::Push(page));

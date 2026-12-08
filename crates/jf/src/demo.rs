@@ -348,14 +348,22 @@ pub fn similar(id: &str) -> Vec<Card> {
 
 pub fn show(id: &str) -> Result<Show> {
     if let Some(film) = FILMS.iter().find(|t| t.id == id) {
-        return Ok(Show { card: title_card(film, Kind::Movie), seasons: Vec::new(), up_next: None });
+        return Ok(Show { card: title_card(film, Kind::Movie), seasons: Vec::new(), up_next: None, people: demo_people(), extras: Vec::new(), collection: None });
     }
     let Some(series) = series_def(id) else { bail!("no such title in the demo") };
     let seasons = (1..=series.size)
         .map(|n| Season { id: format!("{id}-s{n}"), name: format!("Season {n}"), number: Some(n), unplayed: None })
         .collect();
     let up_next = Some(episode_card(series, series.size.min(2), 3, Some(0.4)));
-    Ok(Show { card: title_card(series, Kind::Series), seasons, up_next })
+    Ok(Show { card: title_card(series, Kind::Series), seasons, up_next, people: demo_people(), extras: Vec::new(), collection: None })
+}
+
+fn demo_people() -> Vec<Card> {
+    [("Ada Hartley", "Captain Mara Vell"), ("Tomás Reyes", "Inspector Hale"), ("June Okafor", "Pip"), ("Kenji Mori", "The Engineer"), ("Lena Brandt", "Director"), ("Sam Whitlock", "Writer")]
+        .iter()
+        .enumerate()
+        .map(|(i, (name, role))| Card { id: format!("p{i}"), kind: Kind::Person, title: (*name).into(), description: (*role).into(), ..Default::default() })
+        .collect()
 }
 
 pub fn episodes(series_id: &str, season_id: &str) -> Vec<Card> {

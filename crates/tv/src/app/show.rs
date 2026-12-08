@@ -33,15 +33,32 @@ enum Action {
     Favourite,
     Watched,
     Similar,
+    Cast,
+    Extras,
+    Collection,
 }
 
 impl Action {
+    /// The shelf the button opens.
+    fn shelf(self) -> Option<Shelf> {
+        match self {
+            Action::Similar => Some(Shelf::Similar),
+            Action::Cast => Some(Shelf::Cast),
+            Action::Extras => Some(Shelf::Extras),
+            Action::Collection => Some(Shelf::Collection),
+            _ => None,
+        }
+    }
+
     fn hint(self, favourite: bool, watched: bool) -> String {
         match self {
             Action::Play => String::new(),
             Action::Favourite => if favourite { t("Remove from favourites") } else { t("Add to favourites") }.into(),
             Action::Watched => if watched { t("Mark as unwatched") } else { t("Mark as watched") }.into(),
             Action::Similar => t("More like this").into(),
+            Action::Cast => t("Cast & crew").into(),
+            Action::Extras => t("Extras").into(),
+            Action::Collection => t("Collection").into(),
         }
     }
 }
@@ -55,8 +72,18 @@ enum Zone {
     Extra,
 }
 
-/// The Similar shelf.
+/// What the shelf under the actions shows in place of the episodes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Shelf {
+    Similar,
+    Cast,
+    Extras,
+    Collection,
+}
+
+/// The shelf in place of the episodes.
 struct Extra {
+    shelf: Shelf,
     cards: Option<Vec<Card>>,
     focus: usize,
     scroll: f32,
@@ -98,6 +125,43 @@ const SHELF_TOP: f32 = 640.0;
 const EP_W: f32 = 420.0;
 const EP_H: f32 = 236.0;
 const EP_STEP: f32 = 468.0;
+const PERSON_D: f32 = 180.0;
+const PERSON_STEP: f32 = 222.0;
+
+/// Someone in the cast: a round portrait (their initials while there's none), the name and the part.
+fn draw_person(ui: &mut Ui, card: &Card, x: f32, y: f32, focused: bool) {
+    let r = Rect::new(x, y, PERSON_D, PERSON_D);
+    let art = if focused { r.scaled(1.06) } else { r };
+    if focused {
+        ui.gfx.rect(art.inset(-5.0), art.w / 2.0 + 5.0, TEXT);
+    }
+    ui.gfx.rect(art, art.w / 2.0, Color(0.16, 0.16, 0.19, 1.0));
+    let drawn = ui.picture_blurred(card.poster.as_deref(), None, art, art.w / 2.0, 1.0, kipper_jf::model::POSTER_WIDTH);
+    if !drawn {
+        let initials: String = card.title.split_whitespace().filter_map(|w| w.chars().next()).take(2).collect();
+        ui.text_centered(Font::Bold, 52.0, art.x + art.w / 2.0, art.y + art.h / 2.0 - 32.0, &initials, DIM);
+    }
+    let text_y = y + PERSON_D + 18.0;
+    let w = PERSON_STEP - 20.0;
+    let name = ui_fit(ui, &card.title, w, 21.0, Font::SemiBold);
+    ui.text_centered(Font::SemiBold, 21.0, x + PERSON_D / 2.0, text_y, &name, if focused { TEXT } else { Color(0.96, 0.96, 0.97, 0.92) });
+    if !card.description.is_empty() {
+        let role = ui_fit(ui, &card.description, w, 18.0, Font::Regular);
+        ui.text_centered(Font::Regular, 18.0, x + PERSON_D / 2.0, text_y + 30.0, &role, DIM);
+    }
+}
+
+/// `text`, cut with an ellipsis to fit `w`.
+fn ui_fit(ui: &mut Ui, text: &str, w: f32, size: f32, font: Font) -> String {
+    if ui.gfx.measure(font, size, text) <= w {
+        return text.to_string();
+    }
+    let mut out: String = text.to_string();
+    while !out.is_empty() && ui.gfx.measure(font, size, &format!("{out}…")) > w {
+        out.pop();
+    }
+    format!("{}…", out.trim_end())
+}
 
 impl ShowPage {
     /// `id`: the series or film; `card`: what it was opened from (an episode opens its series at itself).
@@ -132,7 +196,19 @@ impl ShowPage {
     }
 
     fn actions(&self) -> Vec<Action> {
-        vec![Action::Play, Action::Favourite, Action::Watched, Action::Similar]
+        let mut out = vec![Action::Play, Action::Favourite, Action::Watched, Action::Similar];
+        if let Some(show) = &self.show {
+            if !show.people.is_empty() {
+                out.push(Action::Cast);
+            }
+            if !show.extras.is_empty() {
+                out.push(Action::Extras);
+            }
+            if show.collection.is_some() {
+                out.push(Action::Collection);
+            }
+        }
+        out
     }
 
     /// The season shown's id.
@@ -185,9 +261,38 @@ impl ShowPage {
     }
 
     fn open_similar(&mut self, worker: &super::worker::Worker) {
-        let key = super::worker::next_key();
-        worker.send(Command::Grid { key, query: Query::Similar(self.id.clone()), start: 0, count: 24 });
-        self.extra = Some(Extra { cards: None, focus: 0, scroll: 0.0, key });
+        self.open_shelf(Shelf::Similar, worker);
+    }
+
+    /// Puts a shelf in place of the episodes: cast and extras came with the page, the others are asked for.
+    fn open_shelf(&mut self, shelf: Shelf, worker: &super::worker::Worker) {
+        let show = self.show.as_ref();
+        let (cards, key) = match shelf {
+            Shelf::Cast => (show.map(|s| s.people.clone()), 0),
+            Shelf::Extras => (show.map(|s| s.extras.clone()), 0),
+            Shelf::Similar | Shelf::Collection => {
+                let key = super::worker::next_key();
+                let query = match (shelf, show.and_then(|s| s.collection.as_ref())) {
+                    (Shelf::Collection, Some(set)) => {
+                        Query::Browse(kipper_jf::api::Browse { parent: Some(set.id.clone()), ..Default::default() })
+                    }
+                    _ => Query::Similar(self.id.clone()),
+                };
+                worker.send(Command::Grid { key, query, start: 0, count: 60 });
+                (None, key)
+            }
+        };
+        self.extra = Some(Extra { shelf, cards, focus: 0, scroll: 0.0, key });
+    }
+
+    /// The shelf's heading.
+    fn shelf_title(&self, shelf: Shelf) -> String {
+        match shelf {
+            Shelf::Similar => t("More like this").into(),
+            Shelf::Cast => t("Cast & crew").into(),
+            Shelf::Extras => t("Extras").into(),
+            Shelf::Collection => self.show.as_ref().and_then(|s| s.collection.as_ref()).map(|c| c.title.clone()).unwrap_or_default(),
+        }
     }
 
     /// "Continue S2 · E5", "Watch S1 · E1", or for a film "Watch" / "Continue".
@@ -258,11 +363,18 @@ impl ShowPage {
                         env.state.watched += 1;
                     }
                 }
-                Action::Similar => {
-                    if self.extra.is_some() {
-                        self.extra = None;
-                    } else {
-                        self.open_similar(env.worker);
+                action => {
+                    let shelf = action.shelf().unwrap_or(Shelf::Similar);
+                    match &self.extra {
+                        // pressed again: a series goes back to its episodes, a film to more like it
+                        Some(extra) if extra.shelf == shelf => {
+                            if self.is_series() {
+                                self.extra = None;
+                            } else if shelf != Shelf::Similar {
+                                self.open_shelf(Shelf::Similar, env.worker);
+                            }
+                        }
+                        _ => self.open_shelf(shelf, env.worker),
                     }
                 }
             },
@@ -589,7 +701,16 @@ impl ShowPage {
                     let (icon, selected) = match other {
                         Action::Favourite => (Icon::Heart, show.card.favourite),
                         Action::Watched => (if show.card.watched { Icon::CheckCircle } else { Icon::Check }, show.card.watched),
-                        _ => (Icon::Grid, self.extra.is_some() && self.is_series()),
+                        other => {
+                            let icon = match other {
+                                Action::Cast => Icon::User,
+                                Action::Extras => Icon::Film,
+                                Action::Collection => Icon::Rows,
+                                _ => Icon::Grid,
+                            };
+                            let open = self.extra.as_ref().is_some_and(|e| Some(e.shelf) == other.shelf());
+                            (icon, open && (self.is_series() || *other != Action::Similar))
+                        }
                     };
                     glass_circle(ui, x + 32.0, y + 32.0, icon, Look::new(look.focused, selected));
                     ui.hit(Rect::new(x, y, 64.0, 64.0), Spot::new(ACTION_AREA, 0, index));
@@ -612,8 +733,12 @@ impl ShowPage {
     fn draw_shelf(&mut self, ui: &mut Ui, focused: bool) {
         let head_y = SHELF_TOP;
         let cards_y = head_y + 48.0 + 6.0 + 24.0;
+        let title = self.extra.as_ref().map(|e| self.shelf_title(e.shelf));
         if let Some(extra) = self.extra.as_mut() {
-            ui.gfx.text(Font::SemiBold, 28.0, PAD, head_y + 6.0, t("More like this"), Color(0.96, 0.96, 0.97, 0.92), None);
+            let title = title.unwrap_or_default();
+            ui.gfx.text(Font::SemiBold, 28.0, PAD, head_y + 6.0, &title, Color(0.96, 0.96, 0.97, 0.92), None);
+            let people = extra.shelf == Shelf::Cast;
+            let step = if people { PERSON_STEP } else { CARD_STEP };
             match &extra.cards {
                 None => {
                     for slot in 0..4 {
@@ -624,19 +749,26 @@ impl ShowPage {
                     ui.text_centered(Font::SemiBold, 28.0, 960.0, cards_y + 80.0, t("Nothing here yet"), DIM);
                 }
                 Some(cards) => {
-                    extra.scroll = row_scroll(extra.scroll, extra.focus, 3, CARD_STEP, ui.dt);
+                    let (shown, lead) = if people { (8, 6) } else { (4, 3) };
+                    extra.scroll = row_scroll(extra.scroll, extra.focus, lead, step, ui.dt);
                     for (index, card) in cards.iter().enumerate() {
-                        let x = PAD + index as f32 * CARD_STEP - extra.scroll;
-                        if x < -CARD_STEP || x > 1920.0 {
+                        let x = PAD + index as f32 * step - extra.scroll;
+                        if x < -step || x > 1920.0 {
                             continue;
                         }
                         let focus = focused && self.zone == Zone::Extra && index == extra.focus;
-                        ui.hit(Rect::new(x, cards_y, CARD_W, CARD_H + 84.0), Spot::new(EXTRA_AREA, 0, index));
-                        ui.card(card, Rect::new(x, cards_y, CARD_W, CARD_H), focus, 1.0);
+                        if people {
+                            ui.hit(Rect::new(x, cards_y, PERSON_D, PERSON_D + 84.0), Spot::new(EXTRA_AREA, 0, index));
+                            draw_person(ui, card, x, cards_y, focus);
+                        } else {
+                            ui.hit(Rect::new(x, cards_y, CARD_W, CARD_H + 84.0), Spot::new(EXTRA_AREA, 0, index));
+                            ui.card(card, Rect::new(x, cards_y, CARD_W, CARD_H), focus, 1.0);
+                        }
                     }
-                    let (left, right) = row_arrow_spots(cards.len(), extra.scroll, CARD_STEP, 4, 3);
+                    let (left, right) = row_arrow_spots(cards.len(), extra.scroll, step, shown, lead);
                     let spot = |index| Spot::new(EXTRA_AREA, 0, index);
-                    ui.row_arrows(cards_y + CARD_H / 2.0, left.map(spot), right.map(spot));
+                    let mid = if people { PERSON_D / 2.0 } else { CARD_H / 2.0 };
+                    ui.row_arrows(cards_y + mid, left.map(spot), right.map(spot));
                 }
             }
             return;

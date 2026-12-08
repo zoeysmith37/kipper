@@ -80,6 +80,7 @@ pub fn card_subtitle(card: &Card) -> String {
         Kind::BoxSet => card.episode_count.map(|n| tr!("{} items", n)).unwrap_or_else(|| t("Collection").into()),
         Kind::Playlist => card.episode_count.map(|n| tr!("{} items", n)).unwrap_or_else(|| t("Playlist").into()),
         Kind::Library => t("Library").into(),
+        Kind::Person => card.description.clone(),
         Kind::Season => String::new(),
     }
 }
@@ -107,6 +108,7 @@ pub fn eyebrow(kind: Kind) -> &'static str {
         Kind::BoxSet => t("COLLECTION"),
         Kind::Playlist => t("PLAYLIST"),
         Kind::Library => t("LIBRARY"),
+        Kind::Person => t("PERSON"),
         Kind::Episode => t("EPISODE"),
         Kind::Series | Kind::Season => t("SERIES"),
     }

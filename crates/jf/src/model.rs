@@ -49,6 +49,8 @@ pub enum Kind {
     Library,
     /// anything else that plays (home videos, music videos)
     Video,
+    /// someone in the cast or crew
+    Person,
 }
 
 impl Kind {
@@ -248,6 +250,37 @@ impl Card {
     }
 
     /// Cards for every item the screens show, in order.
+    /// Cast and crew: the actors first (as Jellyfin lists them), then the director and writers; the role (the
+    /// character, or the job) goes in the description.
+    pub fn from_people(people: &[crate::dto::Person], base: &str) -> Vec<Card> {
+        let rank = |p: &crate::dto::Person| match p.kind.as_deref() {
+            Some("Actor") => 0,
+            Some("GuestStar") => 1,
+            Some("Director") => 2,
+            Some("Writer") => 3,
+            _ => 4,
+        };
+        let mut sorted: Vec<&crate::dto::Person> = people.iter().filter(|p| !p.id.is_empty()).collect();
+        sorted.sort_by_key(|p| rank(p));
+        sorted
+            .into_iter()
+            .take(40)
+            .map(|p| Card {
+                id: p.id.clone(),
+                kind: Kind::Person,
+                title: p.name.clone(),
+                description: p
+                    .role
+                    .clone()
+                    .filter(|r| !r.is_empty())
+                    .or_else(|| p.kind.clone().filter(|k| k != "Actor"))
+                    .unwrap_or_default(),
+                poster: p.primary_image_tag.as_deref().map(|tag| crate::client::image_url(base, &p.id, "Primary", tag, 300)),
+                ..Default::default()
+            })
+            .collect()
+    }
+
     pub fn from_items(items: &[Item], base: &str) -> Vec<Card> {
         items.iter().filter_map(|item| Card::from_item(item, base)).collect()
     }
@@ -269,6 +302,12 @@ pub struct Show {
     pub seasons: Vec<Season>,
     /// the episode to watch next (with its progress)
     pub up_next: Option<Card>,
+    /// cast and crew
+    pub people: Vec<Card>,
+    /// behind the scenes, trailers
+    pub extras: Vec<Card>,
+    /// the collection it's in
+    pub collection: Option<Card>,
 }
 
 /// A track on an album page.

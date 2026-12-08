@@ -67,6 +67,8 @@ pub struct Browse {
     pub search: Option<String>,
     /// an artist's albums
     pub artist: Option<String>,
+    /// what someone was in
+    pub person: Option<String>,
     /// one genre
     pub genre: Option<String>,
     /// names from this letter on
@@ -94,6 +96,7 @@ impl Browse {
             filters: Some(filters.join(",")).filter(|f| !f.is_empty()),
             search_term: self.search.clone().filter(|s| !s.trim().is_empty()),
             artist_ids: self.artist.clone(),
+            person_ids: self.person.clone(),
             genres: self.genre.clone(),
             name_from: self.name_from.clone(),
             start_index: start,
@@ -179,8 +182,11 @@ impl Backend {
         let Backend::Server(client) = self else { return demo::show(id) };
         let item = client.item(id).await?;
         let card = Card::from_item(&item, &client.base).ok_or_else(|| anyhow::anyhow!("{} can't be shown", item.kind))?;
+        let people = Card::from_people(&item.people, &client.base);
+        let (extras, collection) = tokio::join!(client.extras(id), self.collection_of(client, id));
+        let extras = Card::from_items(&extras.unwrap_or_default(), &client.base);
         if card.kind != Kind::Series {
-            return Ok(Show { card, seasons: Vec::new(), up_next: None });
+            return Ok(Show { card, seasons: Vec::new(), up_next: None, people, extras, collection });
         }
         let (seasons, next) = tokio::join!(client.seasons(id), client.next_up_in(id));
         let seasons = seasons?
@@ -193,7 +199,46 @@ impl Backend {
             })
             .collect();
         let up_next = next.ok().flatten().and_then(|item| Card::from_item(&item, &client.base));
-        Ok(Show { card, seasons, up_next })
+        Ok(Show { card, seasons, up_next, people, extras, collection })
+    }
+
+    /// The collection (box set) a title is in, if any. Jellyfin can't be asked that directly, so the server's
+    /// collections are listed once a session and remembered.
+    async fn collection_of(&self, client: &Client, id: &str) -> Option<Card> {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        static MEMBERS: Mutex<Option<(String, HashMap<String, Card>)>> = Mutex::new(None);
+        let held = MEMBERS.lock().ok()?.as_ref().filter(|(base, _)| *base == client.base).map(|(_, map)| map.get(id).cloned());
+        if let Some(found) = held {
+            return found;
+        }
+        let sets = client
+            .items(&ItemQuery { include_item_types: Some("BoxSet".into()), recursive: true, limit: Some(200), ..Default::default() })
+            .await
+            .ok()?;
+        // side by side: a server can have a good few collections
+        let handles: Vec<_> = sets
+            .items
+            .iter()
+            .map(|set| {
+                let (client, query) = (client.clone(), ItemQuery { parent_id: Some(set.id.clone()), limit: Some(500), ..Default::default() });
+                tokio::spawn(async move { client.items(&query).await })
+            })
+            .collect();
+        let mut lists = Vec::new();
+        for handle in handles {
+            lists.push(handle.await.map_err(anyhow::Error::from).and_then(|r| r));
+        }
+        let mut map = HashMap::new();
+        for (set, list) in sets.items.iter().zip(lists) {
+            let (Some(card), Ok(list)) = (Card::from_item(set, &client.base), list) else { continue };
+            for member in list.items {
+                map.entry(member.id).or_insert_with(|| card.clone());
+            }
+        }
+        let found = map.get(id).cloned();
+        *MEMBERS.lock().ok()? = Some((client.base.clone(), map));
+        found
     }
 
     pub async fn episodes(&self, series_id: &str, season_id: &str) -> Result<Vec<Card>> {

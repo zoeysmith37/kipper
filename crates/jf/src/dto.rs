@@ -72,6 +72,20 @@ pub struct NameId {
     pub id: String,
 }
 
+/// Someone in the cast or crew.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Person {
+    pub name: String,
+    pub id: String,
+    /// the character played, or the job ("Director")
+    pub role: Option<String>,
+    /// "Actor", "Director", "Writer", "Producer", "GuestStar"…
+    #[serde(rename = "Type")]
+    pub kind: Option<String>,
+    pub primary_image_tag: Option<String>,
+}
+
 /// Jellyfin's `BaseItemDto`, cut down to what the screens draw.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -129,6 +143,8 @@ pub struct Item {
     pub parent_thumb_image_tag: Option<String>,
     pub series_primary_image_tag: Option<String>,
     pub album_primary_image_tag: Option<String>,
+    /// cast and crew (only when asked for)
+    pub people: Vec<Person>,
 }
 
 impl Item {

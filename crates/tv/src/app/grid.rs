@@ -417,11 +417,13 @@ impl GridPage {
             (Kind::Library, Some("playlists")) => ("Playlist", false, Shape::Square),
             (Kind::Playlist, _) => ("", false, Shape::Square),
             (Kind::Artist, _) => ("MusicAlbum", true, Shape::Square),
+            (Kind::Person, _) => ("Movie,Series", true, Shape::Poster),
             _ => ("", false, Shape::Poster),
         };
         let browse = Browse {
             types: types.into(),
-            parent: (card.kind != Kind::Artist).then(|| card.id.clone()),
+            parent: (!matches!(card.kind, Kind::Artist | Kind::Person)).then(|| card.id.clone()),
+            person: (card.kind == Kind::Person).then(|| card.id.clone()),
             artist: (card.kind == Kind::Artist).then(|| card.id.clone()),
             recursive,
             ..Default::default()

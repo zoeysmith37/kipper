@@ -60,6 +60,8 @@ pub struct ItemQuery {
     pub search_term: Option<String>,
     pub genres: Option<String>,
     pub artist_ids: Option<String>,
+    /// what someone was in
+    pub person_ids: Option<String>,
     /// names from this letter on ("Jump A–Z")
     pub name_from: Option<String>,
     pub start_index: usize,
@@ -90,6 +92,7 @@ impl ItemQuery {
         add("searchTerm", &self.search_term);
         add("genres", &self.genres);
         add("artistIds", &self.artist_ids);
+        add("personIds", &self.person_ids);
         add("nameStartsWithOrGreater", &self.name_from);
         if self.sort_by.is_some() {
             out.push(("sortOrder", if self.descending { "Descending" } else { "Ascending" }.to_string()));
@@ -311,8 +314,19 @@ impl Client {
     }
 
     pub async fn item(&self, id: &str) -> Result<Item> {
-        let params = [("userId", self.user_id()?.to_string()), ("fields", format!("{LIST_FIELDS},Status,Trickplay"))];
+        let params = [("userId", self.user_id()?.to_string()), ("fields", format!("{LIST_FIELDS},Status,Trickplay,People"))];
         self.get(&format!("/Items/{id}"), &params).await
+    }
+
+    /// Behind the scenes, interviews and the like, then trailers.
+    pub async fn extras(&self, id: &str) -> Result<Vec<Item>> {
+        let params = [("userId", self.user_id()?.to_string())];
+        let (features_path, trailers_path) = (format!("/Items/{id}/SpecialFeatures"), format!("/Items/{id}/LocalTrailers"));
+        let (features, trailers) =
+            tokio::join!(self.get::<Vec<Item>>(&features_path, &params), self.get::<Vec<Item>>(&trailers_path, &params));
+        let mut out = features.unwrap_or_default();
+        out.extend(trailers.unwrap_or_default());
+        Ok(out)
     }
 
     pub async fn seasons(&self, series_id: &str) -> Result<Vec<Item>> {
