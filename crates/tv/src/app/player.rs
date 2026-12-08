@@ -393,6 +393,7 @@ impl PlayerPage {
     /// Starts the stream again at `at`, as the server sends it now (another audio track, quality, or server-side
     /// after the TV refused a seek). The video window stays for the new one.
     fn restart(&mut self, at: Duration, worker: &super::worker::Worker) {
+        eprintln!("player: restart at {:.1} s (server-side {}, audio {:?}, quality {})", at.as_secs_f64(), self.server_side, self.audio, QUALITIES[self.quality].0);
         if self.engine.take().is_some() || self.started {
             self.report(worker, Phase::Stopped);
         }
@@ -409,6 +410,7 @@ impl PlayerPage {
     /// Goes to `to`: a seek, or for a stream the server makes as it goes, that stream started again there.
     fn seek_to(&mut self, to: Duration, worker: &super::worker::Worker) {
         let to = Duration::from_secs_f64(to.as_secs_f64().clamp(0.0, (self.duration() - 1.0).max(0.0)));
+        eprintln!("player: seek to {:.1} s ({})", to.as_secs_f64(), if self.transcoded() { "restarting the server's stream there" } else { "in the file" });
         if self.transcoded() {
             self.restart(to, worker);
         } else if let Some(engine) = &self.engine {
@@ -460,6 +462,7 @@ impl PlayerPage {
         };
         let (url, video, offset) = (stream.url.clone(), stream.video, stream.offset_secs);
         let title = self.title();
+        eprintln!("player: opening from {:.1} s ({}; window {:?})", from.as_secs_f64(), if self.transcoded() { "the server's stream" } else { "the file" }, window);
         match Engine::open(&url, &title, from, video, window.as_deref(), &subs, self.fullscreen) {
             Ok(engine) => {
                 self.engine = Some(engine);
@@ -468,7 +471,10 @@ impl PlayerPage {
                     self.seek_retry = Some((Instant::now(), from));
                 }
             }
-            Err(error) => self.error = Some(Text::Plain(error)),
+            Err(error) => {
+                eprintln!("player: couldn't open: {error}");
+                self.error = Some(Text::Plain(error));
+            }
         }
         self.last.position = from + Duration::from_secs_f64(offset);
     }
@@ -785,6 +791,10 @@ impl Page for PlayerPage {
         match event {
             Event::Stream { key, stream } if *key == self.key => match stream {
                 Ok(stream) => {
+                    eprintln!(
+                        "player: stream for {}: {:?}, {} s long, resume at {:.0} s, starts {:.1} s in, wanted from {:?}, server-side {}",
+                        stream.item_id, stream.method, stream.duration_secs as u32, stream.resume_secs, stream.offset_secs, self.start_at, self.server_side
+                    );
                     // a transcode starts where it's wanted rather than seeking there: ask again from that time
                     let wanted = self.start_at.map(|d| d.as_secs_f64()).unwrap_or(if stream.resume_secs < stream.duration_secs * 0.95 { stream.resume_secs } else { 0.0 });
                     if stream.method == PlayMethod::Transcode && stream.offset_secs == 0.0 && wanted > 1.0 {
@@ -814,7 +824,10 @@ impl Page for PlayerPage {
                     self.start_engine();
                     self.report(env.worker, Phase::Start);
                 }
-                Err(message) => self.error = Some(message.clone()),
+                Err(message) => {
+                    eprintln!("player: no stream: {message}");
+                    self.error = Some(message.clone());
+                }
             },
             Event::Subtitle { key, track, raw, fonts } if *key == self.key => {
                 self.cues = track.clone();
@@ -969,6 +982,9 @@ impl Page for PlayerPage {
         if let Some(engine) = self.engine.as_mut() {
             let mut status = engine.status();
             status.position += Duration::from_secs_f64(self.stream.as_ref().map_or(0.0, |s| s.offset_secs));
+            if status.state != self.last.state {
+                eprintln!("player: {:?} → {:?} at {:.1} s", self.last.state, status.state, status.position.as_secs_f64());
+            }
             if let PlayState::Failed(message) = &status.state {
                 let message = message.clone();
                 match self.fallback_from(status.position) {
@@ -980,7 +996,10 @@ impl Page for PlayerPage {
                         self.restart(at, ui.worker);
                         return;
                     }
-                    None => self.error = Some(Text::Plain(message)),
+                    None => {
+                        eprintln!("player: giving up ({message}): server-side {}, transcoded {}", self.server_side, self.transcoded());
+                        self.error = Some(Text::Plain(message));
+                    }
                 }
             }
             if self.seek_retry.is_some_and(|(at, _)| at.elapsed() >= SEEK_PROBATION) {

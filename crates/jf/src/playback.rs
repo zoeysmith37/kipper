@@ -207,6 +207,8 @@ pub struct Stream {
 struct Info {
     media_sources: Vec<Source>,
     play_session_id: Option<String>,
+    /// why the server can't play it at all ("NotAllowed", "NoCompatibleStream"…)
+    error_code: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -250,6 +252,24 @@ struct MediaStream {
     is_forced: bool,
     delivery_url: Option<String>,
     is_text_subtitle_stream: bool,
+    profile: Option<String>,
+    bit_depth: Option<u32>,
+    width: Option<u32>,
+    height: Option<u32>,
+    channels: Option<u32>,
+}
+
+/// A URL fit for a log: the token in it hidden.
+pub fn redact(url: &str) -> String {
+    let Some((path, query)) = url.split_once('?') else { return url.to_string() };
+    let query: Vec<String> = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((key, _)) if key.eq_ignore_ascii_case("api_key") || key.eq_ignore_ascii_case("apikey") => format!("{key}=…"),
+            _ => pair.to_string(),
+        })
+        .collect();
+    format!("{path}?{}", query.join("&"))
 }
 
 const TICKS: f64 = 10_000_000.0;
@@ -345,7 +365,49 @@ impl Client {
             async { self.send::<Info>(request).await.unwrap_or_default() },
             self.item(item_id)
         );
+        if let Some(code) = &info.error_code {
+            eprintln!("playback: {item_id}: the server says {code}");
+        }
         let source = info.media_sources.into_iter().next().context("the server has no media for this")?;
+        // what the server knows of the file, and what it decided: the first thing to read when something won't play
+        let tracks: Vec<String> = source
+            .media_streams
+            .iter()
+            .filter(|s| s.kind == "Video" || s.kind == "Audio")
+            .map(|s| {
+                let mut line = format!("{} #{} {}", s.kind.to_lowercase(), s.index, s.codec.as_deref().unwrap_or("?"));
+                if let Some(profile) = &s.profile {
+                    line.push_str(&format!(" {profile}"));
+                }
+                if let (Some(w), Some(h)) = (s.width, s.height) {
+                    line.push_str(&format!(" {w}x{h}"));
+                }
+                if let Some(bits) = s.bit_depth {
+                    line.push_str(&format!(" {bits}-bit"));
+                }
+                if let Some(ch) = s.channels {
+                    line.push_str(&format!(" {ch}ch"));
+                }
+                if s.is_default {
+                    line.push_str(" (default)");
+                }
+                line
+            })
+            .collect();
+        eprintln!(
+            "playback: {item_id}: {} · direct play {} · direct stream {} · asked: start {:.1}s, server-side {server_side}, audio {:?}, cap {:?} · {}",
+            source.container.as_deref().unwrap_or("?"),
+            source.supports_direct_play,
+            source.supports_direct_stream,
+            start.unwrap_or(0.0),
+            audio_index,
+            max_bitrate,
+            tracks.join(", ")
+        );
+        if let Some(url) = &source.transcoding_url {
+            let reasons = url.split(['?', '&']).find_map(|p| p.strip_prefix("TranscodeReasons=")).unwrap_or("none given");
+            eprintln!("playback: {item_id}: the server would transcode because {reasons}");
+        }
         let session = info.play_session_id.unwrap_or_default();
         let video = source.media_streams.iter().any(|s| s.kind == "Video");
         let (url, method) = if direct && (source.supports_direct_play || source.supports_direct_stream) {
@@ -370,6 +432,7 @@ impl Client {
             (url, PlayMethod::Transcode)
         };
         let offset_secs = if method == PlayMethod::Transcode { start_ticks as f64 / TICKS } else { 0.0 };
+        eprintln!("playback: {item_id}: playing by {method:?} from {:.1}s · {}", offset_secs, redact(&url));
         let subtitles: Vec<SubtitleTrack> = source
             .media_streams
             .iter()
@@ -641,6 +704,12 @@ mod tests {
         let found: Vec<(String, f64, f64)> = chapter_segments(&chapters, 1320.0).into_iter().map(|s| (s.kind, s.start_secs, s.end_secs)).collect();
         assert_eq!(found, vec![("Intro".into(), 90.0, 180.0), ("Outro".into(), 1200.0, 1290.0), ("Preview".into(), 1290.0, 1320.0)]);
         assert!(chapter_segments(&[ch(0, "Chapter 1"), ch(300, "Chapter 2")], 600.0).is_empty(), "plain chapters skip nothing");
+    }
+
+    #[test]
+    fn a_logged_url_hides_the_token() {
+        assert_eq!(redact("http://nas/videos/x/master.m3u8?MediaSourceId=x&ApiKey=secret&a=1"), "http://nas/videos/x/master.m3u8?MediaSourceId=x&ApiKey=…&a=1");
+        assert_eq!(redact("http://nas/Videos/x/stream.mkv?static=true&api_key=secret"), "http://nas/Videos/x/stream.mkv?static=true&api_key=…");
     }
 }
 

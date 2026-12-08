@@ -239,6 +239,8 @@ enum Row {
     /// a home row, by its place in the order chosen
     HomeRow(u8),
     UiLanguage,
+    /// where the log goes, to send when something goes wrong
+    LogFile,
     /// who's signed in, and where
     Account,
     SignOut,
@@ -255,6 +257,7 @@ impl Row {
             Row::SubtitleTiming => t("Subtitle timing"),
             Row::ControlsSize => t("Controls size"),
             Row::DebugLog => t("Detailed log"),
+            Row::LogFile => t("Log file"),
             Row::FirstRow => t("First row"),
             Row::Interface => t("Interface"),
             Row::Clock => t("Clock"),
@@ -285,6 +288,7 @@ impl Row {
             Row::SubtitleTiming => Icon::Clock,
             Row::ControlsSize => Icon::TextSize,
             Row::DebugLog => Icon::Info,
+            Row::LogFile => Icon::Edit,
             Row::FirstRow => Icon::Rows,
             Row::Interface => Icon::Sparkles,
             Row::Clock => Icon::Clock,
@@ -375,7 +379,7 @@ fn sections() -> Vec<(&'static str, Vec<Row>)> {
         (t("TOP BAR"), vec![Tab::Movies, Tab::Series, Tab::Music, Tab::Favourites].into_iter().map(Row::TabShown).collect()),
         (t("PIN LIBRARIES TO THE TOP BAR"), (0..LIBRARIES.lock().map_or(0, |l| l.len().min(24)) as u8).map(Row::Pinned).collect()),
         (t("LANGUAGE"), vec![Row::UiLanguage]),
-        (t("ADVANCED"), vec![Row::DebugLog]),
+        (t("ADVANCED"), vec![Row::DebugLog, Row::LogFile]),
         (t("ACCOUNT"), vec![Row::Account, Row::RefreshLibraries, Row::SignOut]),
     ];
     all.into_iter().filter(|(_, rows)| !rows.is_empty()).collect()
@@ -415,7 +419,7 @@ fn options(row: Row, _state: &State) -> Vec<(String, String)> {
         Row::UiLanguage => std::iter::once(("auto".to_string(), tr!("TV language ({})", i18n::tv_lang().endonym())))
             .chain(Lang::ALL.iter().map(|lang| (lang.code().to_string(), lang.endonym().to_string())))
             .collect(),
-        Row::Account | Row::SignOut | Row::RefreshLibraries => Vec::new(),
+        Row::Account | Row::SignOut | Row::RefreshLibraries | Row::LogFile => Vec::new(),
     }
 }
 
@@ -450,6 +454,13 @@ fn value(row: Row, state: &State) -> Option<String> {
         Row::UiLanguage => Lang::from_code(&s.ui_language).map_or("auto", Lang::code).into(),
         Row::HomeRow(i) => if s.row_hidden(super::home::row_keys().get(i as usize)?) { "hide" } else { "show" }.into(),
         Row::Account => state.account.as_ref().map(|a| tr!("{} on {}", a.user_name, a.server_name))?,
+        Row::LogFile => {
+            if cfg!(webos) {
+                crate::platform::data_dir().join("kipper.log").display().to_string()
+            } else {
+                t("Printed in the terminal").to_string()
+            }
+        }
         Row::SignOut => return None,
     })
 }
@@ -559,7 +570,7 @@ impl SettingsPage {
                 s.ui_language = chosen.into();
                 i18n::apply(chosen);
             }
-            Row::Account | Row::SignOut => return Nav::Stay,
+            Row::Account | Row::SignOut | Row::LogFile => return Nav::Stay,
         }
         Nav::SettingsChanged
     }

@@ -204,6 +204,21 @@ pub fn payload(url: &str, app_id: &str, window: Option<&str>, from: Duration) ->
     serde_json::json!({"uri": url, "type": "media", "payload": media_option}).to_string()
 }
 
+/// The load for the log: the token in its URL hidden.
+fn redact(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.to_ascii_lowercase().find("apikey=").or_else(|| rest.to_ascii_lowercase().find("api_key=")) {
+        let key_end = at + rest[at..].find('=').map_or(0, |i| i + 1);
+        out.push_str(&rest[..key_end]);
+        out.push('…');
+        let value_end = rest[key_end..].find(|c: char| c == '&' || c == '"').map_or(rest.len(), |i| key_end + i);
+        rest = &rest[value_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A playlist rather than a file: the server's HLS (a transcode, or a stream it remuxes).
 fn is_hls(url: &str) -> bool {
     url.split('?').next().is_some_and(|path| path.to_ascii_lowercase().ends_with(".m3u8"))
@@ -328,7 +343,7 @@ fn run(load: &str, controls: Receiver<Control>, status: &Mutex<Status>, from: Du
             Bus::register(None)?
         }
     };
-    crate::debug_log!("player: load {load}");
+    eprintln!("player: load {}", redact(load));
     bus.call("load", load, &replies)?;
     let mut media: Option<String> = None;
     let mut started = false;
@@ -348,6 +363,7 @@ fn run(load: &str, controls: Receiver<Control>, status: &Mutex<Status>, from: Du
                         Control::Seek(to) => ("seek", serde_json::json!({"mediaId": id, "position": to.as_millis() as u64})),
                         Control::Stop => unreachable!(),
                     };
+                    eprintln!("player: → {method} {body}");
                     if let Err(error) = bus.call(method, &body.to_string(), &replies) {
                         eprintln!("player: {error:#}");
                     }
@@ -368,7 +384,12 @@ fn run(load: &str, controls: Receiver<Control>, status: &Mutex<Status>, from: Du
         bus.pump();
         // what the service said
         while let Ok(text) = inbox.try_recv() {
-            crate::debug_log!("player: ← {text}");
+            // everything the service says, but the once-a-second position only in the detailed log
+            if text.contains("currentTime") && !text.contains("error") {
+                crate::debug_log!("player: ← {text}");
+            } else {
+                eprintln!("player: ← {text}");
+            }
             let message = parse(&text);
             if media.is_none() {
                 if let Some(error) = &message.error {
@@ -504,4 +525,13 @@ mod tests {
         let gave_up = std::thread::spawn(|| take_pipeline(Duration::from_millis(50)).is_none()).join().unwrap();
         assert!(gave_up);
     }
+
+    #[test]
+    fn the_logged_load_hides_the_token() {
+        let load = payload("http://nas/videos/x/master.m3u8?MediaSourceId=x&ApiKey=secret&a=1", "app", Some("_w"), Duration::ZERO);
+        let logged = redact(&load);
+        assert!(!logged.contains("secret"), "{logged}");
+        assert!(logged.contains("ApiKey=…&a=1"));
+    }
 }
+

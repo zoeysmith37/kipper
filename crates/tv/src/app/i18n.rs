@@ -500,6 +500,8 @@ static ENTRIES: &[[&str; 6]] = &[
     ["ORIGINAL TITLE", "TÍTULO ORIGINAL", "TÍTULO ORIGINAL", "TITRE ORIGINAL", "ORIGINALTITEL", "TITOLO ORIGINALE"],
     ["CAST & CREW", "REPARTO Y EQUIPO", "ELENCO E EQUIPE", "DISTRIBUTION", "BESETZUNG & CREW", "CAST E TROUPE"],
     ["No synopsis for this one.", "Sin sinopsis.", "Sem sinopse.", "Pas de synopsis.", "Keine Handlung hinterlegt.", "Nessuna trama."],
+    ["Log file", "Archivo de registro", "Arquivo de log", "Fichier journal", "Protokolldatei", "File di log"],
+    ["Printed in the terminal", "Se muestra en el terminal", "Mostrado no terminal", "Affiché dans le terminal", "Im Terminal ausgegeben", "Mostrato nel terminale"],
     ["PERSON", "PERSONA", "PESSOA", "PERSONNE", "PERSON", "PERSONA"],
     ["Cast & crew", "Reparto y equipo", "Elenco e equipe", "Distribution", "Besetzung & Crew", "Cast e troupe"],
     ["Extras", "Extras", "Extras", "Bonus", "Extras", "Extra"],
