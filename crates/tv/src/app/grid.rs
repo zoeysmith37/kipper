@@ -31,7 +31,7 @@ pub const SIDE_W: f32 = 340.0;
 const GRID_X: f32 = PAD + SIDE_W + 36.0;
 /// The A–Z rail, right of the grid.
 const RAIL_W: f32 = 44.0;
-const GRID_RIGHT: f32 = 1920.0 - PAD - RAIL_W - 16.0;
+const GRID_RIGHT: f32 = 1920.0 - PAD - RAIL_W - 44.0;
 const ART_W: f32 = (GRID_RIGHT - GRID_X - (COLS as f32 - 1.0) * GAP) / COLS as f32;
 /// The pointer's area for a letter of the rail.
 const RAIL_AREA: u8 = 14;
@@ -286,8 +286,6 @@ impl CardGrid {
             }
         }
         ui.gfx.clip(None);
-        ui.gfx.gradient(Rect::new(GRID_X - 24.0, top, GRID_RIGHT - GRID_X + 48.0, 24.0), BG, BG.alpha(0.0), true);
-        ui.gfx.gradient(Rect::new(GRID_X - 24.0, bottom - 32.0, GRID_RIGHT - GRID_X + 48.0, 32.0), BG.alpha(0.0), BG, true);
     }
 }
 

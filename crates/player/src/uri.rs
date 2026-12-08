@@ -178,8 +178,13 @@ pub struct UriPlayer {
     status: Arc<Mutex<Status>>,
 }
 
-/// The `load` payload for `url` into the window `window` (none for music).
-pub fn payload(url: &str, app_id: &str, window: Option<&str>) -> String {
+/// The `load` payload for `url` into the window `window` (none for music), starting at `from`.
+///
+/// The `payload` is webOS's mediaOption. A server-side stream is HLS (`master.m3u8`), which needs
+/// `mediaTransportType: "HLS"`: left to the default ("URI") the pipeline takes the playlist for a file and answers
+/// "Media Not Found (202)". A start part-way goes in as `transmission.playTime.start`, so the pipeline begins there
+/// rather than loading from the top and being asked to seek (which some files, AV1 MKVs among them, refuse).
+pub fn payload(url: &str, app_id: &str, window: Option<&str>, from: Duration) -> String {
     if let Ok(template) = std::env::var("KIPPER_URI_PAYLOAD") {
         return template.replace("$URI", url).replace("$APP", app_id).replace("$WINDOW", window.unwrap_or(""));
     }
@@ -189,13 +194,25 @@ pub fn payload(url: &str, app_id: &str, window: Option<&str>) -> String {
         // music: nothing to show, and no window to ask for
         None => option["windowType"] = "NoWindow".into(),
     }
-    serde_json::json!({"uri": url, "type": "media", "payload": {"option": option}}).to_string()
+    if from > Duration::from_secs(1) {
+        option["transmission"] = serde_json::json!({ "playTime": { "start": from.as_millis() as u64 } });
+    }
+    let mut media_option = serde_json::json!({ "option": option });
+    if is_hls(url) {
+        media_option["mediaTransportType"] = "HLS".into();
+    }
+    serde_json::json!({"uri": url, "type": "media", "payload": media_option}).to_string()
+}
+
+/// A playlist rather than a file: the server's HLS (a transcode, or a stream it remuxes).
+fn is_hls(url: &str) -> bool {
+    url.split('?').next().is_some_and(|path| path.to_ascii_lowercase().ends_with(".m3u8"))
 }
 
 impl UriPlayer {
     pub fn start(url: &str, app_id: &str, window: Option<&str>, from: Duration) -> Result<UriPlayer> {
         api()?;
-        let load = payload(url, app_id, window);
+        let load = payload(url, app_id, window, from);
         let status = Arc::new(Mutex::new(Status { state: State::Loading, position: from }));
         let (control, controls) = channel();
         let thread_status = status.clone();
@@ -315,6 +332,8 @@ fn run(load: &str, controls: Receiver<Control>, status: &Mutex<Status>, from: Du
     bus.call("load", load, &replies)?;
     let mut media: Option<String> = None;
     let mut started = false;
+    // a start part-way: checked against where it reports it is first
+    let mut start_check = from > Duration::from_secs(1);
     let asked = Instant::now();
     let set = |state: State| status.lock().unwrap().state = state;
     let result = 'main: loop {
@@ -382,10 +401,17 @@ fn run(load: &str, controls: Receiver<Control>, status: &Mutex<Status>, from: Du
             if message.load_completed && !started {
                 started = true;
                 let id = media.clone().unwrap_or_default();
-                if from > Duration::from_secs(1) {
-                    bus.call("seek", &serde_json::json!({"mediaId": id, "position": from.as_millis() as u64}).to_string(), &replies)?;
-                }
+                // the start went in with the load; a pipeline that ignored it is sent there once it reports
                 bus.call("play", &serde_json::json!({"mediaId": id}).to_string(), &replies)?;
+            }
+            if let (Some(ms), true) = (message.position_ms, start_check) {
+                start_check = false;
+                if (ms as u64) + 5_000 < from.as_millis() as u64 {
+                    eprintln!("player: started at {ms} ms, not {} ms: seeking there", from.as_millis());
+                    if let Some(id) = &media {
+                        bus.call("seek", &serde_json::json!({"mediaId": id, "position": from.as_millis() as u64}).to_string(), &replies)?;
+                    }
+                }
             }
             if let Some(ms) = message.position_ms {
                 let mut s = status.lock().unwrap();
@@ -427,13 +453,26 @@ mod tests {
 
     #[test]
     fn the_load_puts_the_uri_on_top_and_the_window_in_the_option() {
-        let p: serde_json::Value = serde_json::from_str(&payload("http://nas:8096/x", "org.kipper.tv", Some("_window_1"))).unwrap();
+        let p: serde_json::Value = serde_json::from_str(&payload("http://nas:8096/x", "org.kipper.tv", Some("_window_1"), Duration::ZERO)).unwrap();
         assert_eq!(p["uri"], "http://nas:8096/x");
         assert_eq!(p["type"], "media");
         assert_eq!(p["payload"]["option"]["windowId"], "_window_1");
         assert_eq!(p["payload"]["option"]["appId"], "org.kipper.tv");
-        let music: serde_json::Value = serde_json::from_str(&payload("http://nas:8096/a", "org.kipper.tv", None)).unwrap();
+        let music: serde_json::Value = serde_json::from_str(&payload("http://nas:8096/a", "org.kipper.tv", None, Duration::ZERO)).unwrap();
         assert_eq!(music["payload"]["option"]["windowType"], "NoWindow");
+        assert!(p["payload"].get("mediaTransportType").is_none(), "a file is the default, URI");
+        assert!(p["payload"]["option"].get("transmission").is_none(), "from the top: no start");
+    }
+
+    #[test]
+    fn a_server_stream_is_loaded_as_hls_and_a_resume_starts_where_it_left_off() {
+        let hls = "http://nas:8096/videos/abc/master.m3u8?MediaSourceId=abc&ApiKey=k";
+        let p: serde_json::Value = serde_json::from_str(&payload(hls, "org.kipper.tv", Some("_w"), Duration::ZERO)).unwrap();
+        assert_eq!(p["payload"]["mediaTransportType"], "HLS");
+        let resume: serde_json::Value =
+            serde_json::from_str(&payload("http://nas:8096/Videos/abc/stream.mkv?static=true", "org.kipper.tv", Some("_w"), Duration::from_secs(754))).unwrap();
+        assert_eq!(resume["payload"]["option"]["transmission"]["playTime"]["start"], 754_000);
+        assert!(resume["payload"].get("mediaTransportType").is_none());
     }
 
     #[test]

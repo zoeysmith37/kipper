@@ -409,12 +409,17 @@ impl Page for NowPlayingPage {
             (_, Key::Back) => return Nav::Back,
             (Zone::Controls, Key::Up) => return Nav::Bar,
             (Zone::Controls, Key::Left) => self.control = self.control.saturating_sub(1),
-            (Zone::Controls, Key::Right) => self.control = (self.control + 1).min(CONTROLS.len() - 1),
-            (Zone::Controls, Key::Down) if self.panel == Panel::Queue => {
+            (Zone::Controls, Key::Right) if self.control + 1 < CONTROLS.len() => self.control += 1,
+            // the list is to the right: Right from the last button goes into it
+            (Zone::Controls, Key::Right) if self.control == CONTROLS.len() - 1 && self.panel == Panel::Queue => {
                 self.zone = Zone::List;
                 self.row = (now.at + 1).min(now.queue.len() - 1);
             }
-            (Zone::Controls, Key::Down) if self.panel == Panel::Playlists && self.playlists.as_ref().is_some_and(|p| !p.is_empty()) => {
+            (Zone::Controls, Key::Right)
+                if self.control == CONTROLS.len() - 1
+                    && self.panel == Panel::Playlists
+                    && self.playlists.as_ref().is_some_and(|p| !p.is_empty()) =>
+            {
                 self.zone = Zone::List;
                 self.row = 0;
             }
@@ -443,10 +448,10 @@ impl Page for NowPlayingPage {
             }
             (Zone::List, Key::Down) => self.row = (self.row + 1).min(now.queue.len() - 1),
             (Zone::List, Key::Ok) => return Nav::Music(MusicAction::Jump(self.row)),
-            (Zone::List, Key::Left | Key::Right) => {
-                // seek the song from the list: a quick 15 s either way
-                let to = if key == Key::Left { now.position - 15.0 } else { now.position + 15.0 };
-                return Nav::Music(MusicAction::Seek(to.clamp(0.0, (now.duration - 1.0).max(0.0))));
+            // and Left comes back out to the buttons
+            (Zone::List, Key::Left) => {
+                self.zone = Zone::Controls;
+                self.control = CONTROLS.len() - 1;
             }
             _ => {}
         }
@@ -613,6 +618,7 @@ mod tests {
     use crate::app::player::fake;
     use crate::app::worker::Worker;
     use kipper_jf::model::Kind;
+    use crate::app::Env;
 
     fn song(id: &str) -> Card {
         Card { id: id.into(), kind: Kind::Song, title: id.into(), ..Default::default() }
@@ -703,4 +709,25 @@ mod tests {
         answer(&mut music, &worker, key, "a");
         assert_eq!(fake::take(), vec!["open http://x/a".to_string(), "pause".to_string()]);
     }
+
+    #[test]
+    fn the_queue_is_reached_with_right_from_the_last_button_and_left_comes_back() {
+        let (worker, _commands, _events) = Worker::detached();
+        let mut state = crate::app::testing::state();
+        let mut music = Music::default();
+        music.play(vec![song("a"), song("b"), song("c")], 0, &worker);
+        state.music = music.snapshot();
+        let mut env = Env { worker: &worker, state: &mut state };
+        let mut page = NowPlayingPage::new(Panel::Queue);
+        page.key(Key::Down, &mut env);
+        assert!(page.zone == Zone::Controls, "Down no longer jumps to a list off to the side");
+        for _ in 0..CONTROLS.len() {
+            page.key(Key::Right, &mut env);
+        }
+        assert!(page.zone == Zone::List, "Right past the last button goes into the queue");
+        assert_eq!(page.row, 1, "at the song after this one");
+        page.key(Key::Left, &mut env);
+        assert!(page.zone == Zone::Controls && page.control == CONTROLS.len() - 1);
+    }
 }
+
