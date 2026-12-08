@@ -118,7 +118,7 @@ impl Dropdown {
 /// The search field and its keyboard. The text counts as typed a moment after the last key.
 pub struct SearchField {
     pub keyboard: Option<Keyboard>,
-    text: String,
+    pub text: String,
     /// the text the screen last searched for
     pub applied: String,
     changed_at: Option<Instant>,
@@ -145,6 +145,10 @@ impl SearchField {
 
     pub fn key(&mut self, key: Key) -> FieldNav {
         let Some(keyboard) = self.keyboard.as_mut() else {
+            // the desktop has a real keyboard: typing goes straight in, and no keyboard opens on screen
+            if key == Key::Ok && !cfg!(webos) {
+                return FieldNav::Used;
+            }
             if key == Key::Ok {
                 self.keyboard = Some(Keyboard::with_text(&self.text));
                 return FieldNav::Used;
@@ -332,6 +336,10 @@ impl TextField {
 
     pub fn key(&mut self, key: Key) -> TextNav {
         let Some(keyboard) = self.keyboard.as_mut() else {
+            // the desktop: Enter is done with the field (typing went straight in)
+            if key == Key::Ok && !cfg!(webos) {
+                return TextNav::Done;
+            }
             if key == Key::Ok {
                 let mut keyboard = Keyboard::with_text(&self.text);
                 keyboard.done_label = "Done";

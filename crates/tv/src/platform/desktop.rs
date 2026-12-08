@@ -25,6 +25,29 @@ use winit::keyboard::{Key as WinitKey, NamedKey};
 use winit::window::{Window, WindowId};
 
 use super::{App, Input, Key};
+
+thread_local! {
+    /// The clipboard, opened on first use (kept: on X11 the copied text lives as long as it does).
+    static CLIPBOARD: std::cell::RefCell<Option<arboard::Clipboard>> = const { std::cell::RefCell::new(None) };
+}
+
+fn with_clipboard<T>(f: impl FnOnce(&mut arboard::Clipboard) -> Option<T>) -> Option<T> {
+    CLIPBOARD.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        if cell.is_none() {
+            *cell = arboard::Clipboard::new().ok();
+        }
+        cell.as_mut().and_then(f)
+    })
+}
+
+fn get_clipboard() -> Option<String> {
+    with_clipboard(|c| c.get_text().ok())
+}
+
+pub fn set_clipboard(text: &str) {
+    with_clipboard(|c| c.set_text(text.to_string()).ok());
+}
 use crate::gfx::{GlFlavor, Renderer};
 
 struct Running {
@@ -38,6 +61,8 @@ struct Simulator<A: App> {
     app: A,
     running: Option<Running>,
     input: Vec<Input>,
+    /// Ctrl held, for paste and copy
+    ctrl: bool,
     /// the trackpad's scroll not yet a whole notch
     wheel: f64,
     frame: u32,
@@ -59,7 +84,7 @@ pub fn run(app: impl App + 'static) -> Result<()> {
         .map(|keys| keys.split(',').map(|key| key.trim().to_lowercase()).filter(|key| !key.is_empty()).collect())
         .unwrap_or_default();
     let mut simulator =
-        Simulator { app, running: None, input: Vec::new(), wheel: 0.0, frame: 0, shot, script, next_key: 30, error: None };
+        Simulator { app, running: None, input: Vec::new(), wheel: 0.0, frame: 0, shot, script, next_key: 30, error: None, ctrl: false };
     event_loop.run_app(&mut simulator)?;
     match simulator.error {
         Some(error) => Err(error),
@@ -172,6 +197,20 @@ impl<A: App> ApplicationHandler for Simulator<A> {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::ModifiersChanged(modifiers) => self.ctrl = modifiers.state().control_key(),
+            // Ctrl+V pastes into the field as if typed; Ctrl+C copies the field's text
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed && self.ctrl && matches!(&event.logical_key, WinitKey::Character(c) if c.eq_ignore_ascii_case("v")) =>
+            {
+                if let Some(text) = get_clipboard() {
+                    self.input.extend(text.chars().filter(|c| !c.is_control()).map(Input::Text));
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed && self.ctrl && matches!(&event.logical_key, WinitKey::Character(c) if c.eq_ignore_ascii_case("c")) =>
+            {
+                self.input.push(Input::Copy);
+            }
             WindowEvent::RedrawRequested => self.redraw(event_loop),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Released => super::key_released(),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {

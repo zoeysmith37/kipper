@@ -139,6 +139,15 @@ impl SignIn {
     }
 
     /// A character from a real keyboard into the field with the focus. Returns whether it was taken.
+    /// The field being typed in, for Ctrl+C (never the password).
+    pub fn copy_text(&self) -> Option<String> {
+        match &self.step {
+            Step::Server { address, .. } => Some(address.text.clone()),
+            Step::Password { name, user: None, .. } => Some(name.text.clone()),
+            _ => None,
+        }
+    }
+
     pub fn text(&mut self, c: char) -> bool {
         match &mut self.step {
             Step::Server { address, focus, found, .. } => {

@@ -361,6 +361,18 @@ impl TopBar {
 }
 
 /// Kipper's mark and wordmark, where the top bar has them (`mid`: the bar's middle).
+/// The desktop's way out of a page for a mouse: a round arrow where the brand sits (Escape does the same).
+#[cfg(not(webos))]
+pub fn back_button(ui: &mut Ui) {
+    let mid = BAND_Y + BAND_H / 2.0;
+    // over the logo mark, the same size, so the wordmark stays put
+    let r = Rect::new(PAD - 4.0, mid - 26.0, 52.0, 52.0);
+    ui.hit_as(r, Spot::new(9, 0, 0), crate::app::pointer::Act::Press(crate::platform::Key::Back));
+    let over = ui.over(r);
+    ui.gfx.rect(r, r.h / 2.0, if over { Color(0.22, 0.22, 0.25, 1.0) } else { Color(0.10, 0.10, 0.12, 1.0) });
+    ui.gfx.icon_centered(Icon::Back, r.x + r.w / 2.0, mid, 26.0, if over { TEXT } else { IDLE_INK });
+}
+
 pub fn brand(ui: &mut Ui, mid: f32) {
     match ui.images.logo(ui.gfx) {
         Some(mark) => ui.gfx.image(&mark, Rect::new(PAD - 4.0, mid - 26.0, 52.0, 52.0), 0.0, 1.0),

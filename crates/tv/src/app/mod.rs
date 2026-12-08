@@ -128,6 +128,10 @@ pub trait Page {
     }
     /// Each frame, before drawing.
     fn tick(&mut self, _env: &mut Env) {}
+    /// The focused field's text, for Ctrl+C.
+    fn copy_text(&self) -> Option<String> {
+        None
+    }
     /// The video player (music waits while one's open).
     fn is_player(&self) -> bool {
         false
@@ -534,6 +538,19 @@ impl KipperApp {
                 self.handle_key(key)
             }
             Input::Text(c) => self.handle_text(c),
+            Input::Copy => {
+                let text = match (self.stack.last(), &self.screen) {
+                    (Some(page), _) => page.copy_text(),
+                    (None, Screen::SignIn(sign_in)) => sign_in.copy_text(),
+                    (None, Screen::Main(main)) => main.pages.get(&main.bar.tab).and_then(|page| page.copy_text()),
+                    _ => None,
+                };
+                if let Some(text) = text.filter(|t| !t.is_empty()) {
+                    platform::set_clipboard(&text);
+                    self.toast(Text::Key("Copied"));
+                }
+                true
+            }
             Input::Move(x, y) => {
                 self.hits.at = Some((x, y));
                 if self.alert.is_none()
@@ -789,6 +806,12 @@ impl platform::App for KipperApp {
                     ui.hits.layer = Layer::Page;
                 }
                 _ => page.draw(&mut ui, &self.state, self.alert.is_none()),
+            }
+            #[cfg(not(webos))]
+            if !page.is_player() {
+                ui.hits.layer = Layer::Bar;
+                topbar::back_button(&mut ui);
+                ui.hits.layer = Layer::Page;
             }
         } else {
             match &mut self.screen {

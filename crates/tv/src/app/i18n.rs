@@ -451,6 +451,7 @@ static ENTRIES: &[[&str; 6]] = &[
     ["Only forced (signs, songs)", "Solo forzados (carteles, canciones)", "Só forçadas (placas, músicas)", "Forcés seulement (panneaux, chansons)", "Nur erzwungene (Schilder, Lieder)", "Solo forzati (cartelli, canzoni)"],
     ["Open videos fullscreen", "Abrir los vídeos a pantalla completa", "Abrir vídeos em tela cheia", "Ouvrir les vidéos en plein écran", "Videos im Vollbild öffnen", "Apri i video a schermo intero"],
     ["PLAYBACK", "REPRODUCCIÓN", "REPRODUÇÃO", "LECTURE", "WIEDERGABE", "RIPRODUZIONE"],
+    ["Copied", "Copiado", "Copiado", "Copié", "Kopiert", "Copiato"],
     ["Refresh libraries", "Actualizar bibliotecas", "Atualizar bibliotecas", "Actualiser les bibliothèques", "Bibliotheken aktualisieren", "Aggiorna librerie"],
     ["SUBTITLES AND AUDIO", "SUBTÍTULOS Y AUDIO", "LEGENDAS E ÁUDIO", "SOUS-TITRES ET AUDIO", "UNTERTITEL UND AUDIO", "SOTTOTITOLI E AUDIO"],
     ["Show a skip button", "Mostrar un botón para omitir", "Mostrar um botão de pular", "Afficher un bouton pour passer", "Überspringen-Taste zeigen", "Mostra un pulsante per saltare"],

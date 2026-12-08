@@ -545,6 +545,10 @@ impl GridPage {
 }
 
 impl Page for GridPage {
+    fn copy_text(&self) -> Option<String> {
+        (self.kind == Kind2::Search).then(|| self.field.text.clone())
+    }
+
     fn wants_bar(&self) -> bool {
         true
     }

@@ -43,6 +43,8 @@ pub enum Input {
     Leave,
     /// a character typed on a real keyboard (the desktop; a USB keyboard on the TV): fields take it straight
     Text(char),
+    /// Ctrl+C: the focused field's text to the clipboard (the desktop)
+    Copy,
 }
 
 /// What the platform drives: one call per frame with what the remote did since the last one.
@@ -188,6 +190,14 @@ pub fn log_to_file(dir: &std::path::Path) {
     }
     #[cfg(not(webos))]
     let _ = dir;
+}
+
+/// Puts `text` on the clipboard (the desktop; the TV has none).
+pub fn set_clipboard(text: &str) {
+    #[cfg(not(webos))]
+    desktop::set_clipboard(text);
+    #[cfg(webos)]
+    let _ = text;
 }
 
 #[cfg(not(webos))]
