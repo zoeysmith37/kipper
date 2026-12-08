@@ -869,6 +869,11 @@ async fn quick_connect(shared: &Shared, generation: u64) -> Result<()> {
         return Ok(());
     };
     let code = client.quick_connect_initiate().await?;
+    // the code screen was left (and maybe opened again) while this was asked for: this code is for nothing, and
+    // shown it would cover the one being checked
+    if shared.quick_connect.load(Ordering::SeqCst) != generation {
+        return Ok(());
+    }
     let _ = shared.events.send(Event::Code(code.code.clone()));
     let deadline = tokio::time::Instant::now() + QUICK_CONNECT_FOR;
     let mut failures = 0;
