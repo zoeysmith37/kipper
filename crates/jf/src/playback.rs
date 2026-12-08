@@ -521,6 +521,21 @@ impl Client {
         Ok(result.items.into_iter().find(|item| item.id != item_id))
     }
 
+    /// The episode before `item_id` in its series (across seasons), if there's one.
+    pub async fn previous_episode(&self, series_id: &str, item_id: &str) -> Result<Option<crate::dto::Item>> {
+        let params = [
+            ("userId", self.user_id()?.to_string()),
+            // the one before, this one and the one after, in order
+            ("adjacentTo", item_id.to_string()),
+            ("fields", "Overview".to_string()),
+            ("enableUserData", "true".to_string()),
+            ("enableImageTypes", "Primary,Thumb,Backdrop".to_string()),
+        ];
+        let result: crate::dto::QueryResult = self.get(&format!("/Shows/{series_id}/Episodes"), &params).await?;
+        let at = result.items.iter().position(|item| item.id == item_id);
+        Ok(at.and_then(|at| at.checked_sub(1)).and_then(|before| result.items.into_iter().nth(before)))
+    }
+
     /// Songs like this one (or this album's, or artist's): Jellyfin's Instant Mix.
     pub async fn instant_mix(&self, id: &str) -> Result<Vec<crate::dto::Item>> {
         let params = [

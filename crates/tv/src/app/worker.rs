@@ -145,7 +145,7 @@ pub enum Event {
     InstantMix(Vec<Card>),
     Playlists { key: u64, cards: Vec<Card> },
     Lyrics { key: u64, lines: Vec<(Option<f64>, String)> },
-    NextEpisode { key: u64, card: Option<Box<Card>> },
+    NextEpisode { key: u64, card: Option<Box<Card>>, previous: Option<Box<Card>> },
     /// the cues (for drawing plainly), the file itself and its fonts (for libass)
     Subtitle { key: u64, track: Option<kipper_jf::subtitles::Track>, raw: Option<std::sync::Arc<Vec<u8>>>, fonts: std::sync::Arc<Vec<(String, Vec<u8>)>> },
     /// no session: the server screen (with the last server's address, if there was one)
@@ -694,17 +694,17 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
             let _ = shared.events.send(Event::Segments { key, segments });
         }
         Command::NextEpisode { key, series_id, item_id } => {
-            let card = match backend(shared).await? {
-                Backend::Server(client) => client
-                    .next_episode(&series_id, &item_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|item| Card::from_item(&item, &client.base))
-                    .map(Box::new),
-                Backend::Demo => None,
+            let (card, previous) = match backend(shared).await? {
+                Backend::Server(client) => {
+                    let (next, previous) = tokio::join!(client.next_episode(&series_id, &item_id), client.previous_episode(&series_id, &item_id));
+                    let card = |found: Result<Option<kipper_jf::dto::Item>>| {
+                        found.ok().flatten().and_then(|item| Card::from_item(&item, &client.base)).map(Box::new)
+                    };
+                    (card(next), card(previous))
+                }
+                Backend::Demo => (None, None),
             };
-            let _ = shared.events.send(Event::NextEpisode { key, card });
+            let _ = shared.events.send(Event::NextEpisode { key, card, previous });
         }
         Command::Stream { key, item_id, options } => {
             let profile = if cfg!(webos) { kipper_jf::playback::Profile::LgTv } else { kipper_jf::playback::Profile::Desktop };

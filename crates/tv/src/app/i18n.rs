@@ -485,6 +485,7 @@ static ENTRIES: &[[&str; 6]] = &[
     ["Add to a playlist", "Añadir a una lista", "Adicionar a uma playlist", "Ajouter à une playlist", "Zu einer Playlist hinzufügen", "Aggiungi a una playlist"],
     ["You have no playlists yet.", "Aún no tienes listas.", "Você ainda não tem playlists.", "Vous n’avez pas encore de playlist.", "Du hast noch keine Playlists.", "Non hai ancora playlist."],
     ["Added to {}", "Añadido a {}", "Adicionado a {}", "Ajouté à {}", "Zu {} hinzugefügt", "Aggiunto a {}"],
+    ["Previous episode", "Episodio anterior", "Episódio anterior", "Épisode précédent", "Vorherige Folge", "Episodio precedente"],
     ["PERSON", "PERSONA", "PESSOA", "PERSONNE", "PERSON", "PERSONA"],
     ["Cast & crew", "Reparto y equipo", "Elenco e equipe", "Distribution", "Besetzung & Crew", "Cast e troupe"],
     ["Extras", "Extras", "Extras", "Bonus", "Extras", "Extra"],

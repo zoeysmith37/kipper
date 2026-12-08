@@ -271,7 +271,36 @@ pub fn parse(text: &str) -> Message {
     }
 }
 
+/// The TV's media pipeline, one player at a time: a player holds this from registering on the bus to leaving it.
+/// A new stream (the next song, the next episode, a restart from the server) starts the moment the app drops the
+/// last player, but that player is still unloading and still holds `com.webos.media.client.kipper` for a moment;
+/// two at once and the service answers the new one with "Media Not Found" or an unknown error (-1).
+static PIPELINE: Mutex<()> = Mutex::new(());
+
+/// Waits (up to `patience`) for the player before to let go of the pipeline. A player that never lets go (a hung
+/// call) isn't waited on for ever: the new one goes ahead.
+fn take_pipeline(patience: Duration) -> Option<std::sync::MutexGuard<'static, ()>> {
+    let until = Instant::now() + patience;
+    loop {
+        match PIPELINE.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        }
+    }
+}
+
 fn run(load: &str, controls: Receiver<Control>, status: &Mutex<Status>, from: Duration) -> Result<()> {
+    let waited = Instant::now();
+    let _pipeline = take_pipeline(Duration::from_secs(3));
+    if waited.elapsed() > Duration::from_millis(20) {
+        crate::debug_log!("player: waited {:?} for the last player to let go", waited.elapsed());
+    }
+    // stopped while it waited: never load
+    if let Ok(Control::Stop) | Err(std::sync::mpsc::TryRecvError::Disconnected) = controls.try_recv() {
+        return Ok(());
+    }
     let (replies, inbox) = channel::<String>();
     let mut tried_anonymous = false;
     let mut bus = match Bus::register(Some("com.webos.media.client.kipper")) {
@@ -416,5 +445,24 @@ mod tests {
         assert_eq!(parse(r#"{"returnValue":false,"errorText":"Denied method call"}"#).error.as_deref(), Some("Denied method call"));
         assert!(parse(r#"{"endOfStream":{"mediaId":"_m"}}"#).ended);
         assert!(parse(r#"{"loadCompleted":{"mediaId":"_m"}}"#).load_completed);
+    }
+
+    #[test]
+    fn a_new_player_waits_for_the_last_to_let_go_of_the_pipeline() {
+        let first = take_pipeline(Duration::from_secs(1)).expect("free at first");
+        let waiter = std::thread::spawn(|| {
+            let asked = Instant::now();
+            let got = take_pipeline(Duration::from_secs(2)).is_some();
+            (got, asked.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        drop(first);
+        let (got, waited) = waiter.join().unwrap();
+        assert!(got);
+        assert!(waited >= Duration::from_millis(120), "it waited for the unload ({waited:?})");
+        // one that never lets go isn't waited on for ever
+        let _stuck = take_pipeline(Duration::from_secs(1)).unwrap();
+        let gave_up = std::thread::spawn(|| take_pipeline(Duration::from_millis(50)).is_none()).join().unwrap();
+        assert!(gave_up);
     }
 }

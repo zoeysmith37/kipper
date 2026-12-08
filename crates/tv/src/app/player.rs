@@ -156,6 +156,7 @@ enum Button {
     PlayPause,
     Forward,
     NextEpisode,
+    PrevEpisode,
     Subtitles,
     SubtitleStyle,
     Audio,
@@ -258,6 +259,8 @@ pub struct PlayerPage {
     segments: Vec<Segment>,
     /// the episode after this one, once the server said
     next_card: Option<Card>,
+    /// the episode before this one, once known
+    prev_card: Option<Card>,
     /// the "Up next" countdown, once the episode ended
     up_next_until: Option<Instant>,
     /// from Settings: preview thumbnails, skipping intros by itself, counting down to the next episode, mpv
@@ -304,6 +307,7 @@ impl PlayerPage {
             scrub_step: None,
             segments: Vec::new(),
             next_card: None,
+            prev_card: None,
             up_next_until: None,
             previews: true,
             auto_skip: false,
@@ -333,6 +337,9 @@ impl PlayerPage {
         let mut out = vec![Button::Favourite];
         if self.card().kind != Kind::Song {
             out.push(Button::Watched);
+        }
+        if self.prev_card.is_some() {
+            out.push(Button::PrevEpisode);
         }
         out.extend([Button::Back, Button::PlayPause, Button::Forward]);
         if self.next_card.is_some() {
@@ -517,20 +524,40 @@ impl PlayerPage {
         self.stop(env);
         if self.at + 1 < self.queue.len() {
             self.at += 1;
-            self.stream = None;
-            self.start_at = None;
-            self.error = None;
-            self.segments.clear();
-            self.next_card = None;
-            self.up_next_until = None;
-            self.seek_retry = None;
-            self.next_asked = None;
-            self.cues = None;
-            self.subtitle = None;
-            self.server_side = false;
-            self.ask(env.worker, None);
+            self.load_current(env);
         } else {
             self.done = true;
+        }
+    }
+
+    /// Starts the item at `at` afresh: nothing of the last one's stream, tracks or neighbours carries over (its
+    /// audio track's number may not even exist in this file).
+    fn load_current(&mut self, env: &mut Env) {
+        self.stream = None;
+        self.start_at = None;
+        self.error = None;
+        self.segments.clear();
+        self.next_card = None;
+        self.prev_card = None;
+        self.up_next_until = None;
+        self.seek_retry = None;
+        self.next_asked = None;
+        self.cues = None;
+        self.ass = None;
+        self.subtitle = None;
+        self.audio = None;
+        self.server_side = false;
+        self.skipped.clear();
+        self.ask(env.worker, None);
+    }
+
+    /// Goes back to the episode before this one (in this one's place in the queue).
+    fn play_previous_episode(&mut self, env: &mut Env) {
+        if let Some(card) = self.prev_card.take() {
+            self.stop(env);
+            self.queue.truncate(self.at);
+            self.queue.push(card);
+            self.load_current(env);
         }
     }
 
@@ -577,6 +604,7 @@ impl PlayerPage {
             Button::Forward => self.seek_to(Duration::from_secs_f64(now + 30.0), env.worker),
             Button::PlayPause => self.toggle_pause(),
             Button::NextEpisode => self.play_next_episode(env),
+            Button::PrevEpisode => self.play_previous_episode(env),
             Button::Subtitles => self.menu = Some(Menu::Subtitles(self.subtitle.map_or(0, |i| i + 1))),
             Button::SubtitleStyle => self.menu = Some(Menu::SubtitleStyle(0)),
             Button::Audio => {
@@ -695,6 +723,7 @@ fn button_icon(button: Button, paused: bool) -> Icon {
         Button::PlayPause => Icon::Pause,
         Button::Forward => Icon::Skip,
         Button::NextEpisode => Icon::NextEpisode,
+        Button::PrevEpisode => Icon::PrevEpisode,
         Button::Subtitles => Icon::Bubble,
         Button::SubtitleStyle => Icon::TextSize,
         Button::Audio => Icon::Speaker,
@@ -710,6 +739,7 @@ fn button_label(button: Button) -> &'static str {
         Button::PlayPause => t("Play / pause"),
         Button::Forward => t("Forward 30 s"),
         Button::NextEpisode => t("Next episode"),
+        Button::PrevEpisode => t("Previous episode"),
         Button::Subtitles => t("Subtitles"),
         Button::SubtitleStyle => t("Subtitle style"),
         Button::Audio => t("Audio"),
@@ -809,8 +839,9 @@ impl Page for PlayerPage {
                 eprintln!("player: {} skippable part(s): {:?}", segments.len(), segments.iter().map(|s| s.kind.as_str()).collect::<Vec<_>>());
                 self.segments = segments.clone();
             }
-            Event::NextEpisode { key, card } if *key == self.key => {
+            Event::NextEpisode { key, card, previous } if *key == self.key => {
                 self.next_card = card.as_deref().cloned();
+                self.prev_card = previous.as_deref().cloned();
                 self.next_asked = None;
             }
             _ => {}
@@ -1201,7 +1232,7 @@ impl PlayerPage {
         };
         let group = |b: Button| match b {
             Button::Favourite | Button::Watched => 0,
-            Button::Back | Button::PlayPause | Button::Forward | Button::NextEpisode => 1,
+            Button::PrevEpisode | Button::Back | Button::PlayPause | Button::Forward | Button::NextEpisode => 1,
             _ => 2,
         };
         let gap = 20.0;
@@ -1363,7 +1394,7 @@ mod tests {
         page.tick(&mut env);
         assert!(!page.finished(), "the player doesn't close while the next episode may be on its way");
         let next = Card { id: "e2".into(), kind: Kind::Episode, series_id: Some("s".into()), ..Default::default() };
-        page.event(&Event::NextEpisode { key, card: Some(Box::new(next)) }, &mut env);
+        page.event(&Event::NextEpisode { key, card: Some(Box::new(next)), previous: None }, &mut env);
         page.tick(&mut env);
         assert!(page.up_next_until.is_some(), "Up next counts down");
     }
@@ -1385,4 +1416,26 @@ mod tests {
         page.stream = Some(stream(PlayMethod::Transcode));
         assert_eq!(page.fallback_from(Duration::from_secs(42)), None, "a transcode is server-side already");
     }
+
+    #[test]
+    fn the_previous_episode_plays_in_this_ones_place_with_nothing_carried_over() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let mut state = crate::app::testing::state();
+        let mut env = Env { worker: &worker, state: &mut state };
+        let episode = Card { id: "e2".into(), kind: Kind::Episode, series_id: Some("s".into()), ..Default::default() };
+        let mut page = PlayerPage::new(vec![episode], 0);
+        page.shown(&mut env);
+        let key = page.key;
+        page.event(&Event::Stream { key, stream: Ok(Box::new(stream(PlayMethod::DirectPlay))) }, &mut env);
+        page.audio = Some(3);
+        let before = Card { id: "e1".into(), kind: Kind::Episode, series_id: Some("s".into()), ..Default::default() };
+        page.event(&Event::NextEpisode { key, card: None, previous: Some(Box::new(before)) }, &mut env);
+        assert!(page.buttons().contains(&Button::PrevEpisode));
+        crate::app::testing::sent(&mut commands);
+        page.play_previous_episode(&mut env);
+        assert_eq!(page.card().id, "e1");
+        assert_eq!(page.audio, None, "the last file's audio track isn't asked of this one");
+        assert!(crate::app::testing::sent(&mut commands).iter().any(|c| matches!(c, Command::Stream { item_id, options, .. } if item_id == "e1" && options.audio.is_none())));
+    }
 }
+
