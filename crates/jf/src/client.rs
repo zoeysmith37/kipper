@@ -372,6 +372,23 @@ impl Client {
         Ok(self.items(&query).await?.items)
     }
 
+    /// The user's playlists of music.
+    pub async fn playlists(&self) -> Result<Vec<Item>> {
+        let query = ItemQuery { include_item_types: Some("Playlist".into()), recursive: true, sort_by: Some("SortName".into()), limit: Some(200), ..Default::default() };
+        Ok(self.items(&query).await?.items)
+    }
+
+    /// A playlist's items, in its own order.
+    pub async fn playlist_tracks(&self, id: &str) -> Result<Vec<Item>> {
+        let query = ItemQuery { parent_id: Some(id.into()), include_item_types: Some("Audio".into()), ..Default::default() };
+        Ok(self.items(&query).await?.items)
+    }
+
+    pub async fn add_to_playlist(&self, playlist_id: &str, item_id: &str) -> Result<()> {
+        let path = format!("/Playlists/{playlist_id}/Items?ids={item_id}&userId={}", self.user_id()?);
+        self.send_empty(self.request(Method::POST, &path)).await
+    }
+
     pub async fn set_favourite(&self, id: &str, on: bool) -> Result<()> {
         let method = if on { Method::POST } else { Method::DELETE };
         let path = format!("/UserFavoriteItems/{id}?userId={}", self.user_id()?);

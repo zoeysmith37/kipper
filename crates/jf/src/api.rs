@@ -263,7 +263,9 @@ impl Backend {
         let (item, tracks) = tokio::join!(client.item(id), client.tracks(id));
         let item = item?;
         let card = Card::from_item(&item, &client.base).ok_or_else(|| anyhow::anyhow!("{} isn't an album", item.kind))?;
-        Ok(Album { card, tracks: tracks?.iter().map(Track::from_item).collect() })
+        // a playlist keeps its own order
+        let tracks = if card.kind == Kind::Playlist { client.playlist_tracks(id).await? } else { tracks? };
+        Ok(Album { card, tracks: tracks.iter().map(Track::from_item).collect() })
     }
 
     pub async fn set_favourite(&self, id: &str, on: bool) -> Result<()> {

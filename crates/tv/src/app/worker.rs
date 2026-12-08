@@ -77,6 +77,9 @@ pub enum Command {
     Stream { key: u64, item_id: String, options: kipper_jf::playback::StreamOptions },
     /// songs like this one (a song, album or artist), to play
     InstantMix(String),
+    /// the user's music playlists
+    Playlists { key: u64 },
+    AddToPlaylist { playlist_id: String, name: String, item_id: String },
     /// every song of an artist, album by album (or shuffled), to play
     PlayArtist { id: String, shuffle: bool },
     /// a song's lyrics
@@ -140,6 +143,7 @@ pub enum Event {
     Prefs { key: u64, prefs: kipper_jf::playback::Prefs },
     /// an Instant Mix to play
     InstantMix(Vec<Card>),
+    Playlists { key: u64, cards: Vec<Card> },
     Lyrics { key: u64, lines: Vec<(Option<f64>, String)> },
     NextEpisode { key: u64, card: Option<Box<Card>> },
     /// the cues (for drawing plainly), the file itself and its fonts (for libass)
@@ -577,6 +581,19 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
                 let _ = shared.events.send(Event::Info(Text::Key("Nothing to mix from here.")));
             } else {
                 let _ = shared.events.send(Event::InstantMix(cards));
+            }
+        }
+        Command::Playlists { key } => {
+            let cards = match backend(shared).await? {
+                Backend::Server(client) => Card::from_items(&client.playlists().await?, &client.base),
+                Backend::Demo => Vec::new(),
+            };
+            let _ = shared.events.send(Event::Playlists { key, cards });
+        }
+        Command::AddToPlaylist { playlist_id, name, item_id } => {
+            if let Backend::Server(client) = backend(shared).await? {
+                client.add_to_playlist(&playlist_id, &item_id).await?;
+                let _ = shared.events.send(Event::Info(Text::Plain(super::i18n::tr!("Added to {}", name))));
             }
         }
         Command::InstantMix(id) => {

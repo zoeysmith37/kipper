@@ -72,7 +72,13 @@ pub struct Music {
     suspended: Option<f64>,
     /// where the next song to load starts (a resumed one part-way in)
     start_from: f64,
+    /// the next song's stream, asked for near the end of this one so it starts the moment this one ends:
+    /// its key, its place in the queue, and the stream once it's here
+    next: Option<(u64, usize, Option<Stream>)>,
 }
+
+/// How long before a song ends the next one's stream is asked for.
+const PREFETCH_SECS: f64 = 20.0;
 
 impl Music {
     pub fn playing(&self) -> bool {
@@ -92,6 +98,19 @@ impl Music {
     }
 
     fn load(&mut self, worker: &Worker) {
+        // the next song, already here: it starts at once
+        if self.start_from == 0.0
+            && let Some((_, at, Some(stream))) = self.next.take().filter(|(_, at, s)| *at == self.at && s.is_some())
+        {
+            debug_assert_eq!(at, self.at);
+            self.position = 0.0;
+            self.failed = None;
+            self.key = next_key();
+            self.state = Some(PlayState::Loading);
+            self.start(Box::new(stream), worker);
+            return;
+        }
+        self.next = None;
         self.engine = None;
         self.stream = None;
         self.position = 0.0;
@@ -135,6 +154,7 @@ impl Music {
     /// Stops and forgets the queue.
     pub fn stop(&mut self, worker: &Worker) {
         self.suspended = None;
+        self.next = None;
         if self.engine.take().is_some() {
             self.report(worker, Phase::Stopped);
         }
@@ -190,19 +210,16 @@ impl Music {
         match event {
             Event::Stream { key, stream } if *key == self.key && self.playing() => {
                 match stream {
-                    Ok(stream) => {
-                        let card = &self.queue[self.at];
-                        let from = Duration::from_secs_f64(std::mem::take(&mut self.start_from));
-                        match Engine::open(&stream.url, &card.title, from, false, None, &[], false) {
-                            Ok(engine) => {
-                                self.engine = Some(engine);
-                                self.stream = Some((**stream).clone());
-                                self.report(worker, Phase::Start);
-                            }
-                            Err(error) => self.failed = Some(error),
-                        }
-                    }
+                    Ok(stream) => self.start(stream.clone(), worker),
                     Err(message) => self.failed = Some(message.get().into_owned()),
+                }
+                true
+            }
+            Event::Stream { key, stream } if self.next.as_ref().is_some_and(|(k, ..)| k == key) => {
+                match (stream, self.next.as_mut()) {
+                    (Ok(stream), Some(next)) => next.2 = Some((**stream).clone()),
+                    // it's asked for again the usual way when its turn comes
+                    _ => self.next = None,
                 }
                 true
             }
@@ -214,11 +231,31 @@ impl Music {
         }
     }
 
+    fn start(&mut self, stream: Box<Stream>, worker: &Worker) {
+        let card = &self.queue[self.at];
+        let from = Duration::from_secs_f64(std::mem::take(&mut self.start_from));
+        match Engine::open(&stream.url, &card.title, from, false, None, &[], false) {
+            Ok(engine) => {
+                self.engine = Some(engine);
+                self.stream = Some(*stream);
+                self.report(worker, Phase::Start);
+            }
+            Err(error) => self.failed = Some(error),
+        }
+    }
+
     /// Each frame: where the song is, the next one when it ends, reports to the server.
     pub fn tick(&mut self, worker: &Worker) {
         let Some(engine) = self.engine.as_mut() else { return };
         let status = engine.status();
         self.position = status.position.as_secs_f64();
+        // near the end: the next song's stream is fetched now, so there's next to no gap
+        let left = self.stream.as_ref().map_or(f64::MAX, |s| s.duration_secs - self.position);
+        if left < PREFETCH_SECS && self.next.is_none() && self.at + 1 < self.queue.len() {
+            let key = next_key();
+            worker.send(Command::Stream { key, item_id: self.queue[self.at + 1].id.clone(), options: Default::default() });
+            self.next = Some((key, self.at + 1, None));
+        }
         match status.state {
             PlayState::Ended => {
                 self.report(worker, Phase::Stopped);
@@ -293,6 +330,8 @@ fn round_button(ui: &mut Ui, cx: f32, cy: f32, d: f32, icon: Icon, solid: bool, 
 pub enum Panel {
     Queue,
     Lyrics,
+    /// add the song to one of the user's playlists
+    Playlists,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -311,18 +350,26 @@ pub struct NowPlayingPage {
     lyrics_key: u64,
     /// the song the lyrics are for, and its lines
     lyrics: Option<(String, Vec<(Option<f64>, String)>)>,
+    playlists_key: u64,
+    /// the user's playlists, once here
+    playlists: Option<Vec<Card>>,
 }
 
-const CONTROLS: [Icon; 6] = [Icon::PrevEpisode, Icon::Play, Icon::NextEpisode, Icon::Bubble, Icon::Rows, Icon::Xmark];
+const CONTROLS: [Icon; 7] = [Icon::PrevEpisode, Icon::Play, Icon::NextEpisode, Icon::Bubble, Icon::Rows, Icon::Plus, Icon::Xmark];
 
 impl NowPlayingPage {
     pub fn new(panel: Panel) -> NowPlayingPage {
-        NowPlayingPage { panel, zone: Zone::Controls, control: 1, row: 0, scroll: 0.0, lyrics_key: next_key(), lyrics: None }
+        NowPlayingPage { panel, zone: Zone::Controls, control: 1, row: 0, scroll: 0.0, lyrics_key: next_key(), lyrics: None, playlists_key: next_key(), playlists: None }
     }
 }
 
 impl Page for NowPlayingPage {
     fn event(&mut self, event: &Event, _env: &mut Env) {
+        if let Event::Playlists { key, cards } = event
+            && *key == self.playlists_key
+        {
+            self.playlists = Some(cards.clone());
+        }
         if let Event::Lyrics { key, lines } = event
             && *key == self.lyrics_key
             && let Some((_, old)) = self.lyrics.as_mut()
@@ -341,16 +388,33 @@ impl Page for NowPlayingPage {
                 self.zone = Zone::List;
                 self.row = (now.at + 1).min(now.queue.len() - 1);
             }
+            (Zone::Controls, Key::Down) if self.panel == Panel::Playlists && self.playlists.as_ref().is_some_and(|p| !p.is_empty()) => {
+                self.zone = Zone::List;
+                self.row = 0;
+            }
             (Zone::Controls, Key::Ok) => match self.control {
                 0 => return Nav::Music(MusicAction::Previous),
                 1 => return Nav::Music(MusicAction::Toggle),
                 2 => return Nav::Music(MusicAction::Next),
                 3 => self.panel = Panel::Lyrics,
                 4 => self.panel = Panel::Queue,
+                5 => {
+                    self.panel = Panel::Playlists;
+                    self.playlists_key = next_key();
+                    env.worker.send(Command::Playlists { key: self.playlists_key });
+                }
                 _ => return Nav::Music(MusicAction::Stop),
             },
             (Zone::List, Key::Up) if self.row == 0 => self.zone = Zone::Controls,
             (Zone::List, Key::Up) => self.row -= 1,
+            (Zone::List, Key::Down) if self.panel == Panel::Playlists => {
+                self.row = (self.row + 1).min(self.playlists.as_ref().map_or(1, |p| p.len()).saturating_sub(1))
+            }
+            (Zone::List, Key::Ok) if self.panel == Panel::Playlists => {
+                if let Some(list) = self.playlists.as_ref().and_then(|p| p.get(self.row)) {
+                    env.worker.send(Command::AddToPlaylist { playlist_id: list.id.clone(), name: list.title.clone(), item_id: now.card().id.clone() });
+                }
+            }
             (Zone::List, Key::Down) => self.row = (self.row + 1).min(now.queue.len() - 1),
             (Zone::List, Key::Ok) => return Nav::Music(MusicAction::Jump(self.row)),
             (Zone::List, Key::Left | Key::Right) => {
@@ -416,18 +480,22 @@ impl Page for NowPlayingPage {
         let tw = ui.gfx.measure(Font::Regular, 20.0, &total);
         ui.gfx.text(Font::Regular, 20.0, x + cover.w - tw, 930.0, &total, MUTED, None);
         // controls
-        let mut cx = x + cover.w / 2.0 - 2.5 * 92.0;
+        let mut cx = x + cover.w / 2.0 - 3.0 * 84.0;
         for (index, icon) in CONTROLS.iter().enumerate() {
             let icon = if index == 1 && !now.paused { Icon::Pause } else { *icon };
-            let selected = (index == 3 && self.panel == Panel::Lyrics) || (index == 4 && self.panel == Panel::Queue);
+            let selected = (index == 3 && self.panel == Panel::Lyrics) || (index == 4 && self.panel == Panel::Queue) || (index == 5 && self.panel == Panel::Playlists);
             let focus = focused && self.zone == Zone::Controls && self.control == index;
             round_button(ui, cx, 1010.0, if index == 1 { 76.0 } else { 62.0 }, icon, index == 1 || selected, focus);
             ui.hit(Rect::new(cx - 38.0, 972.0, 76.0, 76.0), Spot::new(PAGE_CONTROLS, 0, index));
-            cx += 92.0;
+            cx += 84.0;
         }
         // right: the queue or the lyrics
         let panel = Rect::new(760.0, 120.0, 1920.0 - 760.0 - PAD - 40.0, 920.0);
-        let title = if self.panel == Panel::Queue { t("Queue") } else { t("Lyrics") };
+        let title = match self.panel {
+            Panel::Queue => t("Queue"),
+            Panel::Lyrics => t("Lyrics"),
+            Panel::Playlists => t("Add to a playlist"),
+        };
         ui.gfx.text(Font::Bold, 36.0, panel.x, panel.y, title, TEXT, None);
         let list_top = panel.y + 76.0;
         let list_h = panel.y + panel.h - list_top;
@@ -457,6 +525,32 @@ impl Page for NowPlayingPage {
                     }
                 }
             }
+            Panel::Playlists => match &self.playlists {
+                None => {
+                    ui.gfx.text(Font::Regular, 28.0, panel.x, list_top + 20.0, t("Loading…"), MUTED, None);
+                }
+                Some(lists) if lists.is_empty() => {
+                    ui.gfx.text(Font::Regular, 28.0, panel.x, list_top + 20.0, t("You have no playlists yet."), MUTED, None);
+                }
+                Some(lists) => {
+                    const ROW: f32 = 72.0;
+                    let target = (self.row as f32 - 4.0).max(0.0) * ROW;
+                    self.scroll = approach(self.scroll, pointer::follow(self.scroll, target), ui.dt, 14.0);
+                    for (index, list) in lists.iter().enumerate() {
+                        let row = Rect::new(panel.x, list_top + index as f32 * ROW - self.scroll, panel.w, ROW - 6.0);
+                        if row.y + row.h < list_top || row.y > list_top + list_h {
+                            continue;
+                        }
+                        ui.hit(row, Spot::new(PAGE_LIST, 0, index));
+                        let focus = focused && self.zone == Zone::List && self.row == index;
+                        if focus {
+                            ui.gfx.rect(row, 12.0, Color(1.0, 1.0, 1.0, 0.16));
+                        }
+                        ui.gfx.icon(Icon::Plus, row.x + 20.0, row.y + 20.0, 26.0, if focus { ACCENT } else { DIM });
+                        ui.gfx.text(Font::Regular, 25.0, row.x + 76.0, row.y + 18.0, &list.title, TEXT, Some(row.w - 120.0));
+                    }
+                }
+            },
             Panel::Lyrics => {
                 let lines = self.lyrics.as_ref().map(|(_, l)| l.as_slice()).unwrap_or(&[]);
                 if lines.is_empty() {

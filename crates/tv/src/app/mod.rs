@@ -486,7 +486,7 @@ impl KipperApp {
                 Some(id) => Box::new(show::ShowPage::new(id, card.clone(), Some(card).filter(|c| c.kind == Kind::Episode))),
                 None => return,
             },
-            Kind::Album => Box::new(album::AlbumPage::new(card)),
+            Kind::Album | Kind::Playlist => Box::new(album::AlbumPage::new(card)),
             // a song plays (its album is a step away, in Now Playing)
             Kind::Song => return self.apply(Nav::Play(card)),
             Kind::Library => {
@@ -503,7 +503,7 @@ impl KipperApp {
                 }
                 Box::new(grid::GridPage::folder(&card))
             }
-            Kind::BoxSet | Kind::Playlist | Kind::Artist | Kind::Person => Box::new(grid::GridPage::folder(&card)),
+            Kind::BoxSet | Kind::Artist | Kind::Person => Box::new(grid::GridPage::folder(&card)),
             Kind::Video => return self.apply(Nav::Play(card)),
         };
         self.apply(Nav::Push(page));
