@@ -1,10 +1,8 @@
 //! Music that keeps playing while you browse, as the music mockup has it. The app owns the queue and its engine
 //! (not a page), moves on to the next song by itself, and tells the server where it got to. Every page gets a
-//! snapshot ([`NowPlaying`]) to draw from: the mini bar along the bottom of the screen, the playing track marked on
-//! its album, and the Now Playing page (big cover, controls, then the queue or the lyrics).
-//!
-//! The remote reaches it through the note pill in the top bar, which opens Now Playing; the Magic Remote's pointer
-//! can also use the mini bar's buttons directly.
+//! snapshot ([`NowPlaying`]) to draw from: the now-playing pill in the top bar (cover, waveform, song; OK opens Now
+//! Playing), the playing track marked on its album, and the Now Playing page (big cover, controls, then the queue
+//! or the lyrics).
 
 use std::time::{Duration, Instant};
 
@@ -15,7 +13,7 @@ use kipper_player::State as PlayState;
 use crate::gfx::{Color, Font, Icon, Rect};
 use crate::platform::Key;
 
-use super::i18n::{t, tr};
+use super::i18n::t;
 use super::player::Engine;
 use super::pointer::{self, Spot};
 use super::theme::*;
@@ -23,13 +21,8 @@ use super::ui::{Look, Ui, track_time};
 use super::worker::{Command, Event, Phase, Worker, next_key};
 use super::{Env, Nav, Page, State};
 
-/// The mini bar's buttons, by index: 0 the song (opens Now Playing), 1 previous, 2 play/pause, 3 next, 4 lyrics,
-/// 5 queue.
-pub const BAR_AREA: u8 = 90;
 const PAGE_CONTROLS: u8 = 91;
 const PAGE_LIST: u8 = 92;
-/// Where the mini bar sits; pages with a list keep clear of it.
-pub const BAR_TOP: f32 = 1080.0 - 40.0 - 112.0;
 const REPORT_EVERY: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq)]
@@ -61,10 +54,6 @@ pub struct NowPlaying {
 impl NowPlaying {
     pub fn card(&self) -> &Card {
         &self.queue[self.at]
-    }
-
-    pub fn next(&self) -> Option<&Card> {
-        self.queue.get(self.at + 1)
     }
 }
 
@@ -270,64 +259,6 @@ fn round_button(ui: &mut Ui, cx: f32, cy: f32, d: f32, icon: Icon, solid: bool, 
     ui.gfx.icon_centered(icon, cx, cy, d * 0.4, ink);
 }
 
-/// The mini bar along the bottom, over whatever page is shown.
-/// `focus`: the button the remote is on (0 the song, then previous, play/pause, next, lyrics, queue).
-pub fn draw_bar(ui: &mut Ui, now: &NowPlaying, focus: Option<usize>) {
-    let bar = Rect::new(PAD, BAR_TOP, 1920.0 - 2.0 * PAD, 112.0);
-    if focus.is_some() {
-        ui.gfx.rect(bar.inset(-3.0), 23.0, Color(1.0, 1.0, 1.0, 0.5));
-    }
-    ui.gfx.rect(bar, 20.0, Color(0.11, 0.11, 0.13, 0.96));
-    if focus == Some(0) {
-        ui.gfx.rect(Rect::new(bar.x + 6.0, bar.y + 6.0, 494.0, bar.h - 12.0), 14.0, Color(1.0, 1.0, 1.0, 0.14));
-    }
-    let card = now.card();
-    let cover = Rect::new(bar.x + 12.0, bar.y + 12.0, 88.0, 88.0);
-    ui.picture_blurred(card.poster.as_deref(), card.blur.as_deref(), cover, 10.0, 1.0, 180);
-    ui.gfx.text(Font::SemiBold, 26.0, cover.x + 112.0, bar.y + 22.0, &card.title, TEXT, Some(380.0));
-    let artist = now.failed.clone().unwrap_or_else(|| card.artist.clone().unwrap_or_default());
-    ui.gfx.text(Font::Regular, 21.0, cover.x + 112.0, bar.y + 60.0, &artist, MUTED, Some(380.0));
-    ui.hit(Rect::new(bar.x, bar.y, 500.0, bar.h), Spot::new(BAR_AREA, 0, 0));
-    let cy = bar.y + bar.h / 2.0;
-    let mut x = bar.x + 540.0;
-    for (index, icon, d, solid) in [(1, Icon::PrevEpisode, 60.0, false), (2, if now.paused { Icon::Play } else { Icon::Pause }, 68.0, true), (3, Icon::NextEpisode, 60.0, false)] {
-        let over = ui.over(Rect::new(x, cy - d / 2.0, d, d)) || focus == Some(index);
-        round_button(ui, x + d / 2.0, cy, d, icon, solid, over);
-        ui.hit(Rect::new(x, cy - d / 2.0, d, d), Spot::new(BAR_AREA, 0, index));
-        x += d + 12.0;
-    }
-    // time, progress, time
-    let elapsed = track_time(now.position as u32);
-    let total = track_time(now.duration as u32);
-    ui.gfx.text(Font::Regular, 20.0, x + 8.0, cy - 13.0, &elapsed, MUTED, None);
-    let track = Rect::new(x + 84.0, cy - 3.0, bar.x + bar.w - 500.0 - (x + 84.0), 6.0);
-    ui.gfx.rect(track, 3.0, Color(1.0, 1.0, 1.0, 0.2));
-    if now.duration > 0.0 {
-        ui.gfx.rect(Rect::new(track.x, track.y, track.w * (now.position / now.duration).clamp(0.0, 1.0) as f32, 6.0), 3.0, ACCENT);
-    }
-    ui.gfx.text(Font::Regular, 20.0, track.x + track.w + 16.0, cy - 13.0, &total, MUTED, None);
-    let up_next = now.next().map_or(String::new(), |next| tr!("Up next: {}", next.title));
-    ui.gfx.text(Font::Regular, 20.0, bar.x + bar.w - 400.0, cy - 13.0, &up_next, MUTED, Some(250.0));
-    for (index, icon, cx) in [(4, Icon::Bubble, bar.x + bar.w - 110.0), (5, Icon::Rows, bar.x + bar.w - 42.0)] {
-        let r = Rect::new(cx - 30.0, cy - 30.0, 60.0, 60.0);
-        let over = ui.over(r) || focus == Some(index);
-        round_button(ui, cx, cy, 60.0, icon, false, over);
-        ui.hit(r, Spot::new(BAR_AREA, 0, index));
-    }
-}
-
-/// What a click on the mini bar's button `index` does.
-pub fn bar_click(index: usize) -> Nav {
-    match index {
-        1 => Nav::Music(MusicAction::Previous),
-        2 => Nav::Music(MusicAction::Toggle),
-        3 => Nav::Music(MusicAction::Next),
-        4 => Nav::Push(Box::new(NowPlayingPage::new(Panel::Lyrics))),
-        5 => Nav::Push(Box::new(NowPlayingPage::new(Panel::Queue))),
-        _ => Nav::Push(Box::new(NowPlayingPage::new(Panel::Queue))),
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Panel {
     Queue,
@@ -361,10 +292,6 @@ impl NowPlayingPage {
 }
 
 impl Page for NowPlayingPage {
-    fn hides_music_bar(&self) -> bool {
-        true
-    }
-
     fn event(&mut self, event: &Event, _env: &mut Env) {
         if let Event::Lyrics { key, lines } = event
             && *key == self.lyrics_key

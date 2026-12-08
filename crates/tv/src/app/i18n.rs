@@ -476,7 +476,6 @@ static ENTRIES: &[[&str; 6]] = &[
     ["Nothing to mix from here.", "No hay nada para mezclar aquí.", "Nada para misturar aqui.", "Rien à mixer ici.",
         "Hier gibt es nichts zu mixen.", "Niente da mixare qui."],
     ["Queue", "Cola", "Fila", "File d’attente", "Warteschlange", "Coda"],
-    ["Up next: {}", "A continuación: {}", "A seguir: {}", "À suivre : {}", "Als Nächstes: {}", "Prossimo: {}"],
     // a title's page
     ["More like this", "Más títulos similares", "Mais como este", "Dans le même genre", "Mehr davon", "Altri simili"],
     ["Add to favourites", "Añadir a favoritos", "Adicionar aos favoritos",

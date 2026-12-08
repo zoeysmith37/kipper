@@ -107,6 +107,8 @@ const PILL_H: f32 = 60.0;
 const BAND_H: f32 = PILL_H + 2.0 * TRACK_PAD;
 const PILL_PAD: f32 = 18.0;
 const PILL_GAP: f32 = 16.0;
+/// the now-playing pill: cover, waveform (or pause), the song
+const MUSIC_W: f32 = 330.0;
 const TAB_FONT: f32 = 28.0;
 const AVATAR_D: f32 = PILL_H;
 /// The track's material: near-black, deeper at the bottom, held by a faint light rim.
@@ -240,7 +242,8 @@ impl TopBar {
             .iter()
             .zip(&names)
             .filter_map(|(item, name)| match item {
-                Item::Tab(Tab::Search) | Item::Music => Some(PILL_H),
+                Item::Tab(Tab::Search) => Some(PILL_H),
+                Item::Music => Some(MUSIC_W),
                 Item::Tab(_) => Some(ui.gfx.measure(Font::SemiBold, TAB_FONT, name) + 2.0 * PILL_PAD),
                 Item::Avatar => None,
             })
@@ -251,18 +254,35 @@ impl TopBar {
         let mut x = track.x + TRACK_PAD;
         for (index, (item, w)) in self.items.iter().zip(&widths).enumerate() {
             if *item == Item::Music {
-                let pill = Rect::new(x, BAND_Y + TRACK_PAD, PILL_H, PILL_H);
+                // what's playing, always in reach: the cover, a waveform while it plays (a pause sign when it
+                // doesn't), and the song; OK opens Now Playing
+                let pill = Rect::new(x, BAND_Y + TRACK_PAD, MUSIC_W, PILL_H);
                 ui.hit(pill, Spot::new(0, 0, index));
                 let look = Look::new(focused && index == self.focus && self.menu.is_none(), false);
                 let (fill, ink) = tab_colors(look);
-                if let Some(fill) = fill {
-                    ui.gfx.rect(pill, PILL_H / 2.0, fill);
+                ui.gfx.rect(pill, PILL_H / 2.0, fill.unwrap_or(Color(1.0, 1.0, 1.0, 0.08)));
+                if let Some(now) = &state.music {
+                    let card = now.card();
+                    let cover = Rect::new(pill.x + 8.0, pill.y + 8.0, 44.0, 44.0);
+                    ui.picture_blurred(card.poster.as_deref(), card.blur.as_deref(), cover, 22.0, 1.0, 96);
+                    let cx = pill.x + 74.0;
+                    let accent = if look.focused { ink } else { ACCENT };
+                    if now.paused || now.loading {
+                        ui.gfx.icon_centered(if now.loading { Icon::Note } else { Icon::Pause }, cx + 4.0, mid, 22.0, accent);
+                    } else {
+                        // four bars, each to its own beat
+                        for i in 0..4 {
+                            let phase = ui.t * (5.0 + i as f32 * 1.7) + i as f32 * 1.3;
+                            let h = 8.0 + 18.0 * (0.5 + 0.5 * phase.sin()).powf(1.4);
+                            ui.gfx.rect(Rect::new(cx - 10.0 + i as f32 * 7.0, mid - h / 2.0, 4.5, h), 2.25, accent);
+                        }
+                    }
+                    let title_x = pill.x + 104.0;
+                    ui.gfx.text(Font::SemiBold, 22.0, title_x, mid - 22.0, &card.title, ink, Some(pill.x + pill.w - title_x - 22.0));
+                    let artist = card.artist.clone().unwrap_or_default();
+                    let dim = if look.focused { ink } else { Color(ink.0, ink.1, ink.2, 0.62) };
+                    ui.gfx.text(Font::Regular, 18.0, title_x, mid + 2.0, &artist, dim, Some(pill.x + pill.w - title_x - 22.0));
                 }
-                let paused = state.music.as_ref().is_some_and(|m| m.paused);
-                // the note pulses gently while it plays
-                let glow = if paused { 1.0 } else { 0.75 + 0.25 * (ui.t * 3.0).sin().abs() };
-                let ink = if look.focused { ink } else { Color(ACCENT.0, ACCENT.1, ACCENT.2, glow) };
-                ui.gfx.icon_centered(Icon::Note, pill.x + PILL_H / 2.0, mid, 28.0, ink);
                 x += w + PILL_GAP;
                 continue;
             }

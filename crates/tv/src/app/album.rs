@@ -287,8 +287,7 @@ impl Page for AlbumPage {
 
         // the tracks: the focused one on a light plate, sliding to keep it in view
         let list_top = y;
-        // the list stops above the mini bar while music plays
-        let bottom = if state.music.is_some() { super::music::BAR_TOP - 16.0 } else { 1080.0 - 40.0 };
+        let bottom = 1080.0 - 40.0;
         let list_h = bottom - list_top;
         let Some(album) = &self.album else {
             for row in 0..5 {
