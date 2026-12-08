@@ -405,6 +405,19 @@ static ENTRIES: &[[&str; 6]] = &[
         "BIBLIOTHEKEN IN DER LEISTE ANHEFTEN", "FISSA LE LIBRERIE NELLA BARRA"],
     ["Pinned", "Fijada", "Fixada", "Épinglée", "Angeheftet", "Fissata"],
     ["Not pinned", "Sin fijar", "Não fixada", "Non épinglée", "Nicht angeheftet", "Non fissata"],
+    // playing
+    ["The demo library has nothing to play.", "La biblioteca de demostración no tiene nada que reproducir.", "A biblioteca de demonstração não tem nada para reproduzir.",
+        "La bibliothèque de démo n’a rien à lire.", "Die Demo-Bibliothek hat nichts zum Abspielen.", "La libreria demo non ha nulla da riprodurre."],
+    ["Press OK or Back to go back.", "Pulsa OK o Atrás para volver.", "Pressione OK ou Voltar para voltar.", "Appuyez sur OK ou Retour pour revenir.",
+        "Drücke OK oder Zurück, um zurückzugehen.", "Premi OK o Indietro per tornare."],
+    ["Loading…", "Cargando…", "Carregando…", "Chargement…", "Wird geladen…", "Caricamento…"],
+    ["Paused", "En pausa", "Pausado", "En pause", "Pausiert", "In pausa"],
+    ["Finished", "Terminado", "Concluído", "Terminé", "Fertig", "Finito"],
+    ["Playing in mpv. Back stops it.", "Reproduciendo en mpv. Atrás lo detiene.", "Reproduzindo no mpv. Voltar para.", "Lecture dans mpv. Retour l’arrête.",
+        "Läuft in mpv. Zurück beendet es.", "In riproduzione su mpv. Indietro lo ferma."],
+    ["Off", "Desactivados", "Desativadas", "Désactivés", "Aus", "Disattivati"],
+    ["Audio", "Audio", "Áudio", "Audio", "Audio", "Audio"],
+    ["S{} · E{}", "T{} · E{}", "T{} · E{}", "S{} · É{}", "S{} · F{}", "S{} · E{}"],
     // a title's page
     ["More like this", "Más títulos similares", "Mais como este", "Dans le même genre", "Mehr davon", "Altri simili"],
     ["Add to favourites", "Añadir a favoritos", "Adicionar aos favoritos",
@@ -418,8 +431,6 @@ static ENTRIES: &[[&str; 6]] = &[
     ["Mark season as unwatched", "Marcar temporada como no vista", "Marcar temporada como não assistida",
         "Marquer la saison comme non vue", "Staffel als ungesehen markieren", "Segna la stagione come non vista"],
     ["Shuffle", "Aleatorio", "Aleatório", "Lecture aléatoire", "Zufallswiedergabe", "Riproduzione casuale"],
-    ["Playback arrives in the next version of Kipper.", "La reproducción llega en la próxima versión de Kipper.", "A reprodução chega na próxima versão do Kipper.",
-        "La lecture arrive dans la prochaine version de Kipper.", "Die Wiedergabe kommt mit der nächsten Kipper-Version.", "La riproduzione arriva con la prossima versione di Kipper."],
 ];
 
 #[cfg(test)]

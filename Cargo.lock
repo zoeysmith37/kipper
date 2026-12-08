@@ -1077,7 +1077,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kipper"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1090,6 +1090,7 @@ dependencies = [
  "image",
  "khronos-egl",
  "kipper-jf",
+ "kipper-player",
  "libc",
  "memmap2",
  "raw-window-handle",
@@ -1109,7 +1110,7 @@ dependencies = [
 
 [[package]]
 name = "kipper-jf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "reqwest",
@@ -1117,6 +1118,15 @@ dependencies = [
  "serde_json",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "kipper-player"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde_json",
 ]
 
 [[package]]

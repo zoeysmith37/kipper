@@ -9,9 +9,9 @@ surface on the TV, or in a plain window on the desktop.
 </p>
 
 > [!IMPORTANT]
-> **Iteration 1: browsing only.** Sign-in, Home, libraries, films, series, music, favourites, search and settings
-> all work against a real Jellyfin server (or the built-in demo library). **Nothing plays yet**: video and music
-> playback land in iteration 2.
+> **Iteration 2: playback is new.** Films, episodes and music play: on the TV through LG's own media pipeline, on
+> the desktop through mpv. Intro skipping, trickplay thumbnails and a music queue that keeps playing while you
+> browse are still to come.
 
 ![Home](docs/screenshots/home.jpg)
 
@@ -53,11 +53,23 @@ Works with Jellyfin 10.10 and is written to keep working on 10.11 and 12.0: it s
 `Authorization: MediaBrowser …` header (never the `api_key` query parameter, which 12.0 turns off) and uses the
 newer `/UserItems` and `/UserViews` endpoints.
 
+## Playback
+
+The server decides how each file plays (`PlaybackInfo` against a profile of what the player takes). Most files
+play as they are, and anything else is transcoded to HLS. Playback picks up where you left off, and progress goes
+back to the server, so Continue Watching and watched marks keep up.
+
+- **TV:** LG's media pipeline is handed the stream URL and plays it into a video window under the app. Subtitles
+  (ASS, SRT, VTT) are fetched separately and drawn by Kipper, so nothing is burned in. OK pauses, Left and Right
+  skip back 10 s and forward 30 s, Up picks subtitles, Down picks the audio track, and Back stops.
+- **Desktop:** [mpv](https://mpv.io) plays the file in its own window, with full ASS styling. It needs to be
+  installed. `KIPPER_MPV` points at another binary, and `KIPPER_MPV_ARGS` adds arguments.
+- **Music:** Play, Shuffle or a track on an album page plays the album in turn.
+
 ## Coming next
 
-Iteration 2 is playback: video through the TV's own pipeline (with ASS subtitles drawn properly), a music player
-with a queue, lyrics and Instant Mix, intro and credits skipping from Jellyfin's media segments, and trickplay
-thumbnails while seeking. A Flatpak for the desktop follows that.
+Intro and credits skipping from media segments, trickplay thumbnails, the next episode starting by itself, a music
+queue that carries on while you browse (with lyrics and Instant Mix), and a Flatpak.
 
 ## Install on the TV
 

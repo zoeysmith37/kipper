@@ -1,12 +1,11 @@
 [workspace]
 resolver = "3"
 # crates/player (the Starfish feeding code from the Crunchy fork) rejoins in iteration 2, when playback lands
-members = ["crates/jf", "crates/tv"]
-exclude = ["crates/player"]
+members = ["crates/jf", "crates/tv", "crates/player"]
 
 [workspace.package]
 edition = "2024"
-version = "0.1.0"
+version = "0.2.0"
 license = "MIT"
 
 [profile.release]

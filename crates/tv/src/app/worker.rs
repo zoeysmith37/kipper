@@ -31,6 +31,14 @@ const QUICK_CONNECT_FOR: Duration = Duration::from_secs(10 * 60);
 /// The address that means the built-in demo library.
 pub const DEMO_ADDRESS: &str = "demo";
 
+/// Which playback report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Start,
+    Progress,
+    Stopped,
+}
+
 /// The signed-in user and their server, as the screens show them.
 #[derive(Clone, Debug, Default)]
 #[allow(dead_code)] // the whole record, for the account screens and logs
@@ -65,6 +73,12 @@ pub struct Server {
 
 #[derive(Debug)]
 pub enum Command {
+    /// how to play an item (with this audio track, else the default)
+    Stream { key: u64, item_id: String, audio: Option<i32> },
+    /// a subtitle file, read into cues
+    Subtitle { key: u64, url: String, format: String },
+    /// where playback is, for the server: `start`, progress, or `stopped`
+    Report { stream: Box<kipper_jf::playback::Stream>, position: f64, paused: bool, phase: Phase },
     /// the saved session, if there's one (else the server screen)
     Start,
     /// servers on the LAN
@@ -102,6 +116,8 @@ pub enum Query {
 }
 
 pub enum Event {
+    Stream { key: u64, stream: std::result::Result<Box<kipper_jf::playback::Stream>, Text> },
+    Subtitle { key: u64, track: Option<kipper_jf::subtitles::Track> },
     /// no session: the server screen (with the last server's address, if there was one)
     NeedsServer { last: Option<String> },
     /// the saved session couldn't be checked (no network, server down): it's kept, and starting goes again
@@ -515,6 +531,30 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
             // the page changed it already; on failure it goes back
             let _ = shared.events.send(Event::Favourite(id, if result.is_ok() { on } else { !on }));
             result?;
+        }
+        Command::Stream { key, item_id, audio } => {
+            let profile = if cfg!(webos) { kipper_jf::playback::Profile::LgTv } else { kipper_jf::playback::Profile::Desktop };
+            let stream = match backend(shared).await? {
+                Backend::Server(client) => client.stream(&item_id, profile, audio).await.map(Box::new).map_err(|e| short_error(&e)),
+                Backend::Demo => Err(Text::Key("The demo library has nothing to play.")),
+            };
+            let _ = shared.events.send(Event::Stream { key, stream });
+        }
+        Command::Subtitle { key, url, format } => {
+            let track = match backend(shared).await? {
+                Backend::Server(client) => client.fetch(&url).await.ok().and_then(|data| kipper_jf::subtitles::parse(&data, &format).ok()),
+                Backend::Demo => None,
+            };
+            let _ = shared.events.send(Event::Subtitle { key, track });
+        }
+        Command::Report { stream, position, paused, phase } => {
+            if let Backend::Server(client) = backend(shared).await? {
+                match phase {
+                    Phase::Start => client.report_start(&stream, position).await?,
+                    Phase::Progress => client.report_progress(&stream, position, paused).await?,
+                    Phase::Stopped => client.report_stopped(&stream, position).await?,
+                }
+            }
         }
         Command::SetPlayed(id, on) => {
             let result = backend(shared).await?.set_played(&id, on).await;

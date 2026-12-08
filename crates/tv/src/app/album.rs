@@ -41,6 +41,41 @@ pub struct AlbumPage {
 }
 
 impl AlbumPage {
+    /// The album's songs to play, from `at` (or shuffled).
+    fn queue(&self, at: usize, shuffle: bool) -> Nav {
+        let Some(album) = &self.album else { return Nav::Stay };
+        let mut songs: Vec<Card> = album
+            .tracks
+            .iter()
+            .map(|track| Card {
+                id: track.id.clone(),
+                kind: kipper_jf::model::Kind::Song,
+                title: track.name.clone(),
+                album_id: Some(album.card.id.clone()),
+                artist: track.artist.clone().or(album.card.artist.clone()),
+                poster: album.card.poster.clone(),
+                image: album.card.poster.clone(),
+                backdrop: album.card.backdrop.clone(),
+                blur: album.card.blur.clone(),
+                ..Default::default()
+            })
+            .collect();
+        if songs.is_empty() {
+            return Nav::Stay;
+        }
+        if shuffle {
+            // no randomness crate for this: the clock's nanoseconds stir a simple generator
+            let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64) | 1;
+            for i in (1..songs.len()).rev() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                songs.swap(i, (seed % (i as u64 + 1)) as usize);
+            }
+        }
+        Nav::PlayQueue(songs, at)
+    }
+
     pub fn new(card: Card) -> AlbumPage {
         AlbumPage { card, album: None, failed: false, backdrop: Backdrop::default(), zone: Zone::Actions, action: 0, track: 0, scroll: 0.0 }
     }
@@ -104,12 +139,12 @@ impl Page for AlbumPage {
                     }
                     env.worker.send(Command::SetFavourite(self.card.id.clone(), on));
                 }
-                _ => return Nav::Toast(super::show::NO_PLAYER),
+                shuffle => return self.queue(0, shuffle == 1),
             },
             (Zone::Tracks, Key::Up) if self.track == 0 => self.zone = Zone::Actions,
             (Zone::Tracks, Key::Up) => self.track -= 1,
             (Zone::Tracks, Key::Down) => self.track = (self.track + 1).min(tracks.saturating_sub(1)),
-            (Zone::Tracks, Key::Ok) => return Nav::Toast(super::show::NO_PLAYER),
+            (Zone::Tracks, Key::Ok) => return self.queue(self.track, false),
             _ => {}
         }
         Nav::Stay

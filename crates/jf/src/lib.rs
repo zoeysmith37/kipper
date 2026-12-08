@@ -7,6 +7,7 @@ pub mod client;
 pub mod demo;
 pub mod dto;
 pub mod model;
+pub mod playback;
 pub mod subtitles;
 
 pub use client::{Client, Device, Session};

@@ -38,7 +38,7 @@ pub struct Session {
 
 #[derive(Clone)]
 pub struct Client {
-    http: reqwest::Client,
+    pub(crate) http: reqwest::Client,
     /// "http://192.168.1.10:8096", no trailing slash
     pub base: String,
     pub device: Device,
@@ -166,15 +166,15 @@ impl Client {
         header
     }
 
-    fn user_id(&self) -> Result<&str> {
+    pub(crate) fn user_id(&self) -> Result<&str> {
         Ok(&self.session.as_ref().context("not signed in")?.user_id)
     }
 
-    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+    pub(crate) fn request(&self, method: Method, path: &str) -> RequestBuilder {
         self.http.request(method, format!("{}{}", self.base, path)).header("Authorization", self.auth_header())
     }
 
-    async fn send<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T> {
+    pub(crate) async fn send<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T> {
         let response = request.send().await?;
         let status = response.status();
         if status == StatusCode::UNAUTHORIZED {
@@ -184,7 +184,7 @@ impl Client {
         Ok(response.json().await?)
     }
 
-    async fn send_empty(&self, request: RequestBuilder) -> Result<()> {
+    pub(crate) async fn send_empty(&self, request: RequestBuilder) -> Result<()> {
         let response = request.send().await?;
         if response.status() == StatusCode::UNAUTHORIZED {
             bail!(Unauthorized);

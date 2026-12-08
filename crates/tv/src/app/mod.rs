@@ -13,6 +13,9 @@ mod home;
 pub mod i18n;
 mod images;
 mod keyboard;
+#[cfg(not(webos))]
+mod mpv;
+mod player;
 pub mod pointer;
 mod settings;
 mod show;
@@ -27,7 +30,7 @@ use std::time::Instant;
 
 use kipper_jf::model::{Card, Kind};
 
-use crate::gfx::{Font, Rect, Renderer};
+use crate::gfx::{Color, Font, Rect, Renderer};
 use crate::platform::{self, Input, Key};
 use alert::{Alert, AlertAction, Choice};
 use i18n::Text;
@@ -54,9 +57,12 @@ pub enum Nav {
     /// the settings changed: save them and let every page know
     SettingsChanged,
     Alert(Alert),
+    #[allow(dead_code)] // pages may say something passing; none does just now
     Toast(Text),
     /// play an episode, film or song (from where it was left); iteration 1 shows a toast instead
-    Play(#[allow(dead_code)] Card),
+    Play(Card),
+    /// play songs in turn, from the one at the index
+    PlayQueue(Vec<Card>, usize),
 }
 
 pub struct State {
@@ -109,6 +115,12 @@ pub trait Page {
     fn wants_bar(&self) -> bool {
         false
     }
+    /// The page shows video under it (the TV's video window): the frame is cleared to transparent.
+    fn transparent(&self) -> bool {
+        false
+    }
+    /// Each frame, before drawing.
+    fn tick(&mut self, _env: &mut Env) {}
     /// The page is done (a form saved): the app closes it.
     fn finished(&self) -> bool {
         false
@@ -434,7 +446,8 @@ impl KipperApp {
             }
             Nav::Alert(alert) => self.alert = Some(alert),
             Nav::Toast(text) => self.toast(text),
-            Nav::Play(_) => self.toast(show::NO_PLAYER),
+            Nav::Play(card) => self.apply(Nav::Push(Box::new(player::PlayerPage::new(vec![card], 0)))),
+            Nav::PlayQueue(cards, at) => self.apply(Nav::Push(Box::new(player::PlayerPage::new(cards, at)))),
         }
     }
 
@@ -449,7 +462,7 @@ impl KipperApp {
             Kind::Album => Box::new(album::AlbumPage::new(card)),
             Kind::Song => match card.album_id.clone() {
                 Some(id) => Box::new(album::AlbumPage::new(Card { id, kind: Kind::Album, ..card })),
-                None => return self.toast(show::NO_PLAYER),
+                None => return self.apply(Nav::Play(card)),
             },
             Kind::Library => {
                 // a pinned library is its tab
@@ -466,7 +479,7 @@ impl KipperApp {
                 Box::new(grid::GridPage::folder(&card))
             }
             Kind::BoxSet | Kind::Playlist | Kind::Artist => Box::new(grid::GridPage::folder(&card)),
-            Kind::Video => return self.toast(show::NO_PLAYER),
+            Kind::Video => return self.apply(Nav::Play(card)),
         };
         self.apply(Nav::Push(page));
     }
@@ -723,11 +736,15 @@ impl platform::App for KipperApp {
                 return false;
             }
         }
+        if let Some(page) = self.stack.last_mut() {
+            page.tick(&mut Env { worker: &self.worker, state: &mut self.state });
+        }
         if self.stack.last().is_some_and(|page| page.finished()) {
             self.stack.pop();
         }
 
-        gfx.begin(BG);
+        let transparent = self.alert.is_none() && self.stack.last().is_some_and(|page| page.transparent());
+        gfx.begin(if transparent { Color(0.0, 0.0, 0.0, 0.0) } else { BG });
         let t = (now - self.started).as_secs_f32();
         self.drawn = self.hits.take();
         let mut ui = Ui { gfx, images: &mut self.images, worker: &self.worker, dt, t, hits: &mut self.hits };
@@ -864,8 +881,7 @@ mod tests {
         assert_eq!(app.stack.len(), 3, "a series page, an album page and a library grid");
         let video = Card { id: "v".into(), kind: Kind::Video, ..Default::default() };
         app.open(video);
-        assert_eq!(app.stack.len(), 3, "a video has no page of its own yet: it says playback is coming");
-        assert!(app.message.is_some());
+        assert_eq!(app.stack.len(), 4, "a video opens the player");
     }
 
     #[test]

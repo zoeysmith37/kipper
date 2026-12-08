@@ -11,15 +11,13 @@ use crate::gfx::{Color, Font, Icon, Rect};
 use crate::platform::Key;
 
 use super::feed::DETAIL_SHADE;
-use super::i18n::{Text, t, tr};
+use super::i18n::{t, tr};
 use super::pointer::{self, Spot};
 use super::theme::*;
 use super::ui::{Backdrop, HeroSize, HeroView, Look, Ui, row_arrow_spots, row_scroll};
 use super::worker::{Command, Event, Query};
 use super::{Env, Nav, Page, State};
 
-/// Until iteration 2 brings the player.
-pub const NO_PLAYER: Text = Text::Key("Playback arrives in the next version of Kipper.");
 
 /// The pointer's areas: an action (by its place in the row), a season tab, a tool (mark, sort), an episode, a
 /// card of Similar.
