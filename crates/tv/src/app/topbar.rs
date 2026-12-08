@@ -63,6 +63,8 @@ impl Tab {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Item {
     Tab(Tab),
+    /// the music playing: opens Now Playing
+    Music,
     Avatar,
 }
 
@@ -138,6 +140,9 @@ impl TopBar {
             .collect();
         self.items.extend((0..state.settings.pinned.len().min(8)).map(|i| Item::Tab(Tab::Pinned(i as u8))));
         self.items.push(Item::Tab(Tab::Search));
+        if state.music.is_some() {
+            self.items.push(Item::Music);
+        }
         self.items.push(Item::Avatar);
         self.focus = focused.and_then(|item| self.items.iter().position(|i| *i == item)).unwrap_or(0);
     }
@@ -212,6 +217,7 @@ impl TopBar {
                 Item::Tab(tab) if tab == self.tab => return BarNav::Down,
                 Item::Tab(tab) => return BarNav::Show(tab),
                 Item::Avatar => self.menu = Some(0),
+                Item::Music => return BarNav::Nav(Nav::Push(Box::new(super::music::NowPlayingPage::new(super::music::Panel::Queue)))),
             },
             Key::Back => return BarNav::Back,
             _ => {}
@@ -227,14 +233,14 @@ impl TopBar {
         // current doesn't move the others)
         let names: Vec<String> = self.items.iter().map(|item| match item {
             Item::Tab(tab) => name(*tab, state),
-            Item::Avatar => String::new(),
+            Item::Music | Item::Avatar => String::new(),
         }).collect();
         let widths: Vec<f32> = self
             .items
             .iter()
             .zip(&names)
             .filter_map(|(item, name)| match item {
-                Item::Tab(Tab::Search) => Some(PILL_H),
+                Item::Tab(Tab::Search) | Item::Music => Some(PILL_H),
                 Item::Tab(_) => Some(ui.gfx.measure(Font::SemiBold, TAB_FONT, name) + 2.0 * PILL_PAD),
                 Item::Avatar => None,
             })
@@ -244,6 +250,22 @@ impl TopBar {
         material(ui, track, false);
         let mut x = track.x + TRACK_PAD;
         for (index, (item, w)) in self.items.iter().zip(&widths).enumerate() {
+            if *item == Item::Music {
+                let pill = Rect::new(x, BAND_Y + TRACK_PAD, PILL_H, PILL_H);
+                ui.hit(pill, Spot::new(0, 0, index));
+                let look = Look::new(focused && index == self.focus && self.menu.is_none(), false);
+                let (fill, ink) = tab_colors(look);
+                if let Some(fill) = fill {
+                    ui.gfx.rect(pill, PILL_H / 2.0, fill);
+                }
+                let paused = state.music.as_ref().is_some_and(|m| m.paused);
+                // the note pulses gently while it plays
+                let glow = if paused { 1.0 } else { 0.75 + 0.25 * (ui.t * 3.0).sin().abs() };
+                let ink = if look.focused { ink } else { Color(ACCENT.0, ACCENT.1, ACCENT.2, glow) };
+                ui.gfx.icon_centered(Icon::Note, pill.x + PILL_H / 2.0, mid, 28.0, ink);
+                x += w + PILL_GAP;
+                continue;
+            }
             let Item::Tab(tab) = item else { continue };
             let look = Look::new(focused && index == self.focus && self.menu.is_none(), *tab == self.tab);
             let pill = Rect::new(x, BAND_Y + TRACK_PAD, *w, PILL_H);

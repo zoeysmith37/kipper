@@ -92,6 +92,8 @@ pub struct Item {
     pub official_rating: Option<String>,
     pub community_rating: Option<f32>,
     pub run_time_ticks: Option<i64>,
+    /// "flac", "mp3", "mkv"…
+    pub container: Option<String>,
     /// an episode's number, a track's number
     pub index_number: Option<u32>,
     /// an episode's season number, a track's disc

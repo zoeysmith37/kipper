@@ -15,6 +15,7 @@ mod images;
 mod keyboard;
 #[cfg(not(webos))]
 mod mpv;
+pub mod music;
 mod player;
 pub mod pointer;
 mod settings;
@@ -63,6 +64,8 @@ pub enum Nav {
     Play(Card),
     /// play songs in turn, from the one at the index
     PlayQueue(Vec<Card>, usize),
+    /// steer the music playing
+    Music(music::MusicAction),
 }
 
 pub struct State {
@@ -71,6 +74,8 @@ pub struct State {
     pub account: Option<Account>,
     /// bumped when something was marked watched or played: pages showing progress reload when it moves
     pub watched: u64,
+    /// the music playing, as it stands this frame
+    pub music: Option<music::NowPlaying>,
 }
 
 /// What a page gets to act with.
@@ -121,6 +126,10 @@ pub trait Page {
     }
     /// Each frame, before drawing.
     fn tick(&mut self, _env: &mut Env) {}
+    /// The page fills the screen with its own playback (video, Now Playing): no mini bar over it.
+    fn hides_music_bar(&self) -> bool {
+        false
+    }
     /// The page is done (a form saved): the app closes it.
     fn finished(&self) -> bool {
         false
@@ -155,6 +164,7 @@ pub struct KipperApp {
     state: State,
     /// pages over the screen, the last one shown
     stack: Vec<Box<dyn Page>>,
+    music: music::Music,
     alert: Option<Alert>,
     message: Option<(Text, Instant)>,
     last: Instant,
@@ -191,8 +201,9 @@ impl KipperApp {
             worker,
             images: Images::default(),
             screen: Screen::starting(),
-            state: State { settings, account: None, watched: 0 },
+            state: State { settings, account: None, watched: 0, music: None },
             stack: Vec::new(),
+            music: music::Music::default(),
             alert: None,
             message: None,
             last: Instant::now(),
@@ -218,6 +229,9 @@ impl KipperApp {
     }
 
     fn handle_event(&mut self, event: Event) {
+        if self.music.event(&event, &self.worker) {
+            return;
+        }
         match event {
             Event::NeedsServer { last } => {
                 self.stack.clear();
@@ -446,8 +460,14 @@ impl KipperApp {
             }
             Nav::Alert(alert) => self.alert = Some(alert),
             Nav::Toast(text) => self.toast(text),
-            Nav::Play(card) => self.apply(Nav::Push(Box::new(player::PlayerPage::new(vec![card], 0)))),
-            Nav::PlayQueue(cards, at) => self.apply(Nav::Push(Box::new(player::PlayerPage::new(cards, at)))),
+            Nav::Play(card) if card.kind == Kind::Song => self.music.play(vec![card], 0, &self.worker),
+            Nav::Play(card) => {
+                // a video takes over from the music
+                self.music.stop(&self.worker);
+                self.apply(Nav::Push(Box::new(player::PlayerPage::new(vec![card], 0))));
+            }
+            Nav::PlayQueue(cards, at) => self.music.play(cards, at, &self.worker),
+            Nav::Music(action) => self.music.act(action, &self.worker),
         }
     }
 
@@ -598,6 +618,8 @@ impl KipperApp {
                     alert.hover(hit.spot);
                 }
             }
+            // the mini bar's buttons take clicks, not the focus
+            Layer::Bar if hit.spot.area == music::BAR_AREA => {}
             Layer::Bar => {
                 if self.stack.last().is_none_or(|page| page.wants_bar())
                     && let Screen::Main(main) = &mut self.screen
@@ -639,6 +661,10 @@ impl KipperApp {
             }
             return true;
         };
+        if hit.layer == Layer::Bar && hit.spot.area == music::BAR_AREA {
+            self.apply(music::bar_click(hit.spot.index));
+            return true;
+        }
         let keep = match hit.act {
             Act::Nothing => true,
             Act::Press(key) => self.handle_key(key),
@@ -742,6 +768,14 @@ impl platform::App for KipperApp {
         if self.stack.last().is_some_and(|page| page.finished()) {
             self.stack.pop();
         }
+        // the music moves on, and every page sees where it is
+        self.music.tick(&self.worker);
+        let music = self.music.snapshot();
+        let changed = music.is_some() != self.state.music.is_some();
+        self.state.music = music;
+        if changed && let Screen::Main(main) = &mut self.screen {
+            main.bar.settings_changed(&self.state);
+        }
 
         let transparent = self.alert.is_none() && self.stack.last().is_some_and(|page| page.transparent());
         gfx.begin(if transparent { Color(0.0, 0.0, 0.0, 0.0) } else { BG });
@@ -779,6 +813,14 @@ impl platform::App for KipperApp {
                 }
             }
         }
+        // the mini bar, over any page that isn't playing something itself
+        if let (Some(now), Screen::Main(_)) = (&self.state.music, &self.screen)
+            && !self.stack.last().is_some_and(|page| page.hides_music_bar())
+        {
+            ui.hits.layer = Layer::Bar;
+            music::draw_bar(&mut ui, now);
+            ui.hits.layer = Layer::Page;
+        }
         if let Some(alert) = &self.alert {
             ui.hits.layer = Layer::Alert;
             alert.draw(&mut ui);
@@ -813,7 +855,7 @@ pub(crate) mod testing {
     }
 
     pub fn state() -> State {
-        State { settings: Settings::load(&dir()), account: None, watched: 0 }
+        State { settings: Settings::load(&dir()), account: None, watched: 0, music: None }
     }
 
     /// The commands sent so far.

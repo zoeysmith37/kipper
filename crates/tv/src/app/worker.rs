@@ -75,6 +75,10 @@ pub struct Server {
 pub enum Command {
     /// how to play an item (with this audio track, else the default)
     Stream { key: u64, item_id: String, audio: Option<i32>, start: Option<f64> },
+    /// songs like this one (a song, album or artist), to play
+    InstantMix(String),
+    /// a song's lyrics
+    Lyrics { key: u64, item_id: String },
     /// an item's intro, credits and so on
     Segments { key: u64, item_id: String },
     /// the episode after this one
@@ -122,6 +126,9 @@ pub enum Query {
 pub enum Event {
     Stream { key: u64, stream: std::result::Result<Box<kipper_jf::playback::Stream>, Text> },
     Segments { key: u64, segments: Vec<kipper_jf::playback::Segment> },
+    /// an Instant Mix to play
+    InstantMix(Vec<Card>),
+    Lyrics { key: u64, lines: Vec<(Option<f64>, String)> },
     NextEpisode { key: u64, card: Option<Box<Card>> },
     Subtitle { key: u64, track: Option<kipper_jf::subtitles::Track> },
     /// no session: the server screen (with the last server's address, if there was one)
@@ -538,6 +545,24 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
             let _ = shared.events.send(Event::Favourite(id, if result.is_ok() { on } else { !on }));
             result?;
         }
+        Command::InstantMix(id) => {
+            let cards = match backend(shared).await? {
+                Backend::Server(client) => Card::from_items(&client.instant_mix(&id).await?, &client.base),
+                Backend::Demo => Vec::new(),
+            };
+            if cards.is_empty() {
+                let _ = shared.events.send(Event::Info(Text::Key("Nothing to mix from here.")));
+            } else {
+                let _ = shared.events.send(Event::InstantMix(cards));
+            }
+        }
+        Command::Lyrics { key, item_id } => {
+            let lines = match backend(shared).await? {
+                Backend::Server(client) => client.lyrics(&item_id).await,
+                Backend::Demo => Vec::new(),
+            };
+            let _ = shared.events.send(Event::Lyrics { key, lines });
+        }
         Command::Segments { key, item_id } => {
             let segments = match backend(shared).await? {
                 Backend::Server(client) => client.segments(&item_id).await,
@@ -562,7 +587,23 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
             let profile = if cfg!(webos) { kipper_jf::playback::Profile::LgTv } else { kipper_jf::playback::Profile::Desktop };
             let stream = match backend(shared).await? {
                 Backend::Server(client) => client.stream(&item_id, profile, audio, start).await.map(Box::new).map_err(|e| short_error(&e)),
-                Backend::Demo => Err(Text::Key("The demo library has nothing to play.")),
+                // for trying the players out: a local file stands in for every demo item
+                Backend::Demo => match std::env::var("KIPPER_DEMO_AUDIO") {
+                    Ok(path) => Ok(Box::new(kipper_jf::playback::Stream {
+                        offset_secs: 0.0,
+                        item_id: item_id.clone(),
+                        media_source_id: item_id.clone(),
+                        play_session_id: String::new(),
+                        url: path,
+                        method: kipper_jf::playback::PlayMethod::DirectPlay,
+                        duration_secs: 240.0,
+                        resume_secs: 0.0,
+                        subtitles: Vec::new(),
+                        audio: Vec::new(),
+                        video: false,
+                    })),
+                    Err(_) => Err(Text::Key("The demo library has nothing to play.")),
+                },
             };
             let _ = shared.events.send(Event::Stream { key, stream });
         }

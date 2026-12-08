@@ -164,6 +164,7 @@ fn title_card(title: &Title, kind: Kind) -> Card {
         rating: Some(title.rating),
         date: Some(format!("{}-0{}-1{}T12:00:00Z", title.year, title.id.len() % 9 + 1, title.name.len() % 10)),
         artist: None,
+        artist_id: None,
         genres: title.genres.iter().map(|g| g.to_string()).collect(),
         collection: None,
         album_id: None,
@@ -182,6 +183,7 @@ fn album_card(album: &AlbumDef) -> Card {
         poster: Some(art("square", album.id)),
         blur: Some(album.id.into()),
         favourite: favourite(album.id),
+        artist_id: Some(format!("ar-{}", album.artist)),
         artist: Some(album.artist.into()),
         genres: vec!["Folk".into()],
         date: Some(format!("{}-05-01T12:00:00Z", album.year)),
@@ -373,6 +375,7 @@ pub fn album(id: &str) -> Result<Album> {
             duration_secs: *secs,
             artist: Some(album.artist.into()),
             favourite: index == 1,
+            container: Some("FLAC".into()),
         })
         .collect();
     Ok(Album { card: album_card(album), tracks })

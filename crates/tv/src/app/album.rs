@@ -1,7 +1,8 @@
-//! An album's page, as the mockup has it: the artist's backdrop darkened behind, the cover on the left, and on the
-//! right the album's name, its artist and facts, Play / Shuffle / Favourite, then the tracks. Playing waits for
-//! iteration 2; the page is here so music browses like everything else.
+//! An album's page, as the mockup has it: the artist's backdrop darkened behind, the cover on the left with the
+//! artist's other albums under it, and on the right the album's name, its artist and facts (with the file format),
+//! Play / Shuffle / Instant mix / Favourite, then the tracks, the one playing marked. Left goes to "More by".
 
+use kipper_jf::api::Browse;
 use kipper_jf::model::{Album, Card, POSTER_WIDTH};
 
 use crate::gfx::{Color, Font, Icon, Rect};
@@ -13,11 +14,12 @@ use super::pointer::{self, Spot};
 use super::show::{glass_circle, glass_pill};
 use super::theme::*;
 use super::ui::{Backdrop, Look, Ui, duration_text, track_time};
-use super::worker::{Command, Event};
+use super::worker::{Command, Event, Query, next_key};
 use super::{Env, Nav, Page, State};
 
 const ACTION_AREA: u8 = 60;
 const TRACK_AREA: u8 = 61;
+const MORE_AREA: u8 = 62;
 
 const COVER: f32 = 440.0;
 const RIGHT_X: f32 = PAD + COVER + 64.0;
@@ -27,6 +29,7 @@ const ROW_H: f32 = 62.0;
 enum Zone {
     Actions,
     Tracks,
+    More,
 }
 
 pub struct AlbumPage {
@@ -38,6 +41,10 @@ pub struct AlbumPage {
     action: usize,
     track: usize,
     scroll: f32,
+    /// the artist's other albums
+    more: Vec<Card>,
+    more_key: u64,
+    more_focus: usize,
 }
 
 impl AlbumPage {
@@ -77,7 +84,7 @@ impl AlbumPage {
     }
 
     pub fn new(card: Card) -> AlbumPage {
-        AlbumPage { card, album: None, failed: false, backdrop: Backdrop::default(), zone: Zone::Actions, action: 0, track: 0, scroll: 0.0 }
+        AlbumPage { card, album: None, failed: false, backdrop: Backdrop::default(), zone: Zone::Actions, action: 0, track: 0, scroll: 0.0, more: Vec::new(), more_key: next_key(), more_focus: 0 }
     }
 
     fn favourite(&self) -> bool {
@@ -92,9 +99,18 @@ impl Page for AlbumPage {
         }
     }
 
-    fn event(&mut self, event: &Event, _env: &mut Env) {
+    fn event(&mut self, event: &Event, env: &mut Env) {
         match event {
-            Event::Album(album) if album.card.id == self.card.id => self.album = Some(album.clone()),
+            Event::Album(album) if album.card.id == self.card.id => {
+                self.album = Some(album.clone());
+                if let Some(artist) = album.card.artist_id.clone() {
+                    let browse = Browse { types: "MusicAlbum".into(), artist: Some(artist), recursive: true, ..Default::default() };
+                    env.worker.send(Command::Grid { key: self.more_key, query: Query::Browse(browse), start: 0, count: 6 });
+                }
+            }
+            Event::Grid { key, page, .. } if *key == self.more_key => {
+                self.more = page.cards.iter().filter(|c| c.id != self.card.id).take(2).cloned().collect();
+            }
             Event::AlbumFailed(id) if *id == self.card.id => self.failed = true,
             Event::Favourite(id, on) => {
                 if let Some(album) = self.album.as_mut() {
@@ -114,7 +130,11 @@ impl Page for AlbumPage {
         match spot.area {
             ACTION_AREA => {
                 self.zone = Zone::Actions;
-                self.action = spot.index.min(2);
+                self.action = spot.index.min(3);
+            }
+            MORE_AREA => {
+                self.zone = Zone::More;
+                self.more_focus = spot.index;
             }
             TRACK_AREA => {
                 self.zone = Zone::Tracks;
@@ -128,11 +148,24 @@ impl Page for AlbumPage {
         let tracks = self.album.as_ref().map_or(0, |a| a.tracks.len());
         match (self.zone, key) {
             (_, Key::Back) => return Nav::Back,
+            (Zone::Actions, Key::Left) if self.action == 0 && !self.more.is_empty() => {
+                self.zone = Zone::More;
+                self.more_focus = (self.more.len() - 1).min(1);
+            }
+            (Zone::Tracks, Key::Left) if !self.more.is_empty() => {
+                self.zone = Zone::More;
+                self.more_focus = (self.more.len() - 1).min(1);
+            }
+            (Zone::More, Key::Left) => self.more_focus = 0,
+            (Zone::More, Key::Right) if self.more_focus + 1 < self.more.len() => self.more_focus += 1,
+            (Zone::More, Key::Right) => self.zone = Zone::Actions,
+            (Zone::More, Key::Ok) => return self.more.get(self.more_focus).cloned().map_or(Nav::Stay, Nav::Open),
             (Zone::Actions, Key::Left) => self.action = self.action.saturating_sub(1),
-            (Zone::Actions, Key::Right) => self.action = (self.action + 1).min(2),
+            (Zone::Actions, Key::Right) => self.action = (self.action + 1).min(3),
             (Zone::Actions, Key::Down) if tracks > 0 => self.zone = Zone::Tracks,
             (Zone::Actions, Key::Ok) => match self.action {
-                2 => {
+                2 => env.worker.send(Command::InstantMix(self.card.id.clone())),
+                3 => {
                     let on = !self.favourite();
                     if let Some(album) = self.album.as_mut() {
                         album.card.favourite = on;
@@ -150,7 +183,7 @@ impl Page for AlbumPage {
         Nav::Stay
     }
 
-    fn draw(&mut self, ui: &mut Ui, _state: &State, focused: bool) {
+    fn draw(&mut self, ui: &mut Ui, state: &State, focused: bool) {
         let card = self.album.as_ref().map(|a| a.card.clone()).unwrap_or_else(|| self.card.clone());
         // the artist's backdrop, else the cover itself stretched behind (darkened by the shade)
         let behind = card.backdrop.clone().or(card.poster.clone());
@@ -161,6 +194,21 @@ impl Page for AlbumPage {
         let cover = Rect::new(PAD, top, COVER, COVER);
         ui.gfx.rect(cover.inset(-2.0), RADIUS + 2.0, Color(0.0, 0.0, 0.0, 0.35));
         ui.picture_blurred(card.poster.as_deref(), card.blur.as_deref(), cover, RADIUS, 1.0, POSTER_WIDTH.max(480));
+        // the artist's other albums, under the cover
+        if !self.more.is_empty() {
+            let y = top + COVER + 36.0;
+            let artist = card.artist.clone().unwrap_or_default();
+            ui.gfx.text(Font::Bold, 24.0, PAD, y, &tr!("More by {}", artist), TEXT, Some(COVER));
+            for (index, other) in self.more.iter().enumerate() {
+                let r = Rect::new(PAD + index as f32 * 232.0, y + 48.0, 208.0, 208.0);
+                let focus = focused && self.zone == Zone::More && self.more_focus == index;
+                if focus {
+                    ui.gfx.rect(r.inset(-6.0), 18.0, TEXT);
+                }
+                ui.picture_blurred(other.poster.as_deref(), other.blur.as_deref(), r, 12.0, 1.0, 320);
+                ui.hit(r, Spot::new(MORE_AREA, 0, index));
+            }
+        }
 
         if self.failed {
             ui.gfx.text(Font::Bold, 48.0, RIGHT_X, top + 40.0, t("Couldn’t load"), TEXT, None);
@@ -191,7 +239,20 @@ impl Page for AlbumPage {
             }
         }
         facts.extend(card.genres.iter().take(2).cloned());
-        ui.gfx.text(Font::Regular, 23.0, RIGHT_X, y + 10.0, &facts.join("  ·  "), MUTED, Some(width));
+        let facts = facts.join("  ·  ");
+        let fw = ui.gfx.text(Font::Regular, 23.0, RIGHT_X, y + 10.0, &facts, MUTED, Some(width));
+        // the format: how it plays when it's playing, else the files' own
+        let playing_here = state.music.as_ref().filter(|m| m.card().album_id.as_deref() == Some(self.card.id.as_str()));
+        let badge = playing_here
+            .and_then(|m| m.quality.clone())
+            .or_else(|| self.album.as_ref().and_then(|a| a.tracks.first()).and_then(|t| t.container.clone()));
+        if let Some(badge) = badge {
+            let bw = ui.gfx.measure(Font::SemiBold, 19.0, &badge) + 28.0;
+            let r = Rect::new(RIGHT_X + fw + 18.0, y + 6.0, bw, 34.0);
+            ui.gfx.rect(r, 17.0, ACCENT);
+            ui.gfx.rect(r.inset(2.0), 15.0, Color(0.06, 0.07, 0.08, 1.0));
+            ui.gfx.text(Font::SemiBold, 19.0, r.x + 14.0, r.y + 6.0, &badge, ACCENT, None);
+        }
         y += 62.0;
 
         // Play, Shuffle, Favourite
@@ -202,12 +263,16 @@ impl Page for AlbumPage {
         ui.hit(Rect::new(x, y, w, 64.0), Spot::new(ACTION_AREA, 0, 0));
         x += w + 16.0;
         let shuffle = Look::new(in_actions && self.action == 1, false);
-        let w = shuffle_pill(ui, x, y, shuffle);
+        let w = text_pill(ui, x, y, t("Shuffle"), shuffle);
         ui.hit(Rect::new(x, y, w, 64.0), Spot::new(ACTION_AREA, 0, 1));
         x += w + 16.0;
-        glass_circle(ui, x + 32.0, y + 32.0, Icon::Heart, Look::new(in_actions && self.action == 2, self.favourite()));
-        ui.hit(Rect::new(x, y, 64.0, 64.0), Spot::new(ACTION_AREA, 0, 2));
-        if in_actions && self.action == 2 {
+        let mix = Look::new(in_actions && self.action == 2, false);
+        let w = text_pill(ui, x, y, t("Instant mix"), mix);
+        ui.hit(Rect::new(x, y, w, 64.0), Spot::new(ACTION_AREA, 0, 2));
+        x += w + 16.0;
+        glass_circle(ui, x + 32.0, y + 32.0, Icon::Heart, Look::new(in_actions && self.action == 3, self.favourite()));
+        ui.hit(Rect::new(x, y, 64.0, 64.0), Spot::new(ACTION_AREA, 0, 3));
+        if in_actions && self.action == 3 {
             let hint = if self.favourite() { t("Remove from favourites") } else { t("Add to favourites") };
             ui.gfx.text(Font::SemiBold, 20.0, x + 84.0, y + 20.0, hint, MUTED, None);
         }
@@ -215,7 +280,9 @@ impl Page for AlbumPage {
 
         // the tracks: the focused one on a light plate, sliding to keep it in view
         let list_top = y;
-        let list_h = 1080.0 - 40.0 - list_top;
+        // the list stops above the mini bar while music plays
+        let bottom = if state.music.is_some() { super::music::BAR_TOP - 16.0 } else { 1080.0 - 40.0 };
+        let list_h = bottom - list_top;
         let Some(album) = &self.album else {
             for row in 0..5 {
                 ui.skeleton(Rect::new(RIGHT_X, list_top + row as f32 * ROW_H + 10.0, width * 0.6, 26.0), 8.0);
@@ -243,10 +310,12 @@ impl Page for AlbumPage {
                 _ => String::new(),
             };
             let cy = row.y + row.h / 2.0;
+            let playing = state.music.as_ref().is_some_and(|m| m.card().id == track.id);
+            let number = if playing { "▶".to_string() } else { number };
             let nw = ui.gfx.measure(Font::SemiBold, 24.0, &number);
-            ui.gfx.text(Font::SemiBold, 24.0, row.x + 64.0 - nw, cy - 15.0, &number, DIM, None);
-            let font = if focus { Font::SemiBold } else { Font::Regular };
-            ui.gfx.text(font, 25.0, row.x + 92.0, cy - 16.0, &track.name, TEXT, Some(row.w - 92.0 - 180.0));
+            ui.gfx.text(Font::SemiBold, 24.0, row.x + 64.0 - nw, cy - 15.0, &number, if playing { ACCENT } else { DIM }, None);
+            let font = if focus || playing { Font::SemiBold } else { Font::Regular };
+            ui.gfx.text(font, 25.0, row.x + 92.0, cy - 16.0, &track.name, if playing { ACCENT } else { TEXT }, Some(row.w - 92.0 - 180.0));
             if track.favourite {
                 ui.gfx.icon(Icon::Heart, row.x + row.w - 150.0, cy - 11.0, 22.0, ACCENT);
             }
@@ -258,9 +327,8 @@ impl Page for AlbumPage {
     }
 }
 
-/// "⤨ Shuffle": a pill like Play, with its own icon.
-fn shuffle_pill(ui: &mut Ui, x: f32, y: f32, look: Look) -> f32 {
-    let label = t("Shuffle");
+/// A pill like Play, in the glass style: Shuffle, Instant mix.
+fn text_pill(ui: &mut Ui, x: f32, y: f32, label: &str, look: Look) -> f32 {
     let w = ui.gfx.measure(Font::SemiBold, 23.0, label) + 60.0;
     let mut r = Rect::new(x, y, w, 64.0);
     if look.focused {

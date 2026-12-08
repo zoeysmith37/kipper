@@ -339,6 +339,35 @@ impl Client {
         Ok(result.items.into_iter().find(|item| item.id != item_id))
     }
 
+    /// Songs like this one (or this album's, or artist's): Jellyfin's Instant Mix.
+    pub async fn instant_mix(&self, id: &str) -> Result<Vec<crate::dto::Item>> {
+        let params = [
+            ("userId", self.user_id()?.to_string()),
+            ("limit", "60".to_string()),
+            ("fields", "Genres".to_string()),
+            ("enableImageTypes", "Primary,Backdrop".to_string()),
+        ];
+        let result: crate::dto::QueryResult = self.get(&format!("/Items/{id}/InstantMix"), &params).await?;
+        Ok(result.items)
+    }
+
+    /// A song's lyrics: lines, each with its start in seconds when they're synced. Empty when there are none.
+    pub async fn lyrics(&self, id: &str) -> Vec<(Option<f64>, String)> {
+        #[derive(Deserialize, Default)]
+        #[serde(rename_all = "PascalCase", default)]
+        struct Line {
+            text: String,
+            start: Option<i64>,
+        }
+        #[derive(Deserialize, Default)]
+        #[serde(rename_all = "PascalCase", default)]
+        struct Reply {
+            lyrics: Vec<Line>,
+        }
+        let reply: Reply = self.get(&format!("/Audio/{id}/Lyrics"), &[]).await.unwrap_or_default();
+        reply.lyrics.into_iter().map(|line| (line.start.map(|t| t as f64 / TICKS), line.text)).collect()
+    }
+
     /// A subtitle file's bytes.
     pub async fn fetch(&self, url: &str) -> Result<Vec<u8>> {
         Ok(self.http.get(url).send().await?.error_for_status()?.bytes().await?.to_vec())

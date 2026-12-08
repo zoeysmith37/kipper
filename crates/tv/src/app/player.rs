@@ -27,7 +27,7 @@ use super::worker::{Command, Event, Phase, next_key};
 use super::{Env, Nav, Page, State};
 
 /// The engine underneath.
-enum Engine {
+pub(super) enum Engine {
     #[cfg(webos)]
     Tv(kipper_player::uri::UriPlayer),
     #[cfg(not(webos))]
@@ -35,7 +35,22 @@ enum Engine {
 }
 
 impl Engine {
-    fn status(&mut self) -> kipper_player::Status {
+    /// Opens `url` from `from`: on the TV through its media service (into `window` for video), on the desktop in
+    /// mpv (with `subs` beside it).
+    #[allow(unused_variables)]
+    pub(super) fn open(url: &str, title: &str, from: Duration, video: bool, window: Option<&str>, subs: &[String]) -> Result<Engine, String> {
+        #[cfg(webos)]
+        {
+            kipper_player::uri::UriPlayer::start(url, &crate::platform::app_id(), window, from).map(Engine::Tv).map_err(|e| format!("{e:#}"))
+        }
+        #[cfg(not(webos))]
+        {
+            let options = super::mpv::Options { url, title, from, video, subtitles: subs };
+            super::mpv::Mpv::start(options).map(Engine::Mpv).map_err(|e| format!("{e:#}"))
+        }
+    }
+
+    pub(super) fn status(&mut self) -> kipper_player::Status {
         match self {
             #[cfg(webos)]
             Engine::Tv(player) => player.status(),
@@ -43,7 +58,7 @@ impl Engine {
             Engine::Mpv(mpv) => mpv.status(),
         }
     }
-    fn pause(&self) {
+    pub(super) fn pause(&self) {
         match self {
             #[cfg(webos)]
             Engine::Tv(player) => player.pause(),
@@ -51,7 +66,7 @@ impl Engine {
             Engine::Mpv(mpv) => mpv.pause(),
         }
     }
-    fn resume(&self) {
+    pub(super) fn resume(&self) {
         match self {
             #[cfg(webos)]
             Engine::Tv(player) => player.resume(),
@@ -59,7 +74,7 @@ impl Engine {
             Engine::Mpv(mpv) => mpv.resume(),
         }
     }
-    fn seek(&self, to: Duration) {
+    pub(super) fn seek(&self, to: Duration) {
         match self {
             #[cfg(webos)]
             Engine::Tv(player) => player.seek(to),
@@ -328,6 +343,10 @@ impl Page for PlayerPage {
         if self.stream.is_none() {
             self.ask(env, None);
         }
+    }
+
+    fn hides_music_bar(&self) -> bool {
+        true
     }
 
     fn transparent(&self) -> bool {

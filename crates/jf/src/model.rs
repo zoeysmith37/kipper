@@ -130,6 +130,8 @@ pub struct Card {
     pub date: Option<String>,
     /// An album's or song's artist.
     pub artist: Option<String>,
+    /// That artist's id, for their other albums.
+    pub artist_id: Option<String>,
     pub genres: Vec<String>,
     /// A library's kind ("movies", "tvshows", "music"…).
     pub collection: Option<String>,
@@ -239,6 +241,7 @@ impl Card {
             rating: item.community_rating.filter(|r| *r > 0.0),
             date: item.premiere_date.clone().or(item.date_created.clone()),
             artist: item.album_artist.clone().or_else(|| item.album_artists.first().map(|a| a.name.clone())).or_else(|| item.artists.first().cloned()),
+            artist_id: item.album_artists.first().map(|a| a.id.clone()),
             genres: item.genres.clone(),
             collection: item.collection_type.clone(),
         })
@@ -278,6 +281,8 @@ pub struct Track {
     pub duration_secs: u32,
     pub artist: Option<String>,
     pub favourite: bool,
+    /// "FLAC", "MP3"…
+    pub container: Option<String>,
 }
 
 impl Track {
@@ -290,6 +295,7 @@ impl Track {
             duration_secs: item.run_time_ticks.map(|ticks| (ticks / 10_000_000).max(0) as u32).unwrap_or(0),
             artist: item.artists.first().cloned().or(item.album_artist.clone()),
             favourite: item.user_data.as_ref().is_some_and(|u| u.is_favorite),
+            container: item.container.as_ref().map(|c| c.to_ascii_uppercase()),
         }
     }
 }
