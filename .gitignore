@@ -2,3 +2,4 @@ target/
 build/
 .DS_Store
 assets/icons/sf-symbols.json
+assets/fonts/fallback/

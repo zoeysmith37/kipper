@@ -12,6 +12,8 @@ kipper-jf = { path = "../jf" }
 fontdue = "0.9.5"
 futures-util = "0.3.34"
 glow = "0.18.0"
+memmap2 = "0.9"
+ttf-parser = "0.25"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }

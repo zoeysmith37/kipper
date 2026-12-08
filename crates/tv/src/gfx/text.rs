@@ -1,6 +1,6 @@
 //! Text: Inter rasterised by fontdue into one atlas texture, glyph by glyph as they're first drawn, at the
 //! framebuffer's pixel size so text is sharp. Layout is single lines (with an ellipsis) and greedy word wrap — all
-//! the UI needs.
+//! the UI needs. Characters Inter lacks come from the fallback fonts (`fallback.rs`).
 
 use std::collections::HashMap;
 
@@ -9,6 +9,7 @@ use fontdue::{Font as FontFace, FontSettings};
 use glow::HasContext;
 
 use super::Texture;
+use super::fallback::Fallback;
 use super::icons::{self, Icon};
 
 /// Atlas side at 1080p; twice that from 2x up, where glyphs take four times the room.
@@ -61,6 +62,8 @@ pub struct TextAtlas {
     /// rows of the atlas changed since the last upload
     dirty: Option<(u32, u32)>,
     scale: f32,
+    /// found the first time Inter lacks a character
+    fallback: Option<Fallback>,
 }
 
 fn face_index(font: Font) -> usize {
@@ -94,6 +97,7 @@ impl TextAtlas {
             shelf_h: 0,
             dirty: None,
             scale: 1.0,
+            fallback: None,
         })
     }
 
@@ -146,6 +150,31 @@ impl TextAtlas {
         let px = self.px(size);
         if let Some(glyph) = self.glyphs.get(&(font, ch, px)) {
             return *glyph;
+        }
+        let face = &self.faces[face_index(font)];
+        if face.lookup_glyph_index(ch) == 0 && !ch.is_whitespace() && !ch.is_control() {
+            let bold = match font {
+                Font::Regular => 0.0,
+                Font::SemiBold => 0.018,
+                Font::Bold => 0.032,
+            };
+            let drawn = self.fallback.get_or_insert_with(Fallback::find).draw(ch, px as f32, bold);
+            if let Some(drawn) = drawn {
+                let mut cell = None;
+                if drawn.width > 0 && drawn.height > 0 {
+                    let uv = self.place(drawn.width, drawn.height, &drawn.coverage);
+                    cell = Some(Cell {
+                        left: drawn.left as f32 / self.scale,
+                        top: drawn.top as f32 / self.scale,
+                        width: drawn.width as f32 / self.scale,
+                        height: drawn.height as f32 / self.scale,
+                        uv,
+                    });
+                }
+                let glyph = Glyph { cell, advance: drawn.advance / self.scale };
+                self.glyphs.insert((font, ch, px), glyph);
+                return glyph;
+            }
         }
         let (metrics, coverage) = self.faces[face_index(font)].rasterize(ch, px as f32);
         let advance = metrics.advance_width / self.scale;

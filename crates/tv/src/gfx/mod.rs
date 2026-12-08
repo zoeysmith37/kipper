@@ -11,6 +11,7 @@
 // build uses only its own half of the platform layer.
 #![allow(dead_code)]
 
+mod fallback;
 pub mod icons;
 pub mod text;
 
