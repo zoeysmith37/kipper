@@ -74,7 +74,11 @@ pub struct Server {
 #[derive(Debug)]
 pub enum Command {
     /// how to play an item (with this audio track, else the default)
-    Stream { key: u64, item_id: String, audio: Option<i32> },
+    Stream { key: u64, item_id: String, audio: Option<i32>, start: Option<f64> },
+    /// an item's intro, credits and so on
+    Segments { key: u64, item_id: String },
+    /// the episode after this one
+    NextEpisode { key: u64, series_id: String, item_id: String },
     /// a subtitle file, read into cues
     Subtitle { key: u64, url: String, format: String },
     /// where playback is, for the server: `start`, progress, or `stopped`
@@ -117,6 +121,8 @@ pub enum Query {
 
 pub enum Event {
     Stream { key: u64, stream: std::result::Result<Box<kipper_jf::playback::Stream>, Text> },
+    Segments { key: u64, segments: Vec<kipper_jf::playback::Segment> },
+    NextEpisode { key: u64, card: Option<Box<Card>> },
     Subtitle { key: u64, track: Option<kipper_jf::subtitles::Track> },
     /// no session: the server screen (with the last server's address, if there was one)
     NeedsServer { last: Option<String> },
@@ -532,10 +538,30 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
             let _ = shared.events.send(Event::Favourite(id, if result.is_ok() { on } else { !on }));
             result?;
         }
-        Command::Stream { key, item_id, audio } => {
+        Command::Segments { key, item_id } => {
+            let segments = match backend(shared).await? {
+                Backend::Server(client) => client.segments(&item_id).await,
+                Backend::Demo => Vec::new(),
+            };
+            let _ = shared.events.send(Event::Segments { key, segments });
+        }
+        Command::NextEpisode { key, series_id, item_id } => {
+            let card = match backend(shared).await? {
+                Backend::Server(client) => client
+                    .next_episode(&series_id, &item_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|item| Card::from_item(&item, &client.base))
+                    .map(Box::new),
+                Backend::Demo => None,
+            };
+            let _ = shared.events.send(Event::NextEpisode { key, card });
+        }
+        Command::Stream { key, item_id, audio, start } => {
             let profile = if cfg!(webos) { kipper_jf::playback::Profile::LgTv } else { kipper_jf::playback::Profile::Desktop };
             let stream = match backend(shared).await? {
-                Backend::Server(client) => client.stream(&item_id, profile, audio).await.map(Box::new).map_err(|e| short_error(&e)),
+                Backend::Server(client) => client.stream(&item_id, profile, audio, start).await.map(Box::new).map_err(|e| short_error(&e)),
                 Backend::Demo => Err(Text::Key("The demo library has nothing to play.")),
             };
             let _ = shared.events.send(Event::Stream { key, stream });

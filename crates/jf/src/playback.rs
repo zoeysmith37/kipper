@@ -40,6 +40,14 @@ impl PlayMethod {
     }
 }
 
+/// A part of an item: "Intro", "Recap", "Outro" (credits), "Preview", "Commercial".
+#[derive(Clone, Debug, PartialEq)]
+pub struct Segment {
+    pub kind: String,
+    pub start_secs: f64,
+    pub end_secs: f64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SubtitleTrack {
     pub index: i32,
@@ -62,6 +70,9 @@ pub struct AudioTrack {
 /// A stream ready to open.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stream {
+    /// where the stream starts in the item: a transcode asked to start later begins there, and its positions
+    /// count from it
+    pub offset_secs: f64,
     pub item_id: String,
     pub media_source_id: String,
     pub play_session_id: String,
@@ -170,7 +181,8 @@ impl Client {
     }
 
     /// How to play `item_id` (video or a song), with its tracks, from where it was left.
-    pub async fn stream(&self, item_id: &str, profile: Profile, audio_index: Option<i32>) -> Result<Stream> {
+    /// `start`: where a transcode should begin (seeking in one restarts it there, as Jellyfin's own clients do).
+    pub async fn stream(&self, item_id: &str, profile: Profile, audio_index: Option<i32>, start: Option<f64>) -> Result<Stream> {
         let user_id = self.user_id()?.to_string();
         let mut body = json!({
             "UserId": user_id,
@@ -184,6 +196,10 @@ impl Client {
         });
         if let Some(index) = audio_index {
             body["AudioStreamIndex"] = index.into();
+        }
+        let start_ticks = start.map_or(0, |s| (s.max(0.0) * TICKS) as i64);
+        if start_ticks > 0 {
+            body["StartTimeTicks"] = start_ticks.into();
         }
         let request = self.request(Method::POST, &format!("/Items/{item_id}/PlaybackInfo")).query(&[("userId", user_id.as_str())]).json(&body);
         let (info, item): (Info, Result<crate::dto::Item>) = tokio::join!(
@@ -208,8 +224,13 @@ impl Client {
             }
             (url, if source.supports_direct_play { PlayMethod::DirectPlay } else { PlayMethod::DirectStream })
         } else {
-            (source.transcoding_url.clone().context("the server can't stream this")?, PlayMethod::Transcode)
+            let mut url = source.transcoding_url.clone().context("the server can't stream this")?;
+            if start_ticks > 0 && !url.to_ascii_lowercase().contains("starttimeticks=") {
+                url.push_str(&format!("&StartTimeTicks={start_ticks}"));
+            }
+            (url, PlayMethod::Transcode)
         };
+        let offset_secs = if method == PlayMethod::Transcode { start_ticks as f64 / TICKS } else { 0.0 };
         let subtitles = source
             .media_streams
             .iter()
@@ -239,6 +260,7 @@ impl Client {
             .collect();
         let resume_ticks = item.ok().and_then(|item| item.user_data).map(|data| data.playback_position_ticks).unwrap_or(0);
         Ok(Stream {
+            offset_secs,
             item_id: item_id.to_string(),
             media_source_id: source.id,
             play_session_id: session,
@@ -276,6 +298,45 @@ impl Client {
     /// Playback ended: the server stops any transcode and keeps the position (or marks it watched near the end).
     pub async fn report_stopped(&self, stream: &Stream, position_secs: f64) -> Result<()> {
         self.send_empty(self.request(Method::POST, "/Sessions/Playing/Stopped").json(&Self::report_body(stream, position_secs, false))).await
+    }
+
+    /// The parts of an item the server knows (intro, recap, credits…), from `/MediaSegments` (10.10 and later; the
+    /// intro-skipper plugin fills it too). Older servers have none.
+    pub async fn segments(&self, item_id: &str) -> Vec<Segment> {
+        #[derive(Deserialize, Default)]
+        #[serde(rename_all = "PascalCase", default)]
+        struct Wire {
+            #[serde(rename = "Type")]
+            kind: String,
+            start_ticks: i64,
+            end_ticks: i64,
+        }
+        #[derive(Deserialize, Default)]
+        #[serde(rename_all = "PascalCase", default)]
+        struct Reply {
+            items: Vec<Wire>,
+        }
+        let reply: Reply = self.get(&format!("/MediaSegments/{item_id}"), &[]).await.unwrap_or_default();
+        reply
+            .items
+            .into_iter()
+            .filter(|s| s.end_ticks > s.start_ticks)
+            .map(|s| Segment { kind: s.kind, start_secs: s.start_ticks as f64 / TICKS, end_secs: s.end_ticks as f64 / TICKS })
+            .collect()
+    }
+
+    /// The episode after `item_id` in its series (across seasons), if there's one.
+    pub async fn next_episode(&self, series_id: &str, item_id: &str) -> Result<Option<crate::dto::Item>> {
+        let params = [
+            ("userId", self.user_id()?.to_string()),
+            ("startItemId", item_id.to_string()),
+            ("limit", "2".to_string()),
+            ("fields", "Overview".to_string()),
+            ("enableUserData", "true".to_string()),
+            ("enableImageTypes", "Primary,Thumb,Backdrop".to_string()),
+        ];
+        let result: crate::dto::QueryResult = self.get(&format!("/Shows/{series_id}/Episodes"), &params).await?;
+        Ok(result.items.into_iter().find(|item| item.id != item_id))
     }
 
     /// A subtitle file's bytes.

@@ -4,12 +4,16 @@
 //! Watching and watched marks follow.
 //!
 //! Keys: OK plays and pauses, Left and Right skip back 10 s and on 30 s, Up picks subtitles, Down picks the audio
-//! track, Back stops. Songs move on to the next by themselves.
+//! track, Back stops. Songs move on to the next by themselves, and an episode to the next after a 10 s "Up next".
+//! While the server's media segments say an intro, recap or credits are on, a skip button shows and OK takes it.
+//!
+//! A transcode can't be seeked in (the server makes it as it goes): it's started again at the new time, as
+//! Jellyfin's own clients do. A seek the TV refuses in a direct play loads the file again at that time.
 
 use std::time::{Duration, Instant};
 
 use kipper_jf::model::{Card, Kind};
-use kipper_jf::playback::Stream;
+use kipper_jf::playback::{PlayMethod, Segment, Stream};
 use kipper_jf::subtitles::Track;
 use kipper_player::State as PlayState;
 
@@ -89,6 +93,15 @@ pub struct PlayerPage {
     reported: Option<Instant>,
     last: kipper_player::Status,
     done: bool,
+    /// the audio track asked for (kept when the stream starts again)
+    audio: Option<i32>,
+    /// a seek just sent, to load again at if the TV refuses it
+    seek_retry: Option<(Instant, Duration)>,
+    segments: Vec<Segment>,
+    /// the episode after this one, once the server said
+    next_card: Option<Card>,
+    /// the "Up next" countdown, once the episode ended
+    up_next_until: Option<Instant>,
 }
 
 const CONTROLS_FOR: Duration = Duration::from_secs(4);
@@ -111,6 +124,11 @@ impl PlayerPage {
             reported: None,
             last: kipper_player::Status { state: PlayState::Loading, position: Duration::ZERO },
             done: false,
+            audio: None,
+            seek_retry: None,
+            segments: Vec::new(),
+            next_card: None,
+            up_next_until: None,
         }
     }
 
@@ -123,8 +141,62 @@ impl PlayerPage {
     }
 
     fn ask(&mut self, env: &mut Env, audio: Option<i32>) {
+        self.ask_from(env.worker, audio, None);
+    }
+
+    fn ask_from(&mut self, worker: &super::worker::Worker, audio: Option<i32>, start: Option<f64>) {
         self.key = next_key();
-        env.worker.send(Command::Stream { key: self.key, item_id: self.card().id.clone(), audio });
+        self.audio = audio;
+        worker.send(Command::Stream { key: self.key, item_id: self.card().id.clone(), audio, start });
+    }
+
+    fn transcoded(&self) -> bool {
+        self.stream.as_ref().is_some_and(|s| s.method == PlayMethod::Transcode)
+    }
+
+    /// Goes to `to`: a seek, or for a transcode the stream started again there.
+    fn seek_to(&mut self, to: Duration, worker: &super::worker::Worker) {
+        let to = Duration::from_secs_f64(to.as_secs_f64().clamp(0.0, (self.duration() - 1.0).max(0.0)));
+        if self.transcoded() {
+            if let Some(stream) = &self.stream {
+                worker.send(Command::Report { stream: Box::new(stream.clone()), position: self.last.position.as_secs_f64(), paused: false, phase: Phase::Stopped });
+            }
+            // the old engine unloads as it's dropped; the video window stays for the new one
+            self.engine = None;
+            self.stream = None;
+            // remembered so the answer isn't taken for a fresh start (which would go to the resume point)
+            self.start_at = Some(to);
+            let audio = self.audio;
+            self.ask_from(worker, audio, Some(to.as_secs_f64()));
+        } else if let Some(engine) = &self.engine {
+            engine.seek(to);
+            self.seek_retry = Some((Instant::now(), to));
+        }
+        self.last.position = to;
+    }
+
+    /// The segment on now worth a skip button, and what the button says.
+    fn skippable(&self) -> Option<(&'static str, f64)> {
+        let at = self.last.position.as_secs_f64();
+        let segment = self.segments.iter().find(|s| at >= s.start_secs && at < s.end_secs - 1.0)?;
+        let label = match segment.kind.as_str() {
+            "Intro" => t("Skip intro"),
+            "Recap" => t("Skip recap"),
+            "Preview" => t("Skip preview"),
+            "Outro" if self.next_card.is_some() => t("Next episode"),
+            "Outro" => t("Skip credits"),
+            _ => return None,
+        };
+        Some((label, segment.end_secs))
+    }
+
+    /// Moves on to the episode after this one.
+    fn play_next_episode(&mut self, env: &mut Env) {
+        if let Some(card) = self.next_card.take() {
+            self.queue.truncate(self.at + 1);
+            self.queue.push(card);
+            self.next(env);
+        }
     }
 
     fn report(&mut self, env: &mut Env, phase: Phase) {
@@ -150,7 +222,9 @@ impl PlayerPage {
         if self.engine.is_some() || self.error.is_some() {
             return;
         }
-        let from = self.start_at.unwrap_or_else(|| {
+        // a transcode begins where it was asked to: from its own start
+        let from = if stream.method == PlayMethod::Transcode { Some(Duration::ZERO) } else { self.start_at };
+        let from = from.unwrap_or_else(|| {
             // near the end counts as watched: from the start again
             let resume = stream.resume_secs;
             Duration::from_secs_f64(if resume > 0.0 && resume < stream.duration_secs * 0.95 { resume } else { 0.0 })
@@ -187,7 +261,7 @@ impl PlayerPage {
                 Err(error) => self.error = Some(Text::Plain(format!("{error:#}"))),
             }
         }
-        self.last.position = from;
+        self.last.position = from + Duration::from_secs_f64(stream.offset_secs);
     }
 
     fn title(&self) -> String {
@@ -227,6 +301,12 @@ impl PlayerPage {
             self.stream = None;
             self.start_at = None;
             self.error = None;
+            self.segments.clear();
+            self.next_card = None;
+            self.up_next_until = None;
+            self.seek_retry = None;
+            self.cues = None;
+            self.subtitle = None;
             self.ask(env, None);
         } else {
             self.done = true;
@@ -251,7 +331,7 @@ impl Page for PlayerPage {
     }
 
     fn transparent(&self) -> bool {
-        cfg!(webos) && self.stream.as_ref().is_some_and(|s| s.video) && self.error.is_none()
+        cfg!(webos) && self.engine.is_some() && self.stream.as_ref().is_some_and(|s| s.video) && self.error.is_none()
     }
 
     fn finished(&self) -> bool {
@@ -262,6 +342,19 @@ impl Page for PlayerPage {
         match event {
             Event::Stream { key, stream } if *key == self.key => match stream {
                 Ok(stream) => {
+                    // a transcode starts where it's wanted rather than seeking there: ask again from that time
+                    let wanted = self.start_at.map(|d| d.as_secs_f64()).unwrap_or(if stream.resume_secs < stream.duration_secs * 0.95 { stream.resume_secs } else { 0.0 });
+                    if stream.method == PlayMethod::Transcode && stream.offset_secs == 0.0 && wanted > 1.0 {
+                        self.ask_from(env.worker, self.audio, Some(wanted));
+                        return;
+                    }
+                    let first = self.segments.is_empty() && self.next_card.is_none();
+                    if first {
+                        env.worker.send(Command::Segments { key: self.key, item_id: stream.item_id.clone() });
+                        if let (Kind::Episode, Some(series)) = (self.card().kind, self.card().series_id.clone()) {
+                            env.worker.send(Command::NextEpisode { key: self.key, series_id: series, item_id: stream.item_id.clone() });
+                        }
+                    }
                     // default subtitles: forced, else the one marked default (an anime's English track)
                     let pick = stream.subtitles.iter().position(|s| s.forced).or_else(|| stream.subtitles.iter().position(|s| s.default));
                     self.stream = Some((**stream).clone());
@@ -272,6 +365,8 @@ impl Page for PlayerPage {
                 Err(message) => self.error = Some(message.clone()),
             },
             Event::Subtitle { key, track } if *key == self.key => self.cues = track.clone(),
+            Event::Segments { key, segments } if *key == self.key => self.segments = segments.clone(),
+            Event::NextEpisode { key, card } if *key == self.key => self.next_card = card.as_deref().cloned(),
             _ => {}
         }
     }
@@ -324,6 +419,25 @@ impl Page for PlayerPage {
             }
             return Nav::Stay;
         }
+        if self.up_next_until.is_some() {
+            match key {
+                Key::Ok => self.play_next_episode(env),
+                Key::Back => self.done = true,
+                _ => {}
+            }
+            return Nav::Stay;
+        }
+        if key == Key::Ok
+            && self.error.is_none()
+            && let Some((_, end)) = self.skippable()
+        {
+            if self.skippable().is_some_and(|(label, _)| label == t("Next episode")) {
+                self.play_next_episode(env);
+            } else {
+                self.seek_to(Duration::from_secs_f64(end), env.worker);
+            }
+            return Nav::Stay;
+        }
         match key {
             Key::Back => {
                 self.stop(env);
@@ -342,14 +456,10 @@ impl Page for PlayerPage {
                     }
                 }
             }
-            Key::Left | Key::Right => {
-                if let Some(engine) = &self.engine {
-                    let now = self.last.position.as_secs_f64();
-                    let to = if key == Key::Left { now - 10.0 } else { now + 30.0 };
-                    let to = to.clamp(0.0, (self.duration() - 1.0).max(0.0));
-                    engine.seek(Duration::from_secs_f64(to));
-                    self.last.position = Duration::from_secs_f64(to);
-                }
+            Key::Left | Key::Right if self.engine.is_some() => {
+                let now = self.last.position.as_secs_f64();
+                let to = if key == Key::Left { now - 10.0 } else { now + 30.0 };
+                self.seek_to(Duration::from_secs_f64(to.max(0.0)), env.worker);
             }
             Key::Up if self.stream.as_ref().is_some_and(|s| !s.subtitles.is_empty()) => {
                 self.menu = Some(Menu::Subtitles(self.subtitle.map_or(0, |i| i + 1)));
@@ -367,9 +477,21 @@ impl Page for PlayerPage {
         self.start_engine();
         let was = self.last.state.clone();
         if let Some(engine) = self.engine.as_mut() {
-            let status = engine.status();
-            if let PlayState::Failed(message) = &status.state {
-                self.error = Some(Text::Plain(message.clone()));
+            let mut status = engine.status();
+            status.position += Duration::from_secs_f64(self.stream.as_ref().map_or(0.0, |s| s.offset_secs));
+            match (&status.state, self.seek_retry) {
+                // the TV refused a seek: load the file again at that time, once
+                (PlayState::Failed(message), Some((at, to))) if at.elapsed() < Duration::from_secs(8) => {
+                    eprintln!("player: the seek failed ({message}); loading again at {to:?}");
+                    self.seek_retry = None;
+                    self.engine = None;
+                    self.start_at = Some(to);
+                    self.start_engine();
+                    status.state = PlayState::Loading;
+                    status.position = to;
+                }
+                (PlayState::Failed(message), _) => self.error = Some(Text::Plain(message.clone())),
+                _ => {}
             }
             self.last = status;
         }
@@ -448,6 +570,26 @@ impl Page for PlayerPage {
                 ui.text_centered(Font::Regular, 24.0, 960.0, 760.0, t("Playing in mpv. Back stops it."), MUTED);
             }
         }
+        // the skip button, while an intro, recap or the credits are on
+        if self.up_next_until.is_none()
+            && let Some((label, _)) = self.skippable()
+        {
+            let w = ui.gfx.measure(Font::SemiBold, 28.0, label) + 64.0;
+            let r = Rect::new(1920.0 - PAD - w, 860.0, w, 64.0);
+            ui.gfx.rect(r, 32.0, TEXT);
+            ui.gfx.text(Font::SemiBold, 28.0, r.x + 32.0, r.y + 16.0, label, BG, None);
+        }
+        if let (Some(until), Some(next)) = (self.up_next_until, &self.next_card) {
+            let left = until.saturating_duration_since(Instant::now()).as_secs() + 1;
+            let panel = Rect::new(1920.0 - PAD - 720.0, 620.0, 720.0, 300.0);
+            ui.gfx.rect(Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, Color(0.0, 0.0, 0.0, 0.55));
+            ui.gfx.rect(panel, RADIUS, Color(0.08, 0.08, 0.1, 0.94));
+            ui.picture(next.image.as_deref(), Rect::new(panel.x + 24.0, panel.y + 24.0, 300.0, 169.0), 10.0, 1.0, 420);
+            ui.gfx.text(Font::SemiBold, 22.0, panel.x + 348.0, panel.y + 28.0, &t("UP NEXT").to_string(), ACCENT, None);
+            let name = next.episode.as_ref().map_or(next.title.clone(), |ep| tr!("S{} · E{}", ep.season, ep.number) + " · " + &ep.name);
+            ui.gfx.text(Font::Bold, 28.0, panel.x + 348.0, panel.y + 64.0, &name, TEXT, Some(350.0));
+            ui.gfx.text(Font::Regular, 24.0, panel.x + 24.0, panel.y + 220.0, &tr!("Starting in {} s · OK to play now · Back to stop", left), MUTED, Some(672.0));
+        }
         if let (Some(menu), Some(stream)) = (self.menu, &self.stream) {
             let (title, items, focus): (&str, Vec<String>, usize) = match menu {
                 Menu::Subtitles(i) => {
@@ -476,10 +618,70 @@ impl Page for PlayerPage {
         if self.last.state == PlayState::Ended && self.engine.is_some() {
             if self.music() {
                 self.next(env);
+            } else if self.next_card.is_some() {
+                self.stop(env);
+                self.up_next_until = Some(Instant::now() + Duration::from_secs(10));
             } else {
                 self.stop(env);
                 self.done = true;
             }
         }
+        if self.up_next_until.is_some_and(|until| Instant::now() >= until) {
+            self.play_next_episode(env);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::worker::Worker;
+
+    fn stream(method: PlayMethod) -> Stream {
+        Stream {
+            offset_secs: 0.0,
+            item_id: "e1".into(),
+            media_source_id: "m".into(),
+            play_session_id: "p".into(),
+            url: "http://x".into(),
+            method,
+            duration_secs: 1400.0,
+            resume_secs: 0.0,
+            subtitles: Vec::new(),
+            audio: Vec::new(),
+            video: true,
+        }
+    }
+
+    #[test]
+    fn the_skip_button_follows_the_segments() {
+        let mut page = PlayerPage::new(vec![Card { id: "e1".into(), kind: Kind::Episode, ..Default::default() }], 0);
+        page.segments = vec![
+            Segment { kind: "Intro".into(), start_secs: 60.0, end_secs: 150.0 },
+            Segment { kind: "Outro".into(), start_secs: 1320.0, end_secs: 1400.0 },
+        ];
+        page.last.position = Duration::from_secs(90);
+        assert_eq!(page.skippable(), Some((t("Skip intro"), 150.0)));
+        page.last.position = Duration::from_secs(200);
+        assert_eq!(page.skippable(), None);
+        page.last.position = Duration::from_secs(1330);
+        assert_eq!(page.skippable().map(|s| s.0), Some(t("Skip credits")));
+        page.next_card = Some(Card { id: "e2".into(), kind: Kind::Episode, ..Default::default() });
+        assert_eq!(page.skippable().map(|s| s.0), Some(t("Next episode")));
+    }
+
+    #[test]
+    fn seeking_a_transcode_starts_it_again_there() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let mut page = PlayerPage::new(vec![Card { id: "e1".into(), kind: Kind::Episode, ..Default::default() }], 0);
+        page.stream = Some(stream(PlayMethod::Transcode));
+        page.seek_to(Duration::from_secs(300), &worker);
+        let mut sent = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            sent.push(command);
+        }
+        assert!(sent.iter().any(|c| matches!(c, Command::Stream { start: Some(s), .. } if (s - 300.0).abs() < 0.01)), "a new stream from 300 s");
+        assert!(page.stream.is_none());
+        assert_eq!(page.start_at, Some(Duration::from_secs(300)));
     }
 }

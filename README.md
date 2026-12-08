@@ -65,11 +65,18 @@ back to the server, so Continue Watching and watched marks keep up.
 - **Desktop:** [mpv](https://mpv.io) plays the file in its own window, with full ASS styling. It needs to be
   installed. `KIPPER_MPV` points at another binary, and `KIPPER_MPV_ARGS` adds arguments.
 - **Music:** Play, Shuffle or a track on an album page plays the album in turn.
+- **Skipping:** where the server knows an episode's intro, recap or credits (Jellyfin 10.10's media segments, or
+  the intro-skipper plugin), a button offers to skip them. The next episode follows after a 10 s "Up next".
+- **Seeking a transcode** starts it again at the new time, as Jellyfin's own clients do.
 
 ## Coming next
 
-Intro and credits skipping from media segments, trickplay thumbnails, the next episode starting by itself, a music
-queue that carries on while you browse (with lyrics and Instant Mix), and a Flatpak.
+- The music screens as the mockups have them: the now-playing view, and music that keeps playing while you browse
+  (with a queue, lyrics and Instant Mix).
+- The extra filters from the series mockup (genre, year, status and more).
+- Trickplay thumbnails while seeking, and ASS styling drawn on the TV (libass).
+- The desktop's own touches: back buttons, no on-screen keyboard, copy and paste, desktop settings.
+- A Flatpak.
 
 ## Install on the TV
 

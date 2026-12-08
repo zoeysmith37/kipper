@@ -193,7 +193,7 @@ impl Client {
         Ok(())
     }
 
-    async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> Result<T> {
+    pub(crate) async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> Result<T> {
         self.send(self.request(Method::GET, path).query(query)).await
     }
 
