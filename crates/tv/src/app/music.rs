@@ -68,6 +68,10 @@ pub struct Music {
     state: Option<PlayState>,
     reported: Option<Instant>,
     failed: Option<String>,
+    /// set aside for a video: the queue kept, to go on from here (seconds) when the video's done
+    suspended: Option<f64>,
+    /// where the next song to load starts (a resumed one part-way in)
+    start_from: f64,
 }
 
 impl Music {
@@ -78,6 +82,7 @@ impl Music {
     /// Plays `queue` from `at`, in place of anything playing.
     pub fn play(&mut self, queue: Vec<Card>, at: usize, worker: &Worker) {
         self.stop(worker);
+        self.start_from = 0.0;
         if queue.is_empty() {
             return;
         }
@@ -104,8 +109,32 @@ impl Music {
         }
     }
 
-    /// Stops and forgets the queue (a video's about to play, or Stop).
+    /// Sets the music aside for a video, keeping the queue and where it was.
+    pub fn suspend(&mut self, worker: &Worker) {
+        if self.engine.take().is_some() {
+            self.report(worker, Phase::Stopped);
+            self.suspended = Some(self.position);
+        }
+    }
+
+    pub fn suspended(&self) -> bool {
+        self.suspended.is_some()
+    }
+
+    /// Goes on with the music set aside, from where it was.
+    pub fn resume(&mut self, worker: &Worker) {
+        if let Some(at) = self.suspended.take()
+            && self.playing()
+        {
+            self.load(worker);
+            self.start_from = at;
+            self.position = at;
+        }
+    }
+
+    /// Stops and forgets the queue.
     pub fn stop(&mut self, worker: &Worker) {
+        self.suspended = None;
         if self.engine.take().is_some() {
             self.report(worker, Phase::Stopped);
         }
@@ -163,7 +192,8 @@ impl Music {
                 match stream {
                     Ok(stream) => {
                         let card = &self.queue[self.at];
-                        match Engine::open(&stream.url, &card.title, Duration::ZERO, false, None, &[], false) {
+                        let from = Duration::from_secs_f64(std::mem::take(&mut self.start_from));
+                        match Engine::open(&stream.url, &card.title, from, false, None, &[], false) {
                             Ok(engine) => {
                                 self.engine = Some(engine);
                                 self.stream = Some((**stream).clone());
@@ -236,7 +266,7 @@ impl Music {
             at: self.at,
             position: self.position,
             duration: self.stream.as_ref().map_or(0.0, |s| s.duration_secs),
-            paused: self.state == Some(PlayState::Paused),
+            paused: self.state == Some(PlayState::Paused) || self.suspended.is_some(),
             loading: self.engine.is_none() || self.state == Some(PlayState::Loading),
             quality,
             failed: self.failed.clone(),

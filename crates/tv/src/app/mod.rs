@@ -128,6 +128,10 @@ pub trait Page {
     }
     /// Each frame, before drawing.
     fn tick(&mut self, _env: &mut Env) {}
+    /// The video player (music waits while one's open).
+    fn is_player(&self) -> bool {
+        false
+    }
     /// The page is done (a form saved): the app closes it.
     fn finished(&self) -> bool {
         false
@@ -460,8 +464,8 @@ impl KipperApp {
             Nav::Toast(text) => self.toast(text),
             Nav::Play(card) if card.kind == Kind::Song => self.music.play(vec![card], 0, &self.worker),
             Nav::Play(card) => {
-                // a video takes over from the music
-                self.music.stop(&self.worker);
+                // a video takes over from the music, which goes on when it's done
+                self.music.suspend(&self.worker);
                 self.apply(Nav::Push(Box::new(player::PlayerPage::new(vec![card], 0))));
             }
             Nav::PlayQueue(cards, at) => self.music.play(cards, at, &self.worker),
@@ -479,10 +483,8 @@ impl KipperApp {
                 None => return,
             },
             Kind::Album => Box::new(album::AlbumPage::new(card)),
-            Kind::Song => match card.album_id.clone() {
-                Some(id) => Box::new(album::AlbumPage::new(Card { id, kind: Kind::Album, ..card })),
-                None => return self.apply(Nav::Play(card)),
-            },
+            // a song plays (its album is a step away, in Now Playing)
+            Kind::Song => return self.apply(Nav::Play(card)),
             Kind::Library => {
                 // a pinned library is its tab
                 if let Some(i) = self.state.settings.pinned.iter().position(|pin| pin.id == card.id)
@@ -761,7 +763,10 @@ impl platform::App for KipperApp {
         if self.stack.last().is_some_and(|page| page.finished()) {
             self.stack.pop();
         }
-        // the music moves on, and every page sees where it is
+        // the music moves on, and every page sees where it is; set aside for a video, it goes on once that's gone
+        if self.music.suspended() && !self.stack.iter().any(|page| page.is_player()) {
+            self.music.resume(&self.worker);
+        }
         self.music.tick(&self.worker);
         let music = self.music.snapshot();
         let changed = music.is_some() != self.state.music.is_some();

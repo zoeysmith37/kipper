@@ -291,6 +291,8 @@ enum Kind2 {
     Search,
     /// a library, collection, playlist or artist opened from a card
     Folder { title: String, browse: Browse, shape: Shape },
+    /// an artist: their albums, Play all / Shuffle / Instant mix, and their backdrop
+    Artist { card: Card, browse: Browse },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -342,6 +344,9 @@ const LETTERS: [&str; 27] =
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum HeaderItem {
     Field,
+    PlayAll,
+    Shuffle,
+    Mix,
     Library,
     Sort,
     Unwatched,
@@ -421,6 +426,9 @@ impl GridPage {
             recursive,
             ..Default::default()
         };
+        if card.kind == Kind::Artist {
+            return GridPage::base(Kind2::Artist { card: card.clone(), browse }, Vec::new());
+        }
         GridPage::base(Kind2::Folder { title: card.title.clone(), browse, shape }, Vec::new())
     }
 
@@ -455,6 +463,7 @@ impl GridPage {
                 (Query::Browse(Browse { types: SEARCH_TYPES.into(), search, recursive: true, ..Default::default() }), Shape::Poster)
             }
             Kind2::Folder { browse, shape, .. } => (Query::Browse(Browse { sort, ..browse.clone() }), *shape),
+            Kind2::Artist { browse, .. } => (Query::Browse(Browse { sort, ..browse.clone() }), Shape::Square),
         }
     }
 
@@ -489,6 +498,7 @@ impl GridPage {
                 items
             }
             Kind2::Search => vec![HeaderItem::Field],
+            Kind2::Artist { .. } => vec![HeaderItem::PlayAll, HeaderItem::Shuffle, HeaderItem::Mix, HeaderItem::Sort],
             _ => vec![HeaderItem::Sort],
         }
     }
@@ -503,7 +513,7 @@ impl GridPage {
             HeaderItem::Sort => Some(&mut self.sort),
             HeaderItem::Genre => Some(&mut self.genre),
             HeaderItem::Jump => Some(&mut self.jump),
-            HeaderItem::Field | HeaderItem::Unwatched => None,
+            _ => None,
         }
     }
 
@@ -520,6 +530,7 @@ impl GridPage {
             Kind2::Favourites => t("Favourites").into(),
             Kind2::Search => t("Search").into(),
             Kind2::Folder { title, .. } => title.clone(),
+            Kind2::Artist { card, .. } => card.title.clone(),
         }
     }
 
@@ -634,7 +645,7 @@ impl Page for GridPage {
         self.field.type_char(c)
     }
 
-    fn key(&mut self, key: Key, _env: &mut Env) -> Nav {
+    fn key(&mut self, key: Key, env: &mut Env) -> Nav {
         self.grab = false;
         // an open keyboard or dropdown takes every key
         if self.field.keyboard.is_some() {
@@ -660,6 +671,15 @@ impl Page for GridPage {
                         HeaderItem::Unwatched => {
                             self.unwatched = !self.unwatched;
                             self.refresh();
+                        }
+                        HeaderItem::PlayAll | HeaderItem::Shuffle | HeaderItem::Mix => {
+                            if let Kind2::Artist { card, .. } = &self.kind {
+                                let id = card.id.clone();
+                                env.worker.send(match item {
+                                    HeaderItem::Mix => Command::InstantMix(id),
+                                    _ => Command::PlayArtist { id, shuffle: item == HeaderItem::Shuffle },
+                                });
+                            }
                         }
                         other => {
                             if let Some(dropdown) = self.dropdown(other) {
@@ -722,6 +742,13 @@ impl Page for GridPage {
         if self.field.tick() {
             self.refresh();
         }
+        if let Kind2::Artist { card, .. } = &self.kind {
+            // the artist's backdrop, top right, fading into the page
+            let r = Rect::new(740.0, 0.0, 1180.0, 520.0);
+            ui.picture_blurred(card.backdrop.as_deref().or(card.poster.as_deref()), card.blur.as_deref(), r, 0.0, 1.0, 1280);
+            ui.gfx.gradient(r, BG, Color(BG.0, BG.1, BG.2, 0.45), false);
+            ui.gfx.gradient(Rect::new(0.0, 200.0, 1920.0, 320.0), Color(BG.0, BG.1, BG.2, 0.0), BG, true);
+        }
         if let Kind2::Catalog { types, .. } = self.kind {
             // the library's genres, and how much of it is unwatched, follow the library and filters
             let parent = self.library_id();
@@ -781,6 +808,9 @@ impl Page for GridPage {
                 HeaderItem::Genre => page.genre.width,
                 HeaderItem::Jump => page.jump.width,
                 HeaderItem::Unwatched => 200.0,
+                HeaderItem::PlayAll => 190.0,
+                HeaderItem::Shuffle => 170.0,
+                HeaderItem::Mix => 210.0,
                 HeaderItem::Field => 0.0,
             };
             let total: f32 = items.iter().map(|i| width(self, *i)).sum::<f32>() + 12.0 * (items.len().saturating_sub(1)) as f32;
@@ -804,6 +834,23 @@ impl Page for GridPage {
                         ui.gfx.text(Font::SemiBold, 26.0, r.x + (w - lw) / 2.0, r.y + 14.0, label, ink, None);
                     }
                     HeaderItem::Field => {}
+                    HeaderItem::PlayAll | HeaderItem::Shuffle | HeaderItem::Mix => {
+                        let r = Rect::new(x, header_y, w, 56.0);
+                        ui.hit(r, Spot::new(DROPDOWN_AREA, index, 0));
+                        let primary = *item == HeaderItem::PlayAll;
+                        let (fill, ink) = if focus || primary { (TEXT, BG) } else { (Color::rgb(0x2c2c31), TEXT) };
+                        ui.gfx.rect(r, 28.0, fill);
+                        if focus && primary {
+                            ui.gfx.rect(r.inset(-4.0), 32.0, Color(1.0, 1.0, 1.0, 0.0));
+                        }
+                        let label = match item {
+                            HeaderItem::PlayAll => t("Play all"),
+                            HeaderItem::Shuffle => t("Shuffle"),
+                            _ => t("Instant mix"),
+                        };
+                        let lw = ui.gfx.measure(Font::SemiBold, 26.0, label);
+                        ui.gfx.text(Font::SemiBold, 26.0, r.x + (w - lw) / 2.0, r.y + 14.0, label, ink, None);
+                    }
                     other => {
                         let dropdown = match other {
                             HeaderItem::Library => &self.library,

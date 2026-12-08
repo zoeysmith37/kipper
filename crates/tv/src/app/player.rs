@@ -648,6 +648,10 @@ impl Page for PlayerPage {
         }
     }
 
+    fn is_player(&self) -> bool {
+        true
+    }
+
     fn transparent(&self) -> bool {
         cfg!(webos) && self.engine.is_some() && self.stream.as_ref().is_some_and(|s| s.video) && self.error.is_none()
     }

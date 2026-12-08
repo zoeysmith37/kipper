@@ -466,6 +466,7 @@ static ENTRIES: &[[&str; 6]] = &[
     ["Direct play", "Reproducción directa", "Reprodução direta", "Lecture directe", "Direktwiedergabe", "Riproduzione diretta"],
     ["Direct stream", "Transmisión directa", "Transmissão direta", "Flux direct", "Direktstream", "Streaming diretto"],
     ["Transcoded", "Transcodificado", "Transcodificado", "Transcodé", "Transkodiert", "Transcodificato"],
+    ["Play all", "Reproducir todo", "Tocar tudo", "Tout lire", "Alle abspielen", "Riproduci tutto"],
     ["Instant mix", "Mezcla instantánea", "Mix instantâneo", "Mix instantané", "Sofortmix", "Mix istantaneo"],
     ["Lyrics", "Letra", "Letra", "Paroles", "Liedtext", "Testo"],
     ["More by {}", "Más de {}", "Mais de {}", "Plus de {}", "Mehr von {}", "Altro di {}"],

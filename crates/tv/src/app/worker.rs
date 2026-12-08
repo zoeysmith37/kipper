@@ -77,6 +77,8 @@ pub enum Command {
     Stream { key: u64, item_id: String, options: kipper_jf::playback::StreamOptions },
     /// songs like this one (a song, album or artist), to play
     InstantMix(String),
+    /// every song of an artist, album by album (or shuffled), to play
+    PlayArtist { id: String, shuffle: bool },
     /// a song's lyrics
     Lyrics { key: u64, item_id: String },
     /// the server scans its libraries
@@ -555,6 +557,27 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
             // the page changed it already; on failure it goes back
             let _ = shared.events.send(Event::Favourite(id, if result.is_ok() { on } else { !on }));
             result?;
+        }
+        Command::PlayArtist { id, shuffle } => {
+            let cards = match backend(shared).await? {
+                Backend::Server(client) => {
+                    let query = kipper_jf::client::ItemQuery {
+                        include_item_types: Some("Audio".into()),
+                        artist_ids: Some(id),
+                        recursive: true,
+                        sort_by: Some(if shuffle { "Random" } else { "PremiereDate,Album,ParentIndexNumber,IndexNumber" }.into()),
+                        limit: Some(500),
+                        ..Default::default()
+                    };
+                    Card::from_items(&client.items(&query).await?.items, &client.base)
+                }
+                Backend::Demo => Vec::new(),
+            };
+            if cards.is_empty() {
+                let _ = shared.events.send(Event::Info(Text::Key("Nothing to mix from here.")));
+            } else {
+                let _ = shared.events.send(Event::InstantMix(cards));
+            }
         }
         Command::InstantMix(id) => {
             let cards = match backend(shared).await? {
