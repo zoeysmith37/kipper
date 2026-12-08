@@ -257,25 +257,22 @@ impl Worker {
                     });
                     let images = shared.dir.join("images");
                     tokio::task::spawn_blocking(move || trim_images(&images));
-                    while let Some(command) = receiver.recv().await {
+                    // what changes things on the server goes one at a time, in the order asked (a stop after its
+                    // start, the last of two quick toggles last); everything else runs side by side
+                    let ordered = {
                         let shared = shared.clone();
-                        tokio::spawn(async move {
-                            let asked = crate::debug::debug().then(|| (format!("{command:?}").chars().take(160).collect::<String>(), std::time::Instant::now()));
-                            let result = handle(&shared, command).await;
-                            if let Some((what, at)) = asked {
-                                let outcome = result.as_ref().map_or_else(|error| format!("failed: {error:#}"), |_| "done".into());
-                                crate::debug_log!("worker: {what} {outcome} in {:?}", at.elapsed());
-                            }
-                            if let Err(error) = result {
-                                eprintln!("kipper: {error:#}");
-                                if error.downcast_ref::<Unauthorized>().is_some() {
-                                    // the token was revoked: back to signing in
-                                    forget_session(&shared).await;
-                                } else {
-                                    let _ = shared.events.send(Event::Error(short_error(&error)));
-                                }
-                            }
-                        });
+                        in_order(move |command| {
+                            let shared = shared.clone();
+                            async move { run(&shared, command).await }
+                        })
+                    };
+                    while let Some(command) = receiver.recv().await {
+                        if is_ordered(&command) {
+                            let _ = ordered.send(command);
+                        } else {
+                            let shared = shared.clone();
+                            tokio::spawn(async move { run(&shared, command).await });
+                        }
                     }
                 });
             })
@@ -383,6 +380,53 @@ async fn signed_in(shared: &Shared, saved: Saved, client: Option<Client>, avatar
 
 fn demo_saved() -> Saved {
     Saved { base: DEMO_ADDRESS.into(), server_name: "Kipper demo".into(), user_id: "u-zoey".into(), user_name: "Zoey".into(), token: String::new(), demo: true }
+}
+
+/// Commands that write to the server, or end the session: run one at a time, in the order asked.
+fn is_ordered(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Report { .. }
+            | Command::SetFavourite(..)
+            | Command::SetPlayed(..)
+            | Command::AddToPlaylist { .. }
+            | Command::SetPrefs(..)
+            | Command::SignOut
+    )
+}
+
+/// A lane that runs what's sent to it one at a time, in order, each to the end before the next starts.
+fn in_order<T, F, Fut>(handler: F) -> mpsc::UnboundedSender<T>
+where
+    T: Send + 'static,
+    F: Fn(T) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    let (sender, mut receiver) = mpsc::unbounded_channel::<T>();
+    tokio::spawn(async move {
+        while let Some(item) = receiver.recv().await {
+            handler(item).await;
+        }
+    });
+    sender
+}
+
+/// Runs a command, logging how it went; a revoked token goes back to signing in.
+async fn run(shared: &Arc<Shared>, command: Command) {
+    let asked = crate::debug::debug().then(|| (format!("{command:?}").chars().take(160).collect::<String>(), std::time::Instant::now()));
+    let result = handle(shared, command).await;
+    if let Some((what, at)) = asked {
+        let outcome = result.as_ref().map_or_else(|error| format!("failed: {error:#}"), |_| "done".into());
+        crate::debug_log!("worker: {what} {outcome} in {:?}", at.elapsed());
+    }
+    if let Err(error) = result {
+        eprintln!("kipper: {error:#}");
+        if error.downcast_ref::<Unauthorized>().is_some() {
+            forget_session(shared).await;
+        } else {
+            let _ = shared.events.send(Event::Error(short_error(&error)));
+        }
+    }
 }
 
 async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
@@ -836,6 +880,10 @@ async fn quick_connect(shared: &Shared, generation: u64) -> Result<()> {
         match client.quick_connect_poll(&code.secret).await {
             Ok(state) if state.authenticated => {
                 let session = client.authenticate_with_quick_connect(&code.secret).await?;
+                // left the code screen while this was on its way: no signing in behind the person's back
+                if shared.quick_connect.load(Ordering::SeqCst) != generation {
+                    return Ok(());
+                }
                 let info = client.public_info().await.unwrap_or_default();
                 let client = client.with_session(session.clone());
                 let avatar = client.me().await.ok().and_then(|me| me.primary_image_tag);
@@ -1024,5 +1072,35 @@ mod tests {
         let saved = Saved { base: "http://nas:8096".into(), user_name: "Zoey".into(), token: "t".into(), ..Default::default() };
         let back: Saved = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
         assert_eq!((back.base, back.user_name, back.token, back.demo), ("http://nas:8096".to_string(), "Zoey".to_string(), "t".to_string(), false));
+    }
+
+    #[test]
+    fn writes_to_the_server_run_in_the_order_asked() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let done = Arc::new(std::sync::Mutex::new(Vec::new()));
+        runtime.block_on(async {
+            let log = done.clone();
+            // the first takes longest: run side by side, it would finish last
+            let lane = in_order(move |n: u64| {
+                let log = log.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(40 - n * 10)).await;
+                    log.lock().unwrap().push(n);
+                }
+            });
+            for n in 0..4 {
+                lane.send(n).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        });
+        assert_eq!(*done.lock().unwrap(), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn reports_toggles_and_signing_out_take_the_ordered_lane() {
+        assert!(is_ordered(&Command::SetFavourite("x".into(), true)));
+        assert!(is_ordered(&Command::SetPlayed("x".into(), false)));
+        assert!(is_ordered(&Command::SignOut));
+        assert!(!is_ordered(&Command::LoadHome { key: 1 }), "reads stay side by side");
     }
 }

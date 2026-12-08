@@ -49,7 +49,6 @@ pub(super) mod fake {
 
     thread_local! {
         static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-        static LAST: RefCell<Option<Arc<Mutex<Status>>>> = const { RefCell::new(None) };
     }
 
     pub struct Fake {
@@ -65,20 +64,14 @@ pub(super) mod fake {
         LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
     }
 
-    pub fn open(url: &str) -> Fake {
+    /// Opens `url`; one with "fail" in it can't be played.
+    pub fn open(url: &str) -> Result<Fake, String> {
         log(format!("open {url}"));
+        if url.contains("fail") {
+            return Err("can't play that".into());
+        }
         let status = Arc::new(Mutex::new(Status { state: State::Playing, position: std::time::Duration::ZERO }));
-        LAST.with(|last| *last.borrow_mut() = Some(status.clone()));
-        Fake { status }
-    }
-
-    /// Sets the state of the engine opened last (it ends, fails…).
-    pub fn set_state(state: State) {
-        LAST.with(|last| {
-            if let Some(status) = last.borrow().as_ref() {
-                status.lock().unwrap().state = state;
-            }
-        });
+        Ok(Fake { status })
     }
 }
 
@@ -89,7 +82,7 @@ impl Engine {
     pub(super) fn open(url: &str, title: &str, from: Duration, video: bool, window: Option<&str>, subs: &[String], fullscreen: bool) -> Result<Engine, String> {
         #[cfg(test)]
         {
-            return Ok(Engine::Fake(fake::open(url)));
+            return fake::open(url).map(Engine::Fake);
         }
         #[cfg(webos)]
         {
@@ -210,6 +203,9 @@ fn as_ass(url: &str) -> String {
     if query.is_empty() { path } else { format!("{path}?{query}") }
 }
 
+/// How long an ended episode waits to hear whether there's one after it.
+const NEXT_WAIT: Duration = Duration::from_secs(15);
+
 const BUTTON_AREA: u8 = 80;
 const PLAYHEAD_AREA: u8 = 81;
 const MENU_AREA: u8 = 82;
@@ -249,6 +245,10 @@ pub struct PlayerPage {
     quality: usize,
     /// a seek just sent (or a start part-way in), to hand to the server if the TV refuses it
     seek_retry: Option<(Instant, Duration)>,
+    /// the server was told this stream started (and not yet that it stopped)
+    started: bool,
+    /// when the episode after this one was asked for, until the answer comes
+    next_asked: Option<Instant>,
     /// the last scrub step, to speed up held arrows
     scrub_step: Option<(Instant, f64)>,
     segments: Vec<Segment>,
@@ -295,6 +295,8 @@ impl PlayerPage {
             server_side: false,
             quality: 0,
             seek_retry: None,
+            started: false,
+            next_asked: None,
             scrub_step: None,
             segments: Vec::new(),
             next_card: None,
@@ -356,13 +358,22 @@ impl PlayerPage {
             let paused = self.last.state == PlayState::Paused;
             worker.send(Command::Report { stream: Box::new(stream.clone()), position: self.last.position.as_secs_f64(), paused, phase });
             self.reported = Some(Instant::now());
+            match phase {
+                Phase::Start => self.started = true,
+                Phase::Stopped => self.started = false,
+                Phase::Progress => {}
+            }
         }
     }
 
     /// Stops what's playing (telling the server where it got to), and lets the video window go.
     fn stop(&mut self, env: &mut Env) {
-        if self.engine.take().is_some() {
+        // a session the server heard start ends, whether or not the engine ever opened
+        let played = self.engine.take().is_some();
+        if played || self.started {
             self.report(env.worker, Phase::Stopped);
+        }
+        if played {
             env.state.watched += 1;
         }
         crate::platform::want_video_window(false);
@@ -371,7 +382,7 @@ impl PlayerPage {
     /// Starts the stream again at `at`, as the server sends it now (another audio track, quality, or server-side
     /// after the TV refused a seek). The video window stays for the new one.
     fn restart(&mut self, at: Duration, worker: &super::worker::Worker) {
-        if self.engine.take().is_some() {
+        if self.engine.take().is_some() || self.started {
             self.report(worker, Phase::Stopped);
         }
         self.stream = None;
@@ -496,6 +507,7 @@ impl PlayerPage {
             self.next_card = None;
             self.up_next_until = None;
             self.seek_retry = None;
+            self.next_asked = None;
             self.cues = None;
             self.subtitle = None;
             self.server_side = false;
@@ -737,6 +749,7 @@ impl Page for PlayerPage {
                         env.worker.send(Command::Segments { key: self.key, item_id: stream.item_id.clone() });
                         if let (Kind::Episode, Some(series)) = (self.card().kind, self.card().series_id.clone()) {
                             env.worker.send(Command::NextEpisode { key: self.key, series_id: series, item_id: stream.item_id.clone() });
+                            self.next_asked = Some(Instant::now());
                         }
                     }
                     let had = self.stream.is_some() || self.subtitle.is_some();
@@ -776,7 +789,10 @@ impl Page for PlayerPage {
                 }
             }
             Event::Segments { key, segments } if *key == self.key => self.segments = segments.clone(),
-            Event::NextEpisode { key, card } if *key == self.key => self.next_card = card.as_deref().cloned(),
+            Event::NextEpisode { key, card } if *key == self.key => {
+                self.next_card = card.as_deref().cloned();
+                self.next_asked = None;
+            }
             _ => {}
         }
     }
@@ -1064,7 +1080,9 @@ impl Page for PlayerPage {
     }
 
     fn tick(&mut self, env: &mut Env) {
-        if self.last.state == PlayState::Ended && self.engine.is_some() {
+        // ended with the next episode still being asked for: it waits a little for the answer
+        let next_coming = self.next_card.is_none() && self.next_asked.is_some_and(|at| at.elapsed() < NEXT_WAIT);
+        if self.last.state == PlayState::Ended && self.engine.is_some() && !next_coming {
             if self.next_card.is_some() {
                 self.stop(env);
                 // without the countdown it waits (a day stands for "until OK")
@@ -1262,5 +1280,68 @@ mod tests {
         assert!(sent.iter().any(|c| matches!(c, Command::Stream { options, .. } if options.start.is_some_and(|s| (s - 300.0).abs() < 0.01))), "a new stream from 300 s");
         assert!(page.stream.is_none());
         assert_eq!(page.start_at, Some(Duration::from_secs(300)));
+    }
+
+    fn reports(commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>) -> Vec<Phase> {
+        crate::app::testing::sent(commands)
+            .into_iter()
+            .filter_map(|c| match c {
+                Command::Report { phase, .. } => Some(phase),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_stream_that_wont_play_still_ends_its_session() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let mut state = crate::app::testing::state();
+        let mut env = Env { worker: &worker, state: &mut state };
+        let mut page = PlayerPage::new(vec![Card { id: "f".into(), kind: Kind::Movie, ..Default::default() }], 0);
+        page.shown(&mut env);
+        let key = page.key;
+        let mut bad = stream(PlayMethod::DirectPlay);
+        bad.url = "http://x/fail".into();
+        page.event(&Event::Stream { key, stream: Ok(Box::new(bad)) }, &mut env);
+        assert!(page.error.is_some());
+        let started = reports(&mut commands);
+        page.key(Key::Back, &mut env);
+        let stopped = reports(&mut commands);
+        assert_eq!(started.iter().filter(|p| **p == Phase::Start).count(), stopped.iter().filter(|p| **p == Phase::Stopped).count(), "every start the server heard of is stopped: {started:?} then {stopped:?}");
+    }
+
+    #[test]
+    fn a_restart_before_the_engine_opened_stops_the_session_it_started() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let mut state = crate::app::testing::state();
+        let mut env = Env { worker: &worker, state: &mut state };
+        let mut page = PlayerPage::new(vec![Card { id: "f".into(), kind: Kind::Movie, ..Default::default() }], 0);
+        page.shown(&mut env);
+        let key = page.key;
+        let mut bad = stream(PlayMethod::DirectPlay);
+        bad.url = "http://x/fail".into();
+        page.event(&Event::Stream { key, stream: Ok(Box::new(bad)) }, &mut env);
+        page.restart(Duration::from_secs(30), &worker);
+        assert_eq!(reports(&mut commands), vec![Phase::Start, Phase::Stopped]);
+    }
+
+    #[test]
+    fn an_episode_that_ends_before_the_next_is_known_waits_for_it() {
+        let (worker, _commands, _events) = Worker::detached();
+        let mut state = crate::app::testing::state();
+        let mut env = Env { worker: &worker, state: &mut state };
+        let episode = Card { id: "e1".into(), kind: Kind::Episode, series_id: Some("s".into()), ..Default::default() };
+        let mut page = PlayerPage::new(vec![episode], 0);
+        page.shown(&mut env);
+        let key = page.key;
+        page.event(&Event::Stream { key, stream: Ok(Box::new(stream(PlayMethod::DirectPlay))) }, &mut env);
+        // a short episode, or a slow server: it ends with the next one still being asked for
+        page.last.state = PlayState::Ended;
+        page.tick(&mut env);
+        assert!(!page.finished(), "the player doesn't close while the next episode may be on its way");
+        let next = Card { id: "e2".into(), kind: Kind::Episode, series_id: Some("s".into()), ..Default::default() };
+        page.event(&Event::NextEpisode { key, card: Some(Box::new(next)) }, &mut env);
+        page.tick(&mut env);
+        assert!(page.up_next_until.is_some(), "Up next counts down");
     }
 }
