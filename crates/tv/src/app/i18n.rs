@@ -482,7 +482,6 @@ static ENTRIES: &[[&str; 6]] = &[
     ["PERSON", "PERSONA", "PESSOA", "PERSONNE", "PERSON", "PERSONA"],
     ["Cast & crew", "Reparto y equipo", "Elenco e equipe", "Distribution", "Besetzung & Crew", "Cast e troupe"],
     ["Extras", "Extras", "Extras", "Bonus", "Extras", "Extra"],
-    ["Collection", "Colección", "Coleção", "Collection", "Sammlung", "Collezione"],
     ["More like this", "Más títulos similares", "Mais como este", "Dans le même genre", "Mehr davon", "Altri simili"],
     ["Add to favourites", "Añadir a favoritos", "Adicionar aos favoritos",
         "Ajouter aux favoris", "Zu Favoriten hinzufügen", "Aggiungi ai preferiti"],
