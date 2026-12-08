@@ -21,7 +21,7 @@ use tokio::sync::{Mutex, Semaphore, mpsc};
 
 use crate::gfx::PixelFormat;
 
-use super::i18n::Text;
+use super::i18n::{Text, tr};
 
 /// The picture cache on disk is trimmed to this at launch, least recently used first.
 const IMAGE_CACHE_BYTES: u64 = 300 * 1024 * 1024;
@@ -560,11 +560,12 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
 
 /// Reaches a server by its address (as typed: tried on 8096 too when no port was given) and learns who can sign in.
 async fn connect(shared: &Shared, address: &str) -> Result<Server> {
-    let mut last_error = None;
-    for candidate in client::candidate_addresses(address) {
-        let client = Client::new(&candidate, shared.device.clone())?;
-        match client.public_info().await {
-            Ok(info) => {
+    let candidates = client::candidate_addresses(address);
+    for candidate in &candidates {
+        let client = Client::new(candidate, shared.device.clone())?;
+        // a host that drops packets mustn't hold up the next address for long
+        match tokio::time::timeout(Duration::from_secs(4), client.public_info()).await {
+            Ok(Ok(info)) => {
                 let (users, quick_connect) = tokio::join!(client.public_users(), client.quick_connect_enabled());
                 let users = users
                     .unwrap_or_default()
@@ -585,10 +586,12 @@ async fn connect(shared: &Shared, address: &str) -> Result<Server> {
                 *shared.server.lock().await = Some(client);
                 return Ok(server);
             }
-            Err(error) => last_error = Some(error),
+            Ok(Err(error)) => crate::debug_log!("{candidate}: {error:#}"),
+            Err(_) => crate::debug_log!("{candidate}: no answer"),
         }
     }
-    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no address to try")).context(Text::Key("Couldn’t reach a Jellyfin server there.")))
+    let tried: Vec<&str> = candidates.iter().map(|c| c.trim_start_matches("http://")).collect();
+    Err(anyhow::anyhow!(Text::Plain(tr!("Couldn’t find Jellyfin at {}. Check the address and port.", tried.join(", ")))))
 }
 
 /// Shows a Quick Connect code and waits for it to be approved (then signs in), until it's left or runs out.

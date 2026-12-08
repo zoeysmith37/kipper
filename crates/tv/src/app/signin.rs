@@ -110,8 +110,12 @@ impl SignIn {
                 *error = Some(message.clone());
             }
             (Step::Server { .. }, Event::Connected(server)) => {
-                // a server with nobody listed goes straight to typing a name
-                if server.users.is_empty() {
+                // a server with nobody listed goes straight to Quick Connect when it's on (no typing on a remote),
+                // or else to typing a name
+                if server.users.is_empty() && server.quick_connect {
+                    worker.send(Command::QuickConnect);
+                    self.step = Step::Code { server: server.clone(), code: None, error: None };
+                } else if server.users.is_empty() {
                     self.step = password_step(server.clone(), None);
                 } else {
                     self.step = Step::Users { server: server.clone(), focus: 0 };
@@ -293,7 +297,9 @@ impl SignIn {
             Step::Code { server, code, error } => match key {
                 Key::Back => {
                     worker.send(Command::StopQuickConnect);
-                    self.step = Step::Users { server: server.clone(), focus: 0 };
+                    let server = server.clone();
+                    // with nobody listed, Back is the way to a password
+                    self.step = if server.users.is_empty() { password_step(server, None) } else { Step::Users { server, focus: 0 } };
                 }
                 Key::Ok if error.is_some() => {
                     *error = None;
@@ -436,6 +442,9 @@ impl SignIn {
                 ui.gfx.text(Font::Regular, 30.0, PAD, 300.0, &tr!("1. On your phone or computer, open {} and sign in.", server.name), MUTED, Some(1800.0));
                 ui.gfx.text(Font::Regular, 30.0, PAD, 350.0, t("2. Go to your profile, then Quick Connect."), MUTED, None);
                 ui.gfx.text(Font::Regular, 30.0, PAD, 400.0, t("3. Enter this code:"), MUTED, None);
+                if server.users.is_empty() {
+                    ui.gfx.text(Font::Regular, 24.0, PAD, 1000.0, t("Press Back to sign in with a password instead."), MUTED, None);
+                }
                 if let Some(message) = error {
                     ui.gfx.text(Font::SemiBold, 30.0, PAD, 500.0, &message.get(), TEXT, Some(1800.0));
                     ui.gfx.text(Font::Regular, 24.0, PAD, 560.0, t("Press OK to get a new code, or Back to choose again."), MUTED, None);
@@ -524,6 +533,21 @@ mod tests {
             [Command::SignIn { user, password }] => assert_eq!((user.as_str(), password.as_str()), ("Zoey", "hunter2")),
             other => panic!("expected a sign-in, got {} commands", other.len()),
         }
+    }
+
+    #[test]
+    fn a_server_that_lists_nobody_opens_on_quick_connect_and_back_is_a_password() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let mut sign_in = SignIn::new(None, &worker);
+        sent(&mut commands);
+        sign_in.event(&Event::Connected(server(&[], true)), &worker);
+        assert!(matches!(sent(&mut commands)[..], [Command::QuickConnect]));
+        assert!(matches!(sign_in.step, Step::Code { .. }));
+        sign_in.key(Key::Back, &worker);
+        assert!(matches!(sign_in.step, Step::Password { .. }));
+        let mut sign_in = SignIn::new(None, &worker);
+        sign_in.event(&Event::Connected(server(&[], false)), &worker);
+        assert!(matches!(sign_in.step, Step::Password { .. }), "without Quick Connect, straight to a name");
     }
 
     #[test]

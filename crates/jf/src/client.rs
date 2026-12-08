@@ -108,20 +108,26 @@ pub fn normalize_address(typed: &str) -> String {
     }
 }
 
-/// Addresses worth trying for what was typed: as typed, then on Jellyfin's default port when none was given.
+/// Addresses worth trying for what was typed, likeliest first. With no port, Jellyfin's default (8096) comes first,
+/// then HTTPS and plain HTTP as typed (a reverse proxy). With no scheme but a port, HTTP, then HTTPS on that port.
 pub fn candidate_addresses(typed: &str) -> Vec<String> {
-    let base = normalize_address(typed);
-    let host = base.split("://").nth(1).unwrap_or("");
-    let has_port = host.split('/').next().is_some_and(|authority| authority.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()));
-    let mut out = vec![base.clone()];
-    if !has_port && base.starts_with("http://") {
-        let (scheme_host, path) = match host.split_once('/') {
-            Some((authority, path)) => (format!("http://{authority}:8096"), format!("/{path}")),
-            None => (format!("{base}:8096"), String::new()),
-        };
-        out.push(format!("{scheme_host}{path}"));
+    let typed = typed.trim().trim_end_matches('/');
+    if typed.starts_with("http://") || typed.starts_with("https://") {
+        let has_port = typed.split("://").nth(1).and_then(|h| h.split('/').next()).is_some_and(has_port);
+        if has_port || typed.starts_with("https://") {
+            return vec![typed.to_string()];
+        }
     }
-    out
+    let rest = typed.trim_start_matches("http://");
+    let (authority, path) = rest.split_once('/').map_or((rest, String::new()), |(a, p)| (a, format!("/{p}")));
+    if has_port(authority) {
+        return vec![format!("http://{authority}{path}"), format!("https://{authority}{path}")];
+    }
+    vec![format!("http://{authority}:8096{path}"), format!("https://{authority}{path}"), format!("http://{authority}{path}")]
+}
+
+fn has_port(authority: &str) -> bool {
+    authority.rsplit_once(':').is_some_and(|(_, port)| port.parse::<u16>().is_ok())
 }
 
 /// A value safe inside the header's quotes.
@@ -431,10 +437,12 @@ mod tests {
 
     #[test]
     fn an_address_without_a_port_is_also_tried_on_8096() {
-        assert_eq!(candidate_addresses("nas.local"), ["http://nas.local", "http://nas.local:8096"]);
-        assert_eq!(candidate_addresses("nas.local:8920"), ["http://nas.local:8920"]);
+        assert_eq!(candidate_addresses("nas.local"), ["http://nas.local:8096", "https://nas.local", "http://nas.local"]);
+        assert_eq!(candidate_addresses("192.168.1.10/"), ["http://192.168.1.10:8096", "https://192.168.1.10", "http://192.168.1.10"]);
+        assert_eq!(candidate_addresses("nas.local:8920"), ["http://nas.local:8920", "https://nas.local:8920"]);
+        assert_eq!(candidate_addresses("http://nas.local:8096"), ["http://nas.local:8096"]);
         assert_eq!(candidate_addresses("https://jf.example.org"), ["https://jf.example.org"]);
-        assert_eq!(candidate_addresses("http://box/jellyfin"), ["http://box/jellyfin", "http://box:8096/jellyfin"]);
+        assert_eq!(candidate_addresses("http://box/jellyfin"), ["http://box:8096/jellyfin", "https://box/jellyfin", "http://box/jellyfin"]);
     }
 
     #[test]
