@@ -929,6 +929,7 @@ mod tests {
             card: Card { id: "S".into(), kind: Kind::Series, ..Default::default() },
             seasons: vec![Season { id: "S1".into(), name: "Season 1".into(), number: Some(1), unplayed: None }],
             up_next: None,
+            ..Default::default()
         }
     }
 
@@ -954,7 +955,7 @@ mod tests {
         let mut state = state();
         let film = Card { id: "F".into(), kind: Kind::Movie, ..Default::default() };
         let mut page = ShowPage::new("F".into(), film.clone(), None);
-        page.event(&Event::Show(Show { card: film, seasons: vec![], up_next: None }), &mut Env { worker: &worker, state: &mut state });
+        page.event(&Event::Show(Show { card: film, ..Default::default() }), &mut Env { worker: &worker, state: &mut state });
         assert!(sent(&mut commands).iter().any(|c| matches!(c, Command::Grid { query: Query::Similar(id), .. } if id == "F")));
         assert_eq!(page.to_play().map(|c| c.id), Some("F".to_string()), "play starts the film itself");
     }
