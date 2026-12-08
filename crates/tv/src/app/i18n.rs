@@ -437,7 +437,6 @@ static ENTRIES: &[[&str; 6]] = &[
     ["S{} · E{}", "T{} · E{}", "T{} · E{}", "S{} · É{}", "S{} · F{}", "S{} · E{}"],
     ["All libraries", "Todas las bibliotecas", "Todas as bibliotecas", "Toutes les bibliothèques", "Alle Bibliotheken", "Tutte le librerie"],
     ["All genres", "Todos los géneros", "Todos os gêneros", "Tous les genres", "Alle Genres", "Tutti i generi"],
-    ["Jump A–Z", "Saltar A–Z", "Ir para A–Z", "Aller à A–Z", "Springen A–Z", "Vai ad A–Z"],
     ["{} unwatched", "{} sin ver", "{} não assistidos", "{} non vus", "{} ungesehen", "{} non visti"],
     // settings for Jellyfin
     ["After a 10 s countdown", "Tras una cuenta atrás de 10 s", "Após contagem de 10 s", "Après un compte à rebours de 10 s", "Nach 10 s Countdown", "Dopo un conto alla rovescia di 10 s"],

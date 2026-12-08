@@ -83,6 +83,8 @@ pub struct Browse {
     pub genre: Option<String>,
     /// names from this letter on
     pub name_from: Option<String>,
+    /// names before this letter (the A–Z rail counts these to find where a letter starts)
+    pub name_before: Option<String>,
     /// look through everything under the parent (a library), not just its top level (a collection)
     pub recursive: bool,
 }
@@ -109,6 +111,7 @@ impl Browse {
             person_ids: self.person.clone(),
             genres: self.genre.clone(),
             name_from: self.name_from.clone(),
+            name_before: self.name_before.clone(),
             start_index: start,
             limit: Some(count),
             ..Default::default()

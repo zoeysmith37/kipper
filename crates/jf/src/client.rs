@@ -64,6 +64,8 @@ pub struct ItemQuery {
     pub person_ids: Option<String>,
     /// names from this letter on ("Jump A–Z")
     pub name_from: Option<String>,
+    /// names before this letter (to count how far down a letter starts)
+    pub name_before: Option<String>,
     pub start_index: usize,
     pub limit: Option<usize>,
 }
@@ -94,6 +96,7 @@ impl ItemQuery {
         add("artistIds", &self.artist_ids);
         add("personIds", &self.person_ids);
         add("nameStartsWithOrGreater", &self.name_from);
+        add("nameLessThan", &self.name_before);
         if self.sort_by.is_some() {
             out.push(("sortOrder", if self.descending { "Descending" } else { "Ascending" }.to_string()));
         }

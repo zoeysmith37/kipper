@@ -29,7 +29,12 @@ const GAP: f32 = 32.0;
 pub const SIDE_W: f32 = 340.0;
 /// Where the grid starts, right of the side bar.
 const GRID_X: f32 = PAD + SIDE_W + 36.0;
-const ART_W: f32 = (1920.0 - GRID_X - PAD - (COLS as f32 - 1.0) * GAP) / COLS as f32;
+/// The A–Z rail, right of the grid.
+const RAIL_W: f32 = 44.0;
+const GRID_RIGHT: f32 = 1920.0 - PAD - RAIL_W - 16.0;
+const ART_W: f32 = (GRID_RIGHT - GRID_X - (COLS as f32 - 1.0) * GAP) / COLS as f32;
+/// The pointer's area for a letter of the rail.
+const RAIL_AREA: u8 = 14;
 /// The side bar's controls: their height and the space between them.
 const SIDE_ROW: f32 = 56.0;
 const SIDE_GAP: f32 = 12.0;
@@ -66,6 +71,8 @@ pub enum GridNav {
     Up,
     /// Left from the first column: to the side bar
     Left,
+    /// Right from the last column: to the A–Z rail
+    Right,
     Open(Card),
 }
 
@@ -195,6 +202,7 @@ impl CardGrid {
             Key::Left if self.focus % COLS > 0 => self.focus -= 1,
             Key::Left => return GridNav::Left,
             Key::Right if self.focus % COLS < COLS - 1 && self.focus + 1 < len => self.focus += 1,
+            Key::Right if self.focus % COLS == COLS - 1 => return GridNav::Right,
             Key::Up => {
                 if self.focus < COLS {
                     return GridNav::Up;
@@ -245,7 +253,7 @@ impl CardGrid {
         let target = focus_row.saturating_sub(visible_rows.saturating_sub(1)) as f32 * cell_h;
         self.scroll = approach(self.scroll, pointer::follow(self.scroll, target), ui.dt, 14.0);
         let first_row = (self.scroll / cell_h).floor() as usize;
-        ui.gfx.clip(Some(Rect::new(GRID_X - 24.0, top, 1920.0 - GRID_X + 24.0, height)));
+        ui.gfx.clip(Some(Rect::new(GRID_X - 24.0, top, GRID_RIGHT - GRID_X + 48.0, height)));
         for row in first_row..=(first_row + visible_rows + 1) {
             for col in 0..COLS {
                 let index = row * COLS + col;
@@ -278,8 +286,8 @@ impl CardGrid {
             }
         }
         ui.gfx.clip(None);
-        ui.gfx.gradient(Rect::new(GRID_X - 24.0, top, 1920.0 - GRID_X + 24.0, 24.0), BG, BG.alpha(0.0), true);
-        ui.gfx.gradient(Rect::new(GRID_X - 24.0, bottom - 32.0, 1920.0 - GRID_X + 24.0, 32.0), BG.alpha(0.0), BG, true);
+        ui.gfx.gradient(Rect::new(GRID_X - 24.0, top, GRID_RIGHT - GRID_X + 48.0, 24.0), BG, BG.alpha(0.0), true);
+        ui.gfx.gradient(Rect::new(GRID_X - 24.0, bottom - 32.0, GRID_RIGHT - GRID_X + 48.0, 32.0), BG.alpha(0.0), BG, true);
     }
 }
 
@@ -307,6 +315,8 @@ enum Kind2 {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Zone {
+    /// a letter of the A–Z rail
+    Rail(usize),
     /// the field (Search) or a dropdown, by place in the header
     Header(usize),
     Pills,
@@ -322,7 +332,6 @@ pub struct GridPage {
     /// a catalog's library (after "All libraries"), genre (after "All genres") and starting letter
     library: Dropdown,
     genre: Dropdown,
-    jump: Dropdown,
     unwatched: bool,
     pills: PillRow,
     libraries: Vec<Card>,
@@ -340,6 +349,9 @@ pub struct GridPage {
     grab: bool,
     /// the side bar's place the focus left it from, to go back to
     side_return: usize,
+    /// the rail's letter last chosen, and the key of the count asked for it
+    rail_focus: usize,
+    rail_key: u64,
 }
 
 const SORTS: [(Text, Sort); 4] = [
@@ -348,9 +360,9 @@ const SORTS: [(Text, Sort); 4] = [
     (Text::Key("Release date"), Sort::Released),
     (Text::Key("Rating"), Sort::Rating),
 ];
-/// "Jump A–Z": names from a letter on.
+/// The A–Z rail: "#" (the top), then the letters.
 const LETTERS: [&str; 27] =
-    ["", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z"];
+    ["#", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z"];
 
 /// The controls along a grid's header, left to right.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -363,7 +375,6 @@ enum HeaderItem {
     Sort,
     Unwatched,
     Genre,
-    Jump,
 }
 const MUSIC_PILLS: [(Text, &str); 3] =
     [(Text::Key("Albums"), "MusicAlbum"), (Text::Key("Artists"), "MusicArtist"), (Text::Key("Playlists"), "Playlist")];
@@ -381,12 +392,13 @@ impl GridPage {
             kind,
             zone: Zone::Grid,
             side_return: 0,
+            rail_focus: 0,
+            rail_key: 0,
             grid: CardGrid::new(Query::Browse(Browse::default()), Shape::Poster),
             field: SearchField::new(900.0),
             sort: Dropdown::new(SORTS.iter().map(|(name, _)| name.clone()).collect(), 0, 300.0),
             library: Dropdown::new(vec![Text::Key("All libraries")], 0, 300.0),
             genre: Dropdown::new(vec![Text::Key("All genres")], 0, 280.0),
-            jump: Dropdown::new(LETTERS.iter().map(|l| if l.is_empty() { Text::Key("Jump A–Z") } else { Text::Plain(l.to_string()) }).collect(), 0, 230.0),
             unwatched: false,
             pills: PillRow::new(pills),
             libraries: Vec::new(),
@@ -459,26 +471,74 @@ impl GridPage {
                     sort,
                     unwatched_only: self.unwatched,
                     genre: self.genre.selected.checked_sub(1).and_then(|i| self.genres.get(i)).cloned(),
-                    name_from: Some(LETTERS[self.jump.selected.min(26)].to_string()).filter(|l| !l.is_empty()),
+                    search: self.filter(),
                     recursive: true,
                     ..Default::default()
                 };
                 (Query::Browse(browse), Shape::Poster)
             }
             Kind2::Music => {
-                let browse = Browse { types: MUSIC_PILLS[pill.min(2)].1.into(), sort, recursive: true, ..Default::default() };
+                let browse = Browse { types: MUSIC_PILLS[pill.min(2)].1.into(), sort, search: self.filter(), recursive: true, ..Default::default() };
                 (Query::Browse(browse), Shape::Square)
             }
             Kind2::Favourites => {
-                let browse = Browse { types: FAVOURITE_PILLS[pill.min(3)].1.into(), sort, favourites_only: true, recursive: true, ..Default::default() };
+                let browse = Browse { types: FAVOURITE_PILLS[pill.min(3)].1.into(), sort, search: self.filter(), favourites_only: true, recursive: true, ..Default::default() };
                 (Query::Browse(browse), if pill == 3 { Shape::Square } else { Shape::Poster })
             }
             Kind2::Search => {
                 let search = Some(self.field.applied.trim().to_string()).filter(|s| !s.is_empty());
                 (Query::Browse(Browse { types: SEARCH_TYPES.into(), search, recursive: true, ..Default::default() }), Shape::Poster)
             }
-            Kind2::Folder { browse, shape, .. } => (Query::Browse(Browse { sort, ..browse.clone() }), *shape),
-            Kind2::Artist { browse, .. } => (Query::Browse(Browse { sort, ..browse.clone() }), Shape::Square),
+            Kind2::Folder { browse, shape, .. } => (Query::Browse(Browse { sort, search: self.filter(), ..browse.clone() }), *shape),
+            Kind2::Artist { browse, .. } => (Query::Browse(Browse { sort, search: self.filter(), ..browse.clone() }), Shape::Square),
+        }
+    }
+
+    /// The A–Z rail down the right: "#" then the letters, the focused one lit.
+    fn draw_rail(&self, ui: &mut Ui, focused: bool) {
+        let (top, bottom) = (140.0, 1060.0);
+        let step = (bottom - top) / LETTERS.len() as f32;
+        let x = 1920.0 - PAD - RAIL_W;
+        let in_rail = match self.zone {
+            Zone::Rail(i) if focused => Some(i),
+            _ => None,
+        };
+        ui.gfx.rect(Rect::new(x, top - 8.0, RAIL_W, bottom - top + 16.0), RAIL_W / 2.0, Color(1.0, 1.0, 1.0, if in_rail.is_some() { 0.08 } else { 0.04 }));
+        for (index, letter) in LETTERS.iter().enumerate() {
+            let cy = top + step * (index as f32 + 0.5);
+            let r = Rect::new(x, cy - step / 2.0, RAIL_W, step);
+            ui.hit(r, Spot::new(RAIL_AREA, 0, index));
+            let lit = in_rail == Some(index);
+            if lit {
+                ui.gfx.rect(Rect::new(x + 4.0, cy - 16.0, RAIL_W - 8.0, 32.0), 16.0, TEXT);
+            }
+            let ink = if lit { BG } else if in_rail.is_some() { TEXT } else { MUTED };
+            ui.text_centered(Font::SemiBold, 19.0, x + RAIL_W / 2.0, cy - 12.0, letter, ink);
+        }
+    }
+
+    /// The side bar's search box, as typed (the list narrows to names with it in).
+    fn filter(&self) -> Option<String> {
+        Some(self.field.applied.trim().to_string()).filter(|s| !s.is_empty())
+    }
+
+    /// The rail shows while the list is in name order (where "the first one starting with M" means something).
+    fn rail_shown(&self) -> bool {
+        self.kind != Kind2::Search && SORTS[self.sort.selected.min(SORTS.len() - 1)].1 == Sort::Name
+    }
+
+    /// Goes to the first item starting with the rail's letter `index` ("#" is the top): the server counts the
+    /// names before that letter, and that's its place.
+    fn jump_to_letter(&mut self, index: usize, worker: &super::worker::Worker) {
+        if index == 0 {
+            self.grid.focus = 0;
+            self.zone = Zone::Grid;
+            return;
+        }
+        if let (Query::Browse(browse), _) = self.query() {
+            self.rail_key = super::worker::next_key();
+            let counting = Browse { name_before: Some(LETTERS[index.min(26)].to_string()), ..browse };
+            worker.send(Command::Grid { key: self.rail_key, query: Query::Browse(counting), start: 0, count: 1 });
         }
     }
 
@@ -509,12 +569,12 @@ impl GridPage {
                 if !self.genres.is_empty() {
                     items.push(HeaderItem::Genre);
                 }
-                items.push(HeaderItem::Jump);
+                items.insert(0, HeaderItem::Field);
                 items
             }
             Kind2::Search => vec![HeaderItem::Field],
-            Kind2::Artist { .. } => vec![HeaderItem::PlayAll, HeaderItem::Shuffle, HeaderItem::Mix, HeaderItem::Sort],
-            _ => vec![HeaderItem::Sort],
+            Kind2::Artist { .. } => vec![HeaderItem::Field, HeaderItem::PlayAll, HeaderItem::Shuffle, HeaderItem::Mix, HeaderItem::Sort],
+            _ => vec![HeaderItem::Field, HeaderItem::Sort],
         }
     }
 
@@ -527,14 +587,13 @@ impl GridPage {
             HeaderItem::Library => Some(&mut self.library),
             HeaderItem::Sort => Some(&mut self.sort),
             HeaderItem::Genre => Some(&mut self.genre),
-            HeaderItem::Jump => Some(&mut self.jump),
             _ => None,
         }
     }
 
     /// The dropdown that's open, if one is.
     fn open_dropdown(&mut self) -> Option<&mut Dropdown> {
-        [&mut self.sort, &mut self.library, &mut self.genre, &mut self.jump].into_iter().find(|d| d.open.is_some())
+        [&mut self.sort, &mut self.library, &mut self.genre].into_iter().find(|d| d.open.is_some())
     }
 
     /// Up and Down along the side bar (Up from the top to the bar), Right to the grid.
@@ -620,6 +679,13 @@ impl Page for GridPage {
 
     fn event(&mut self, event: &Event, _env: &mut Env) {
         match event {
+            Event::Grid { key, page, .. } if *key == self.rail_key => {
+                let len = self.grid.len();
+                if len > 0 {
+                    self.grid.focus = page.total.min(len - 1);
+                    self.zone = Zone::Grid;
+                }
+            }
             Event::Libraries { key, cards } if *key == self.libraries_key => {
                 let Kind2::Catalog { collection, .. } = &self.kind else { return };
                 self.libraries = cards.iter().filter(|c| c.collection.as_deref() == Some(*collection)).cloned().collect();
@@ -668,6 +734,7 @@ impl Page for GridPage {
                 self.grid.hover(spot.index);
             }
             FIELD_AREA => self.zone = Zone::Header(0),
+            RAIL_AREA => self.zone = Zone::Rail(spot.index),
             DROPDOWN_AREA => self.zone = Zone::Header(spot.row),
             PILL_AREA => {
                 self.zone = Zone::Pills;
@@ -692,9 +759,7 @@ impl Page for GridPage {
     }
 
     fn text(&mut self, c: char) -> bool {
-        if self.kind != Kind2::Search {
-            return false;
-        }
+        // typing on a list narrows it (the box is the side bar's first place)
         self.zone = Zone::Header(0);
         self.field.type_char(c)
     }
@@ -753,10 +818,26 @@ impl Page for GridPage {
                 }
                 return self.key_side(key, self.header_len() + self.pills.focus);
             }
+            Zone::Rail(i) => match key {
+                Key::Up => self.zone = Zone::Rail(i.saturating_sub(1)),
+                Key::Down => self.zone = Zone::Rail((i + 1).min(LETTERS.len() - 1)),
+                Key::Left => {
+                    self.rail_focus = i;
+                    self.zone = Zone::Grid;
+                }
+                Key::Ok => {
+                    self.rail_focus = i;
+                    self.jump_to_letter(i, env.worker);
+                }
+                Key::Back => return Nav::Back,
+                _ => {}
+            },
             Zone::Grid if key == Key::Down && self.grid.len() > 0 && self.grid.focus / COLS == (self.grid.len() - 1) / COLS => return Nav::Below,
             Zone::Grid => match self.grid.key(key) {
                 // the side bar is a Left away from anywhere in the grid's first column, however far down
                 GridNav::Left => self.zone = self.side_zone(self.side_return.min(self.side_len().saturating_sub(1))),
+                GridNav::Right if self.rail_shown() => self.zone = Zone::Rail(self.rail_focus),
+                GridNav::Right => {}
                 GridNav::Up => return Nav::Bar,
                 GridNav::Open(card) => return Nav::Open(card),
                 GridNav::Stay => {
@@ -854,7 +935,12 @@ impl Page for GridPage {
                         ui.gfx.icon(if self.unwatched { Icon::CheckCircle } else { Icon::Check }, r.x + 22.0, r.y + 15.0, 26.0, ink);
                         ui.gfx.text(Font::SemiBold, 26.0, r.x + 62.0, r.y + 14.0, t("Unwatched"), ink, Some(SIDE_W - 80.0));
                     }
-                    HeaderItem::Field => {}
+                    HeaderItem::Field => {
+                        self.field.width = SIDE_W;
+                        self.field.draw(ui, x, y, focus);
+                        // the field stands a little taller than the rest
+                        y += 8.0;
+                    }
                     HeaderItem::PlayAll | HeaderItem::Shuffle | HeaderItem::Mix => {
                         ui.hit(r, Spot::new(DROPDOWN_AREA, index, 0));
                         let primary = *item == HeaderItem::PlayAll;
@@ -875,7 +961,6 @@ impl Page for GridPage {
                         let dropdown = match other {
                             HeaderItem::Library => &mut self.library,
                             HeaderItem::Genre => &mut self.genre,
-                            HeaderItem::Jump => &mut self.jump,
                             _ => &mut self.sort,
                         };
                         dropdown.width = SIDE_W;
@@ -912,11 +997,13 @@ impl Page for GridPage {
         } else {
             self.grid.draw(ui, top, 1080.0, focus(Zone::Grid));
         }
+        if self.rail_shown() && self.grid.len() > 0 {
+            self.draw_rail(ui, focused);
+        }
         for (item, y, which) in lists {
             let dropdown = match item {
                 HeaderItem::Library => &self.library,
                 HeaderItem::Genre => &self.genre,
-                HeaderItem::Jump => &self.jump,
                 _ => &self.sort,
             };
             dropdown.draw_list_beside(ui, x + SIDE_W + 16.0, y, which);
@@ -992,6 +1079,25 @@ mod tests {
         grid.focus = COLS * 30 + 2;
         assert!(matches!(grid.key(Key::Left), GridNav::Stay));
         assert_eq!(grid.focus, COLS * 30 + 1);
+    }
+
+    #[test]
+    fn a_letter_on_the_rail_counts_the_names_before_it_and_goes_there() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let mut page = GridPage::folder(&Card { id: "lib".into(), kind: Kind::Library, collection: Some("movies".into()), ..Default::default() });
+        let list: Vec<Card> = (0..40).map(|i| Card { id: format!("c{i}"), ..Default::default() }).collect();
+        let key = page.grid.key;
+        page.grid.event(&Event::Grid { key, start: 0, page: CardPage { total: list.len(), cards: list } });
+        assert!(page.rail_shown(), "sorted A–Z");
+        page.jump_to_letter(13, &worker); // M
+        let asked = crate::app::testing::sent(&mut commands);
+        assert!(asked.iter().any(|c| matches!(c, Command::Grid { query: Query::Browse(b), .. } if b.name_before.as_deref() == Some("M"))));
+        let mut state = crate::app::testing::state();
+        let mut env = Env { worker: &worker, state: &mut state };
+        let rail_key = page.rail_key;
+        page.event(&Event::Grid { key: rail_key, start: 0, page: CardPage { total: 23, cards: Vec::new() } }, &mut env);
+        assert_eq!(page.grid.focus, 23, "the first name from M is the 24th");
+        assert!(page.zone == Zone::Grid);
     }
 }
 

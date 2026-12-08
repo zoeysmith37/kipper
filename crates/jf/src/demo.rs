@@ -321,6 +321,7 @@ pub fn grid(browse: &Browse, start: usize, count: usize) -> Page {
             && browse.search.as_deref().is_none_or(|s| card.title.to_lowercase().contains(&s.trim().to_lowercase()))
             && browse.genre.as_deref().is_none_or(|g| card.genres.iter().any(|c| c == g))
             && browse.name_from.as_deref().is_none_or(|from| card.title.trim_start_matches("The ").to_uppercase().as_str() >= from)
+            && browse.name_before.as_deref().is_none_or(|before| card.title.trim_start_matches("The ").to_uppercase().as_str() < before)
     });
     match browse.sort {
         Sort::Name | Sort::Random => cards.sort_by(|a, b| a.title.trim_start_matches("The ").cmp(b.title.trim_start_matches("The "))),
