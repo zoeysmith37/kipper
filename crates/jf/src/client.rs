@@ -311,7 +311,7 @@ impl Client {
     }
 
     pub async fn item(&self, id: &str) -> Result<Item> {
-        let params = [("userId", self.user_id()?.to_string()), ("fields", format!("{LIST_FIELDS},Status"))];
+        let params = [("userId", self.user_id()?.to_string()), ("fields", format!("{LIST_FIELDS},Status,Trickplay"))];
         self.get(&format!("/Items/{id}"), &params).await
     }
 

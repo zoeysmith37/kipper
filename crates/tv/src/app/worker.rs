@@ -79,6 +79,11 @@ pub enum Command {
     InstantMix(String),
     /// a song's lyrics
     Lyrics { key: u64, item_id: String },
+    /// the server scans its libraries
+    RefreshLibraries,
+    /// the user's playback preferences on the server
+    GetPrefs { key: u64 },
+    SetPrefs(kipper_jf::playback::Prefs),
     /// the genres among `types` in a library (or all)
     Genres { key: u64, types: String, parent: Option<String> },
     /// an item's intro, credits and so on
@@ -129,6 +134,7 @@ pub enum Event {
     Stream { key: u64, stream: std::result::Result<Box<kipper_jf::playback::Stream>, Text> },
     Segments { key: u64, segments: Vec<kipper_jf::playback::Segment> },
     Genres { key: u64, names: Vec<String> },
+    Prefs { key: u64, prefs: kipper_jf::playback::Prefs },
     /// an Instant Mix to play
     InstantMix(Vec<Card>),
     Lyrics { key: u64, lines: Vec<(Option<f64>, String)> },
@@ -566,6 +572,30 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
             };
             let _ = shared.events.send(Event::Lyrics { key, lines });
         }
+        Command::RefreshLibraries => {
+            let message = match backend(shared).await? {
+                Backend::Server(client) => match client.refresh_libraries().await {
+                    Ok(()) => Text::Key("Your server is scanning its libraries."),
+                    Err(error) if format!("{error:#}").contains("403") => Text::Key("Only an administrator can refresh libraries."),
+                    Err(error) => short_error(&error),
+                },
+                Backend::Demo => Text::Key("The demo library has nothing to scan."),
+            };
+            let _ = shared.events.send(Event::Info(message));
+        }
+        Command::GetPrefs { key } => {
+            if let Backend::Server(client) = backend(shared).await? {
+                let prefs = client.prefs().await?;
+                let _ = shared.events.send(Event::Prefs { key, prefs });
+            }
+        }
+        Command::SetPrefs(prefs) => {
+            if let Backend::Server(client) = backend(shared).await?
+                && let Err(error) = client.set_prefs(&prefs).await
+            {
+                let _ = shared.events.send(Event::Info(short_error(&error)));
+            }
+        }
         Command::Genres { key, types, parent } => {
             let names = backend(shared).await?.genres(&types, parent.as_deref()).await.unwrap_or_default();
             let _ = shared.events.send(Event::Genres { key, names });
@@ -597,6 +627,8 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
                 // for trying the players out: a local file stands in for every demo item
                 Backend::Demo => match std::env::var("KIPPER_DEMO_AUDIO") {
                     Ok(path) => Ok(Box::new(kipper_jf::playback::Stream {
+                        trickplay: None,
+                        default_subtitle: None,
                         offset_secs: 0.0,
                         item_id: item_id.clone(),
                         media_source_id: item_id.clone(),

@@ -24,6 +24,7 @@ pub struct Options<'a> {
     pub title: &'a str,
     pub from: Duration,
     pub video: bool,
+    pub fullscreen: bool,
     /// subtitle files beside the stream (a transcode carries none of its own)
     pub subtitles: &'a [String],
 }
@@ -44,7 +45,7 @@ impl Mpv {
             command.arg(arg);
         }
         if options.video {
-            command.arg("--fullscreen").arg("--force-window=immediate");
+            command.arg(if options.fullscreen { "--fullscreen" } else { "--no-fullscreen" }).arg("--force-window=immediate");
         } else {
             command.arg("--no-video").arg("--force-window=no");
         }
@@ -179,7 +180,7 @@ mod tests {
         // SAFETY: tests in this module don't read it from other threads
         unsafe { std::env::set_var("KIPPER_MPV_ARGS", "--ao=null") };
         let url = clip.to_string_lossy().into_owned();
-        let mut mpv = Mpv::start(Options { url: &url, title: "tone", from: Duration::ZERO, video: false, subtitles: &[] }).unwrap();
+        let mut mpv = Mpv::start(Options { url: &url, title: "tone", from: Duration::ZERO, video: false, fullscreen: false, subtitles: &[] }).unwrap();
         let wait = |mpv: &mut Mpv, until: &dyn Fn(&Status) -> bool| {
             for _ in 0..100 {
                 if until(&mpv.status()) {

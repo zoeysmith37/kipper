@@ -174,7 +174,7 @@ impl Music {
                 match stream {
                     Ok(stream) => {
                         let card = &self.queue[self.at];
-                        match Engine::open(&stream.url, &card.title, Duration::ZERO, false, None, &[]) {
+                        match Engine::open(&stream.url, &card.title, Duration::ZERO, false, None, &[], false) {
                             Ok(engine) => {
                                 self.engine = Some(engine);
                                 self.stream = Some((**stream).clone());

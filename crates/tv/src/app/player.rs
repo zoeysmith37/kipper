@@ -40,14 +40,14 @@ impl Engine {
     /// Opens `url` from `from`: on the TV through its media service (into `window` for video), on the desktop in
     /// mpv (with `subs` beside it).
     #[allow(unused_variables)]
-    pub(super) fn open(url: &str, title: &str, from: Duration, video: bool, window: Option<&str>, subs: &[String]) -> Result<Engine, String> {
+    pub(super) fn open(url: &str, title: &str, from: Duration, video: bool, window: Option<&str>, subs: &[String], fullscreen: bool) -> Result<Engine, String> {
         #[cfg(webos)]
         {
             kipper_player::uri::UriPlayer::start(url, &crate::platform::app_id(), window, from).map(Engine::Tv).map_err(|e| format!("{e:#}"))
         }
         #[cfg(not(webos))]
         {
-            let options = super::mpv::Options { url, title, from, video, subtitles: subs };
+            let options = super::mpv::Options { url, title, from, video, fullscreen, subtitles: subs };
             super::mpv::Mpv::start(options).map(Engine::Mpv).map_err(|e| format!("{e:#}"))
         }
     }
@@ -160,6 +160,14 @@ pub struct PlayerPage {
     next_card: Option<Card>,
     /// the "Up next" countdown, once the episode ended
     up_next_until: Option<Instant>,
+    /// from Settings: preview thumbnails, skipping intros by itself, counting down to the next episode, mpv
+    /// fullscreen
+    previews: bool,
+    auto_skip: bool,
+    auto_next: bool,
+    fullscreen: bool,
+    /// segments skipped by themselves already (by their end), so seeking back into one doesn't skip it again
+    skipped: Vec<f64>,
 }
 
 const CONTROLS_FOR: Duration = Duration::from_secs(5);
@@ -191,6 +199,11 @@ impl PlayerPage {
             segments: Vec::new(),
             next_card: None,
             up_next_until: None,
+            previews: true,
+            auto_skip: false,
+            auto_next: true,
+            fullscreen: true,
+            skipped: Vec::new(),
         }
     }
 
@@ -306,7 +319,7 @@ impl PlayerPage {
         };
         let (url, video, offset) = (stream.url.clone(), stream.video, stream.offset_secs);
         let title = self.title();
-        match Engine::open(&url, &title, from, video, window.as_deref(), &subs) {
+        match Engine::open(&url, &title, from, video, window.as_deref(), &subs, self.fullscreen) {
             Ok(engine) => {
                 self.engine = Some(engine);
                 // a start part-way into a direct play is a seek the TV may refuse too
@@ -552,7 +565,18 @@ fn button_label(button: Button) -> &'static str {
 
 impl Page for PlayerPage {
     fn shown(&mut self, env: &mut Env) {
+        let s = &env.state.settings;
+        (self.previews, self.auto_skip, self.auto_next, self.fullscreen) = (s.previews, s.auto_skip, s.auto_next, s.mpv_fullscreen);
         if self.stream.is_none() {
+            // the default quality from Settings
+            let cap = match s.video_quality.as_str() {
+                "20" => 1,
+                "10" => 2,
+                "4" => 3,
+                "1.5" => 4,
+                _ => 0,
+            };
+            self.quality = cap;
             self.ask(env.worker, None);
         }
     }
@@ -592,7 +616,10 @@ impl Page for PlayerPage {
                     let pick = if had || self.start_at.is_some() {
                         self.subtitle
                     } else {
-                        stream.subtitles.iter().position(|s| s.forced).or_else(|| stream.subtitles.iter().position(|s| s.default))
+                        // the track the user's Jellyfin preferences pick, else forced, else marked default
+                        stream.default_subtitle.unwrap_or_else(|| {
+                            stream.subtitles.iter().position(|s| s.forced).or_else(|| stream.subtitles.iter().position(|s| s.default))
+                        })
                     };
                     self.choose_subtitle(pick, env.worker);
                     self.start_engine();
@@ -805,6 +832,16 @@ impl Page for PlayerPage {
                 ui.gfx.rect(Rect::new(0.0, 1074.0, 1920.0 * (pos / dur).clamp(0.0, 1.0) as f32, 6.0), 0.0, ACCENT);
             }
         }
+        // intros and recaps skipped by themselves, when Settings says so (once each)
+        if self.auto_skip
+            && self.last.state == PlayState::Playing
+            && let Some((label, end)) = self.skippable()
+            && [t("Skip intro"), t("Skip recap"), t("Skip preview")].contains(&label)
+            && !self.skipped.contains(&end)
+        {
+            self.skipped.push(end);
+            self.seek_to(Duration::from_secs_f64(end), ui.worker);
+        }
         // the skip button, while an intro, recap or the credits are on
         if self.up_next_until.is_none()
             && let Some((label, _)) = self.skippable()
@@ -817,6 +854,7 @@ impl Page for PlayerPage {
         }
         if let (Some(until), Some(next)) = (self.up_next_until, &self.next_card) {
             let left = until.saturating_duration_since(Instant::now()).as_secs() + 1;
+            let hint = if self.auto_next { tr!("Starting in {} s · OK to play now · Back to stop", left) } else { t("OK to play · Back to stop").to_string() };
             let panel = Rect::new(1920.0 - PAD - 720.0, 620.0, 720.0, 300.0);
             ui.gfx.rect(Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, Color(0.0, 0.0, 0.0, 0.55));
             ui.gfx.rect(panel, RADIUS, Color(0.08, 0.08, 0.1, 0.94));
@@ -824,7 +862,7 @@ impl Page for PlayerPage {
             ui.gfx.text(Font::SemiBold, 22.0, panel.x + 348.0, panel.y + 28.0, t("UP NEXT"), ACCENT, None);
             let name = next.episode.as_ref().map_or(next.title.clone(), |ep| tr!("S{} · E{}", ep.season, ep.number) + " · " + &ep.name);
             ui.gfx.text(Font::Bold, 28.0, panel.x + 348.0, panel.y + 64.0, &name, TEXT, Some(350.0));
-            ui.gfx.text(Font::Regular, 24.0, panel.x + 24.0, panel.y + 220.0, &tr!("Starting in {} s · OK to play now · Back to stop", left), MUTED, Some(672.0));
+            ui.gfx.text(Font::Regular, 24.0, panel.x + 24.0, panel.y + 220.0, &hint, MUTED, Some(672.0));
         }
         if let Some(menu) = self.menu {
             let (title, lines) = self.menu_lines(menu, state);
@@ -857,7 +895,9 @@ impl Page for PlayerPage {
         if self.last.state == PlayState::Ended && self.engine.is_some() {
             if self.next_card.is_some() {
                 self.stop(env);
-                self.up_next_until = Some(Instant::now() + Duration::from_secs(10));
+                // without the countdown it waits (a day stands for "until OK")
+                let wait = if self.auto_next { 10 } else { 86_400 };
+                self.up_next_until = Some(Instant::now() + Duration::from_secs(wait));
             } else if self.at + 1 < self.queue.len() {
                 self.next(env);
             } else {
@@ -913,6 +953,17 @@ impl PlayerPage {
             let label = clock(to);
             let w = ui.gfx.measure(Font::SemiBold, 26.0, &label) + 32.0;
             let r = Rect::new((x - w / 2.0).clamp(PAD, 1920.0 - PAD - w), bar.y - 74.0, w, 48.0);
+            // the frame there, from the server's trickplay sheets
+            if let Some((url, uv)) = self.stream.as_ref().and_then(|s| s.trickplay.as_ref()).filter(|_| self.previews).and_then(|t| t.at(to)) {
+                let ratio = self.stream.as_ref().and_then(|s| s.trickplay.as_ref()).map_or(0.5625, |t| t.height as f32 / t.width.max(1) as f32);
+                let (tw, th) = (360.0, 360.0 * ratio);
+                let frame = Rect::new((x - tw / 2.0).clamp(PAD, 1920.0 - PAD - tw), r.y - th - 14.0, tw, th);
+                ui.gfx.rect(frame.inset(-4.0), 14.0, TEXT);
+                match ui.images.get(ui.worker, &url, 3200) {
+                    Some(sheet) => ui.gfx.image_part(&sheet, frame, uv, 10.0, 1.0),
+                    None => ui.gfx.rect(frame, 10.0, Color(0.1, 0.1, 0.12, 1.0)),
+                }
+            }
             ui.gfx.rect(r, 24.0, TEXT);
             ui.gfx.text(Font::SemiBold, 26.0, r.x + 16.0, r.y + 10.0, &label, BG, None);
         }
@@ -963,6 +1014,8 @@ mod tests {
 
     fn stream(method: PlayMethod) -> Stream {
         Stream {
+            trickplay: None,
+            default_subtitle: None,
             offset_secs: 0.0,
             item_id: "e1".into(),
             media_source_id: "m".into(),

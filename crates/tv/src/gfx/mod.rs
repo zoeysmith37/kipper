@@ -549,6 +549,13 @@ impl Renderer {
     }
 
     /// A picture filling `r` (cropped to its aspect ratio, like CSS `object-fit: cover`).
+    /// Part of a texture (`uv`: left, top, right, bottom as fractions of it) stretched over `r`: one tile of a
+    /// trickplay sheet.
+    pub fn image_part(&mut self, texture: &Texture, r: Rect, uv: [f32; 4], radius: f32, alpha: f32) {
+        self.use_texture(texture.id);
+        self.quad(r, uv, Color(1.0, 1.0, 1.0, alpha), radius, MODE_IMAGE);
+    }
+
     pub fn image(&mut self, texture: &Texture, r: Rect, radius: f32, alpha: f32) {
         let uv = cover(texture, r);
         self.use_texture(texture.id);

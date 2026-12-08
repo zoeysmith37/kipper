@@ -40,6 +40,46 @@ impl PlayMethod {
     }
 }
 
+/// Where an item's preview thumbnails are: sheet `n` is at `url(n)`, `columns` × `rows` thumbnails of `width` ×
+/// `height`, one every `interval` seconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Trickplay {
+    pub base: String,
+    pub width: u32,
+    pub height: u32,
+    pub columns: u32,
+    pub rows: u32,
+    pub count: u32,
+    pub interval: f64,
+}
+
+impl Trickplay {
+    /// The sheet holding the thumbnail for `secs` in, and where in it (left, top, right, bottom as fractions).
+    pub fn at(&self, secs: f64) -> Option<(String, [f32; 4])> {
+        if self.count == 0 || self.columns == 0 || self.rows == 0 || self.interval <= 0.0 {
+            return None;
+        }
+        let n = ((secs.max(0.0) / self.interval) as u32).min(self.count - 1);
+        let per_sheet = self.columns * self.rows;
+        let (sheet, inside) = (n / per_sheet, n % per_sheet);
+        let (col, row) = (inside % self.columns, inside / self.columns);
+        // the last sheet may be short: it's as tall as the rows it holds
+        let rows_here = if sheet == (self.count - 1) / per_sheet { (self.count - sheet * per_sheet).div_ceil(self.columns).min(self.rows) } else { self.rows };
+        let (fw, fh) = (1.0 / self.columns as f32, 1.0 / rows_here as f32);
+        let url = self.base.replace("{n}", &sheet.to_string());
+        Some((url, [col as f32 * fw, row as f32 * fh, (col + 1) as f32 * fw, (row + 1) as f32 * fh]))
+    }
+}
+
+/// Playback preferences kept on the server: languages as ISO 639-2 ("eng", "jpn"; empty for any), and when
+/// subtitles show ("Default", "Always", "OnlyForced", "None", "Smart").
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Prefs {
+    pub audio_language: String,
+    pub subtitle_language: String,
+    pub subtitle_mode: String,
+}
+
 /// How to ask for a stream (all off: the server's own choice, from the start or where it was left).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StreamOptions {
@@ -79,6 +119,8 @@ pub struct AudioTrack {
 /// A stream ready to open.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stream {
+    /// preview thumbnails for scrubbing, when the server made them
+    pub trickplay: Option<Trickplay>,
     /// where the stream starts in the item: a transcode asked to start later begins there, and its positions
     /// count from it
     pub offset_secs: f64,
@@ -93,6 +135,9 @@ pub struct Stream {
     pub subtitles: Vec<SubtitleTrack>,
     pub audio: Vec<AudioTrack>,
     pub video: bool,
+    /// the subtitle track the user's preferences pick (index into `subtitles`), when the server said:
+    /// `Some(None)` means none
+    pub default_subtitle: Option<Option<usize>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -112,6 +157,9 @@ struct Source {
     transcoding_url: Option<String>,
     run_time_ticks: Option<i64>,
     media_streams: Vec<MediaStream>,
+    /// the tracks the user's own preferences pick (-1: no subtitles)
+    default_audio_stream_index: Option<i32>,
+    default_subtitle_stream_index: Option<i32>,
 }
 
 #[derive(Deserialize, Default)]
@@ -248,7 +296,7 @@ impl Client {
             (url, PlayMethod::Transcode)
         };
         let offset_secs = if method == PlayMethod::Transcode { start_ticks as f64 / TICKS } else { 0.0 };
-        let subtitles = source
+        let subtitles: Vec<SubtitleTrack> = source
             .media_streams
             .iter()
             .filter(|s| s.kind == "Subtitle")
@@ -275,8 +323,31 @@ impl Client {
                 default: s.is_default,
             })
             .collect();
-        let resume_ticks = item.ok().and_then(|item| item.user_data).map(|data| data.playback_position_ticks).unwrap_or(0);
+        let item = item.ok();
+        let resume_ticks = item.as_ref().and_then(|item| item.user_data.as_ref()).map(|data| data.playback_position_ticks).unwrap_or(0);
+        // the trickplay size nearest 320 px wide
+        let trickplay = item
+            .as_ref()
+            .and_then(|item| item.trickplay.as_ref())
+            .and_then(|all| all.get(&source.id).or_else(|| all.values().next()))
+            .and_then(|sizes| sizes.values().min_by_key(|info| (info.width as i64 - 320).abs()).cloned())
+            .and_then(|info| {
+                let path = format!("/Videos/{item_id}/Trickplay/{}/{{n}}.jpg?mediaSourceId={}", info.width, source.id);
+                let base = self.media_url(&path).ok()?;
+                Some(Trickplay {
+                    base,
+                    width: info.width,
+                    height: info.height,
+                    columns: info.tile_width,
+                    rows: info.tile_height,
+                    count: info.thumbnail_count,
+                    interval: info.interval as f64 / 1000.0,
+                })
+            });
+        let default_subtitle = source.default_subtitle_stream_index.map(|index| subtitles.iter().position(|s: &SubtitleTrack| s.index == index));
         Ok(Stream {
+            default_subtitle,
+            trickplay,
             offset_secs,
             item_id: item_id.to_string(),
             media_source_id: source.id,
@@ -385,6 +456,33 @@ impl Client {
         reply.lyrics.into_iter().map(|line| (line.start.map(|t| t as f64 / TICKS), line.text)).collect()
     }
 
+    /// Asks the server to scan every library for new and changed files (an administrator's to ask).
+    pub async fn refresh_libraries(&self) -> Result<()> {
+        self.send_empty(self.request(Method::POST, "/Library/Refresh")).await
+    }
+
+    /// The user's playback preferences, kept on the server (so every app follows them).
+    pub async fn prefs(&self) -> Result<Prefs> {
+        let user: Value = self.get(&format!("/Users/{}", self.user_id()?), &[]).await?;
+        let c = &user["Configuration"];
+        let text = |key: &str| c[key].as_str().unwrap_or_default().to_string();
+        Ok(Prefs { audio_language: text("AudioLanguagePreference"), subtitle_language: text("SubtitleLanguagePreference"), subtitle_mode: text("SubtitleMode") })
+    }
+
+    /// Saves the preferences, keeping the rest of the user's configuration as it is.
+    pub async fn set_prefs(&self, prefs: &Prefs) -> Result<()> {
+        let user_id = self.user_id()?.to_string();
+        let user: Value = self.get(&format!("/Users/{user_id}"), &[]).await?;
+        let mut config = user["Configuration"].clone();
+        if !config.is_object() {
+            anyhow::bail!("the server didn't send its configuration");
+        }
+        config["AudioLanguagePreference"] = prefs.audio_language.clone().into();
+        config["SubtitleLanguagePreference"] = prefs.subtitle_language.clone().into();
+        config["SubtitleMode"] = prefs.subtitle_mode.clone().into();
+        self.send_empty(self.request(Method::POST, &format!("/Users/{user_id}/Configuration")).json(&config)).await
+    }
+
     /// A subtitle file's bytes.
     pub async fn fetch(&self, url: &str) -> Result<Vec<u8>> {
         Ok(self.http.get(url).send().await?.error_for_status()?.bytes().await?.to_vec())
@@ -394,6 +492,21 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trickplay_finds_the_sheet_and_the_tile() {
+        let t = Trickplay { base: "http://x/{n}.jpg".into(), width: 320, height: 180, columns: 10, rows: 10, count: 250, interval: 10.0 };
+        let (url, uv) = t.at(0.0).unwrap();
+        assert_eq!((url.as_str(), uv), ("http://x/0.jpg", [0.0, 0.0, 0.1, 0.1]));
+        // thumbnail 123: sheet 1, row 2, column 3
+        let (url, uv) = t.at(1235.0).unwrap();
+        assert_eq!(url, "http://x/1.jpg");
+        assert!((uv[0] - 0.3).abs() < 1e-6 && (uv[1] - 0.2).abs() < 1e-6);
+        // the last sheet holds 50: five rows tall
+        let (url, uv) = t.at(2400.0).unwrap();
+        assert_eq!(url, "http://x/2.jpg");
+        assert!((uv[3] - uv[1] - 0.2).abs() < 1e-6, "{uv:?}");
+    }
 
     #[test]
     fn the_tv_profile_keeps_subtitles_apart_and_transcodes_to_hls() {

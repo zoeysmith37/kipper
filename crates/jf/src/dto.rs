@@ -94,6 +94,8 @@ pub struct Item {
     pub run_time_ticks: Option<i64>,
     /// "flac", "mp3", "mkv"…
     pub container: Option<String>,
+    /// trickplay sheets, by media source, then by thumbnail width
+    pub trickplay: Option<std::collections::HashMap<String, std::collections::HashMap<String, TrickplayInfo>>>,
     /// an episode's number, a track's number
     pub index_number: Option<u32>,
     /// an episode's season number, a track's disc
@@ -175,4 +177,17 @@ mod tests {
         assert!(item.name.is_empty());
         assert!(item.image_tags.is_empty());
     }
+}
+
+/// One size of an item's trickplay thumbnails: sheets of `tile_width` × `tile_height` thumbnails, one every
+/// `interval` ms.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct TrickplayInfo {
+    pub width: u32,
+    pub height: u32,
+    pub tile_width: u32,
+    pub tile_height: u32,
+    pub thumbnail_count: u32,
+    pub interval: u32,
 }

@@ -36,6 +36,29 @@ impl Pin {
     }
 }
 
+/// Languages for the server's preferences, as ISO 639-2 (empty: any), each by its own name.
+const LANGUAGES: [(&str, &str); 12] = [
+    ("", ""),
+    ("eng", "English"),
+    ("jpn", "日本語"),
+    ("fre", "Français"),
+    ("ger", "Deutsch"),
+    ("spa", "Español"),
+    ("ita", "Italiano"),
+    ("por", "Português"),
+    ("chi", "中文"),
+    ("kor", "한국어"),
+    ("rus", "Русский"),
+    ("dut", "Nederlands"),
+];
+
+/// The user's playback preferences from the server, once Settings has read them.
+static PREFS: std::sync::Mutex<Option<kipper_jf::playback::Prefs>> = std::sync::Mutex::new(None);
+
+fn prefs() -> Option<kipper_jf::playback::Prefs> {
+    PREFS.lock().ok()?.clone()
+}
+
 /// The server's libraries, as Settings last loaded them (for its Pinned rows, which are made by index).
 static LIBRARIES: std::sync::Mutex<Vec<(String, &'static str, Option<String>)>> = std::sync::Mutex::new(Vec::new());
 
@@ -62,8 +85,14 @@ pub struct Settings {
     pub subtitle_delay_ms: i32,
     /// the player's controls drawn smaller
     pub small_controls: bool,
-    /// detailed log lines in crunchy.log (also `KIPPER_DEBUG=1`)
+    /// detailed log lines in kipper.log (also `KIPPER_DEBUG=1`)
     pub debug_log: bool,
+    /// intros and recaps skipped without asking
+    pub auto_skip: bool,
+    /// the next episode starts after a countdown (else it waits for OK)
+    pub auto_next: bool,
+    /// mpv opens videos fullscreen (the desktop)
+    pub mpv_fullscreen: bool,
     /// "continue watching" first on the home, else second
     pub continue_first: bool,
     /// the lite interface drops Mi Lista's poster and genres
@@ -89,9 +118,12 @@ impl Default for Settings {
     fn default() -> Settings {
         Settings {
             path: PathBuf::new(),
-            video_quality: "adaptive".into(),
+            video_quality: "original".into(),
             subtitles: "softsub".into(),
             previews: true,
+            auto_skip: false,
+            auto_next: true,
+            mpv_fullscreen: true,
             skip_for: 10,
             subtitle_size: "normal".into(),
             subtitle_delay_ms: 0,
@@ -177,6 +209,14 @@ enum Row {
     Clock,
     Resolution,
     TabShown(Tab),
+    AutoSkip,
+    AutoNext,
+    MpvFullscreen,
+    /// kept on the server
+    AudioLanguage,
+    SubtitleLanguage,
+    SubtitleMode,
+    RefreshLibraries,
     /// a library of the server's, by its place in the list loaded
     Pinned(u8),
     UiLanguage,
@@ -205,6 +245,13 @@ impl Row {
             Row::UiLanguage => t("Interface language"),
             Row::Account => t("Signed in"),
             Row::SignOut => t("Sign Out"),
+            Row::AutoSkip => t("Intros and recaps"),
+            Row::AutoNext => t("Next episode"),
+            Row::MpvFullscreen => t("Open videos fullscreen"),
+            Row::AudioLanguage => t("Audio language"),
+            Row::SubtitleLanguage => t("Subtitle language"),
+            Row::SubtitleMode => t("When subtitles show"),
+            Row::RefreshLibraries => t("Refresh libraries"),
         }
     }
 
@@ -229,6 +276,11 @@ impl Row {
             Row::Pinned(_) => Icon::Film,
             Row::UiLanguage => Icon::Tv,
             Row::SignOut => Icon::Logout,
+            Row::AutoSkip | Row::AutoNext => Icon::Skip,
+            Row::MpvFullscreen => Icon::Tv,
+            Row::AudioLanguage => Icon::Speaker,
+            Row::SubtitleLanguage | Row::SubtitleMode => Icon::Bubble,
+            Row::RefreshLibraries => Icon::Rows,
         }
     }
 }
@@ -281,13 +333,28 @@ pub fn subtitle_delays() -> Vec<(String, String)> {
 
 fn sections() -> Vec<(&'static str, Vec<Row>)> {
     let all = vec![
+        (t("PLAYBACK"), {
+            let mut rows = vec![Row::Quality, Row::Previews, Row::AutoSkip, Row::AutoNext];
+            if !cfg!(webos) {
+                rows.push(Row::MpvFullscreen);
+            }
+            rows
+        }),
+        (t("SUBTITLES AND AUDIO"), {
+            let mut rows = Vec::new();
+            if prefs().is_some() {
+                rows.extend([Row::SubtitleMode, Row::SubtitleLanguage, Row::AudioLanguage]);
+            }
+            rows.extend([Row::SubtitleSize, Row::SubtitleTiming]);
+            rows
+        }),
         (t("HOME"), vec![Row::Clock]),
         (t("DISPLAY"), vec![Row::Resolution]),
         (t("TOP BAR"), vec![Tab::Movies, Tab::Series, Tab::Music, Tab::Favourites].into_iter().map(Row::TabShown).collect()),
         (t("PIN LIBRARIES TO THE TOP BAR"), (0..LIBRARIES.lock().map_or(0, |l| l.len().min(24)) as u8).map(Row::Pinned).collect()),
         (t("LANGUAGE"), vec![Row::UiLanguage]),
         (t("ADVANCED"), vec![Row::DebugLog]),
-        (t("ACCOUNT"), vec![Row::Account, Row::SignOut]),
+        (t("ACCOUNT"), vec![Row::Account, Row::RefreshLibraries, Row::SignOut]),
     ];
     all.into_iter().filter(|(_, rows)| !rows.is_empty()).collect()
 }
@@ -296,13 +363,17 @@ fn sections() -> Vec<(&'static str, Vec<Row>)> {
 fn options(row: Row, _state: &State) -> Vec<(String, String)> {
     let pairs = |list: &[(&str, &str)]| list.iter().map(|(v, l)| (v.to_string(), l.to_string())).collect();
     match row {
-        Row::Quality => pairs(&[
-            ("adaptive", t("Automatic")),
-            ("1080p", "Full HD (1080p)"),
-            ("720p", "HD (720p)"),
-            ("480p", "SD (480p)"),
-            ("360p", "360p"),
-            ("240p", "240p"),
+        Row::Quality => pairs(&[("original", t("Original")), ("20", "20 Mbps"), ("10", "10 Mbps"), ("4", "4 Mbps"), ("1.5", "1.5 Mbps")]),
+        Row::AutoSkip => pairs(&[("ask", t("Show a skip button")), ("auto", t("Skip them"))]),
+        Row::AutoNext => pairs(&[("countdown", t("After a 10 s countdown")), ("ask", t("Wait for OK"))]),
+        Row::MpvFullscreen => pairs(&[("yes", t("Yes")), ("no", t("No"))]),
+        Row::AudioLanguage | Row::SubtitleLanguage => LANGUAGES.iter().map(|(code, name)| (code.to_string(), if code.is_empty() { t("Any").to_string() } else { name.to_string() })).collect(),
+        Row::SubtitleMode => pairs(&[
+            ("Default", t("When the file says")),
+            ("Smart", t("When the audio isn’t my language")),
+            ("Always", t("Always")),
+            ("OnlyForced", t("Only forced (signs, songs)")),
+            ("None", t("Never")),
         ]),
         Row::Subtitles => pairs(&[("hardsub", t("Burned into the video (Hardsub)")), ("softsub", t("Drawn by the app (Softsub)"))]),
         Row::Previews => pairs(&[("yes", t("Yes")), ("no", t("No"))]),
@@ -321,7 +392,7 @@ fn options(row: Row, _state: &State) -> Vec<(String, String)> {
         Row::UiLanguage => std::iter::once(("auto".to_string(), tr!("TV language ({})", i18n::tv_lang().endonym())))
             .chain(Lang::ALL.iter().map(|lang| (lang.code().to_string(), lang.endonym().to_string())))
             .collect(),
-        Row::Account | Row::SignOut => Vec::new(),
+        Row::Account | Row::SignOut | Row::RefreshLibraries => Vec::new(),
     }
 }
 
@@ -329,9 +400,16 @@ fn options(row: Row, _state: &State) -> Vec<(String, String)> {
 fn value(row: Row, state: &State) -> Option<String> {
     let s = &state.settings;
     Some(match row {
-        Row::Quality => s.video_quality.clone(),
         Row::Subtitles => s.subtitles.clone(),
         Row::Previews => if s.previews { "yes" } else { "no" }.into(),
+        Row::Quality => if s.video_quality == "adaptive" { "original".into() } else { s.video_quality.clone() },
+        Row::AutoSkip => if s.auto_skip { "auto" } else { "ask" }.into(),
+        Row::AutoNext => if s.auto_next { "countdown" } else { "ask" }.into(),
+        Row::MpvFullscreen => if s.mpv_fullscreen { "yes" } else { "no" }.into(),
+        Row::AudioLanguage => prefs()?.audio_language,
+        Row::SubtitleLanguage => prefs()?.subtitle_language,
+        Row::SubtitleMode => prefs()?.subtitle_mode,
+        Row::RefreshLibraries => return None,
         Row::SkipFor => s.skip_for.to_string(),
         Row::SubtitleSize => s.subtitle_size.clone(),
         Row::SubtitleTiming => s.subtitle_delay_ms.to_string(),
@@ -387,6 +465,23 @@ impl SettingsPage {
         let s = &mut env.state.settings;
         match row {
             Row::Quality => s.video_quality = chosen.into(),
+            Row::AutoSkip => s.auto_skip = chosen == "auto",
+            Row::AutoNext => s.auto_next = chosen == "countdown",
+            Row::MpvFullscreen => s.mpv_fullscreen = chosen == "yes",
+            Row::AudioLanguage | Row::SubtitleLanguage | Row::SubtitleMode => {
+                let Some(mut prefs) = prefs() else { return Nav::Stay };
+                match row {
+                    Row::AudioLanguage => prefs.audio_language = chosen.into(),
+                    Row::SubtitleLanguage => prefs.subtitle_language = chosen.into(),
+                    _ => prefs.subtitle_mode = chosen.into(),
+                }
+                if let Ok(mut held) = PREFS.lock() {
+                    *held = Some(prefs.clone());
+                }
+                env.worker.send(Command::SetPrefs(prefs));
+                return Nav::Stay;
+            }
+            Row::RefreshLibraries => return Nav::Stay,
             Row::Subtitles => s.subtitles = chosen.into(),
             Row::Previews => s.previews = chosen == "yes",
             Row::SkipFor => s.skip_for = chosen.parse().unwrap_or(10),
@@ -425,9 +520,16 @@ impl SettingsPage {
 impl Page for SettingsPage {
     fn shown(&mut self, env: &mut Env) {
         env.worker.send(Command::Libraries { key: self.libraries_key });
+        env.worker.send(Command::GetPrefs { key: self.libraries_key });
     }
 
     fn event(&mut self, event: &Event, _env: &mut Env) {
+        if let Event::Prefs { key, prefs } = event
+            && *key == self.libraries_key
+            && let Ok(mut held) = PREFS.lock()
+        {
+            *held = Some(prefs.clone());
+        }
         if let Event::Libraries { key, cards } = event
             && *key == self.libraries_key
             && let Ok(mut libraries) = LIBRARIES.lock()
@@ -491,6 +593,10 @@ impl Page for SettingsPage {
             Key::Back => return Nav::Back,
             Key::Ok => match rows[self.focus] {
                 Row::Account => {}
+                Row::RefreshLibraries => {
+                    env.worker.send(Command::RefreshLibraries);
+                    return Nav::Stay;
+                }
                 Row::SignOut => {
                     return Nav::Alert(Alert::new(
                         Text::Key("Sign Out"),
@@ -577,7 +683,7 @@ impl Page for SettingsPage {
                     let soft = if look { Color(0.043, 0.043, 0.055, 0.62) } else { MUTED };
                     ui.gfx.icon(row.icon(), r.x + 26.0, r.y + 24.0, 28.0, ink);
                     ui.gfx.text(Font::Regular, 25.0, r.x + 72.0, r.y + 23.0, row.label(), ink, Some(r.w - 600.0));
-                    let has_options = !matches!(row, Row::SignOut | Row::Account);
+                    let has_options = !matches!(row, Row::SignOut | Row::Account | Row::RefreshLibraries);
                     let mut right = r.x + r.w - 26.0;
                     if has_options {
                         ui.gfx.icon(Icon::ChevronRight, right - 22.0, r.y + 27.0, 22.0, if look { soft } else { DIM });
