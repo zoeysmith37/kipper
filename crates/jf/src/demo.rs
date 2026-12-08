@@ -349,14 +349,26 @@ pub fn similar(id: &str) -> Vec<Card> {
 
 pub fn show(id: &str) -> Result<Show> {
     if let Some(film) = FILMS.iter().find(|t| t.id == id) {
-        return Ok(Show { card: title_card(film, Kind::Movie), seasons: Vec::new(), up_next: None, people: demo_people(), extras: Vec::new(), collection: None });
+        return Ok(Show { card: title_card(film, Kind::Movie), seasons: Vec::new(), up_next: None, people: demo_people(), extras: Vec::new(), collection: None, details: demo_details() });
     }
     let Some(series) = series_def(id) else { bail!("no such title in the demo") };
     let seasons = (1..=series.size)
         .map(|n| Season { id: format!("{id}-s{n}"), name: format!("Season {n}"), number: Some(n), unplayed: None })
         .collect();
     let up_next = Some(episode_card(series, series.size.min(2), 3, Some(0.4)));
-    Ok(Show { card: title_card(series, Kind::Series), seasons, up_next, people: demo_people(), extras: Vec::new(), collection: None })
+    Ok(Show { card: title_card(series, Kind::Series), seasons, up_next, people: demo_people(), extras: Vec::new(), collection: None, details: demo_details() })
+}
+
+fn demo_details() -> crate::model::Details {
+    crate::model::Details {
+        tagline: Some("Every station is a story.".into()),
+        original_title: None,
+        studios: vec!["Kipper Demo Studio".into()],
+        premiere: Some("2019-04-06T00:00:00.0000000Z".into()),
+        ended: None,
+        status: Some("Continuing".into()),
+        runtime_mins: Some(24),
+    }
 }
 
 fn demo_people() -> Vec<Card> {

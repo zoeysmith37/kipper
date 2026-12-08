@@ -36,6 +36,7 @@ enum Action {
     Cast,
     Extras,
     Collection,
+    About,
 }
 
 impl Action {
@@ -59,6 +60,7 @@ impl Action {
             Action::Cast => t("Cast & crew").into(),
             Action::Extras => t("Extras").into(),
             Action::Collection => t("Collection").into(),
+            Action::About => t("About").into(),
         }
     }
 }
@@ -196,7 +198,7 @@ impl ShowPage {
     }
 
     fn actions(&self) -> Vec<Action> {
-        let mut out = vec![Action::Play, Action::Favourite, Action::Watched, Action::Similar];
+        let mut out = vec![Action::Play, Action::Favourite, Action::Watched, Action::About, Action::Similar];
         if let Some(show) = &self.show {
             if !show.people.is_empty() {
                 out.push(Action::Cast);
@@ -361,6 +363,11 @@ impl ShowPage {
                             }
                         }
                         env.state.watched += 1;
+                    }
+                }
+                Action::About => {
+                    if let Some(show) = &self.show {
+                        return Nav::Push(Box::new(AboutPage::new(show.clone())));
                     }
                 }
                 action => {
@@ -708,6 +715,7 @@ impl ShowPage {
                                 Action::Cast => Icon::User,
                                 Action::Extras => Icon::Film,
                                 Action::Collection => Icon::Rows,
+                                Action::About => Icon::Info,
                                 _ => Icon::Grid,
                             };
                             let open = self.extra.as_ref().is_some_and(|e| Some(e.shelf) == other.shelf());
@@ -917,6 +925,160 @@ pub fn glass_circle(ui: &mut Ui, cx: f32, cy: f32, icon: Icon, look: Look) {
         if look.selected { ACCENT } else { TEXT }
     };
     ui.gfx.icon_centered(icon, cx, cy, 26.0, ink);
+}
+
+/// Everything about a series or film: the whole synopsis (it scrolls), and the facts and cast beside it.
+pub struct AboutPage {
+    show: Show,
+    backdrop: Backdrop,
+    scroll: f32,
+    target: f32,
+    /// how far it can scroll, as last drawn
+    max_scroll: f32,
+}
+
+impl AboutPage {
+    pub fn new(show: Show) -> AboutPage {
+        AboutPage { show, backdrop: Backdrop::default(), scroll: 0.0, target: 0.0, max_scroll: 0.0 }
+    }
+
+    fn step(&mut self, down: bool) -> bool {
+        let before = self.target;
+        self.target = (self.target + if down { 160.0 } else { -160.0 }).clamp(0.0, self.max_scroll);
+        self.target != before
+    }
+}
+
+/// "2019-04-06T00:00:00Z" as 06/04/2019.
+fn short_date(iso: &str) -> Option<String> {
+    let (y, m, d) = (iso.get(0..4)?, iso.get(5..7)?, iso.get(8..10)?);
+    Some(format!("{d}/{m}/{y}"))
+}
+
+impl Page for AboutPage {
+    fn wants_bar(&self) -> bool {
+        true
+    }
+
+    fn key(&mut self, key: Key, _env: &mut Env) -> Nav {
+        match key {
+            Key::Up if self.target <= 0.0 => return Nav::Bar,
+            Key::Up => {
+                self.step(false);
+            }
+            Key::Down => {
+                self.step(true);
+            }
+            Key::Back | Key::Left => return Nav::Back,
+            _ => {}
+        }
+        Nav::Stay
+    }
+
+    fn wheel(&mut self, down: bool, _env: &mut Env) -> Option<Nav> {
+        self.step(down);
+        Some(Nav::Stay)
+    }
+
+    fn draw(&mut self, ui: &mut Ui, _state: &State, _focused: bool) {
+        let card = self.show.card.clone();
+        ui.backdrop(&mut self.backdrop, card.backdrop.clone().or(card.image.clone()), card.image.clone(), &DETAIL_SHADE);
+        ui.gfx.rect(Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, BG.alpha(0.78));
+        self.scroll = super::theme::approach(self.scroll, self.target, ui.dt, 12.0);
+
+        // left: what it is, at a glance
+        let (x, w) = (PAD, 600.0);
+        let mut y = 150.0;
+        y += ui.eyebrow(super::theme::eyebrow(card.kind), x, y, 1.0);
+        y += ui.gfx.paragraph(Font::Bold, 52.0, x, y, &card.title, TEXT, w, 3, 58.0) + 8.0;
+        let d = &self.show.details;
+        if let Some(tagline) = &d.tagline {
+            y += ui.gfx.paragraph(Font::Regular, 25.0, x, y, tagline, MUTED, w, 2, 34.0) + 8.0;
+        }
+        ui.meta_line(&card, x, y, 22.0, 1.0);
+        y += 22.0 * 1.6 + 28.0;
+        let series = card.kind == Kind::Series;
+        let mut facts: Vec<(&str, String)> = Vec::new();
+        if let Some(date) = d.premiere.as_deref().and_then(short_date) {
+            facts.push((if series { t("FIRST AIRED") } else { t("RELEASED") }, date));
+        }
+        if let Some(date) = d.ended.as_deref().and_then(short_date).filter(|_| series) {
+            facts.push((t("LAST AIRED"), date));
+        }
+        if let Some(status) = d.status.as_deref().filter(|_| series) {
+            facts.push((t("STATUS"), if status == "Ended" { t("Ended") } else { t("Continuing") }.into()));
+        }
+        if series && !self.show.seasons.is_empty() {
+            let mut line = tr!("{} seasons", self.show.seasons.len());
+            if let Some(n) = card.episode_count.filter(|n| *n > 0) {
+                line = format!("{line} · {}", tr!("{} episodes", n));
+            }
+            facts.push((t("SEASONS"), line));
+        }
+        if let Some(mins) = d.runtime_mins.filter(|m| *m > 0) {
+            facts.push((t("RUNTIME"), tr!("{} min", mins)));
+        }
+        if !card.genres.is_empty() {
+            facts.push((t("GENRES"), card.genres.join(" · ")));
+        }
+        if !d.studios.is_empty() {
+            facts.push((t("STUDIO"), d.studios.join(" · ")));
+        }
+        if let Some(original) = &d.original_title {
+            facts.push((t("ORIGINAL TITLE"), original.clone()));
+        }
+        for (label, value) in facts {
+            ui.gfx.text(Font::SemiBold, 17.0, x, y, label, DIM, None);
+            y += 26.0;
+            y += ui.gfx.paragraph(Font::Regular, 24.0, x, y, &value, TEXT, w, 2, 32.0) + 18.0;
+            if y > 1000.0 {
+                break;
+            }
+        }
+
+        // right: the whole synopsis, then the cast; Up and Down scroll it
+        let (rx, rw) = (760.0, 1920.0 - 760.0 - PAD);
+        let (top, bottom) = (150.0, 1050.0);
+        ui.gfx.clip(Some(Rect::new(rx - 8.0, top, rw + 16.0, bottom - top)));
+        let mut ry = top - self.scroll;
+        ui.gfx.text(Font::SemiBold, 17.0, rx, ry, t("SYNOPSIS"), DIM, None);
+        ry += 34.0;
+        let text = if card.description.is_empty() { t("No synopsis for this one.").to_string() } else { card.description.clone() };
+        for para in text.split('\n').map(str::trim).filter(|p| !p.is_empty()) {
+            ry += ui.gfx.paragraph(Font::Regular, 29.0, rx, ry, para, Color(0.92, 0.92, 0.94, 1.0), rw, 400, 44.0) + 18.0;
+        }
+        if !self.show.people.is_empty() {
+            ry += 30.0;
+            ui.gfx.text(Font::SemiBold, 17.0, rx, ry, t("CAST & CREW"), DIM, None);
+            ry += 36.0;
+            // two columns: who, and who they play (or what they did)
+            for (i, person) in self.show.people.iter().enumerate() {
+                let col = (i % 2) as f32;
+                let cx = rx + col * (rw / 2.0);
+                ui.gfx.text(Font::SemiBold, 24.0, cx, ry, &person.title, TEXT, Some(rw / 2.0 - 24.0));
+                if !person.description.is_empty() {
+                    ui.gfx.text(Font::Regular, 20.0, cx, ry + 32.0, &person.description, MUTED, Some(rw / 2.0 - 24.0));
+                }
+                if i % 2 == 1 {
+                    ry += 74.0;
+                }
+            }
+            ry += 74.0;
+        }
+        ui.gfx.clip(None);
+        let content = ry + self.scroll - top;
+        self.max_scroll = (content - (bottom - top) + 40.0).max(0.0);
+        if self.max_scroll > 0.0 {
+            // where in it the view is
+            let track = Rect::new(1920.0 - PAD + 18.0, top, 4.0, bottom - top);
+            ui.gfx.rect(track, 2.0, Color(1.0, 1.0, 1.0, 0.12));
+            let shown = (bottom - top) / content.max(1.0);
+            let h = (track.h * shown).max(40.0);
+            let at = track.y + (track.h - h) * (self.scroll / self.max_scroll).clamp(0.0, 1.0);
+            ui.gfx.rect(Rect::new(track.x, at, 4.0, h), 2.0, TEXT.alpha(0.6));
+            ui.gfx.gradient(Rect::new(rx - 8.0, bottom - 40.0, rw + 16.0, 40.0), BG.alpha(0.0), BG.alpha(0.78), true);
+        }
+    }
 }
 
 #[cfg(test)]

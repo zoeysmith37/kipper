@@ -308,6 +308,37 @@ pub struct Show {
     pub extras: Vec<Card>,
     /// the collection it's in
     pub collection: Option<Card>,
+    /// the rest of what the server knows, for the About page
+    pub details: Details,
+}
+
+/// What the About page lists beside the full synopsis.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Details {
+    pub tagline: Option<String>,
+    pub original_title: Option<String>,
+    pub studios: Vec<String>,
+    /// first aired or released (ISO 8601)
+    pub premiere: Option<String>,
+    /// last aired (a series that's ended)
+    pub ended: Option<String>,
+    /// "Continuing", "Ended"
+    pub status: Option<String>,
+    pub runtime_mins: Option<u32>,
+}
+
+impl Details {
+    pub fn from_item(item: &Item) -> Details {
+        Details {
+            tagline: item.taglines.first().cloned().filter(|t| !t.is_empty()),
+            original_title: item.original_title.clone().filter(|t| !t.is_empty() && *t != item.name),
+            studios: item.studios.iter().map(|s| s.name.clone()).filter(|n| !n.is_empty()).collect(),
+            premiere: item.premiere_date.clone(),
+            ended: item.end_date.clone(),
+            status: item.status.clone().filter(|s| !s.is_empty()),
+            runtime_mins: item.run_time_ticks.filter(|t| *t > 0).map(|t| (t / 600_000_000) as u32),
+        }
+    }
 }
 
 /// A track on an album page.

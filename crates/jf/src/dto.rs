@@ -145,6 +145,9 @@ pub struct Item {
     pub album_primary_image_tag: Option<String>,
     /// cast and crew (only when asked for)
     pub people: Vec<Person>,
+    pub studios: Vec<NameId>,
+    pub taglines: Vec<String>,
+    pub original_title: Option<String>,
 }
 
 impl Item {

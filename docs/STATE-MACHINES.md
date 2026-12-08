@@ -159,6 +159,7 @@ The fields behind the states are `key`, `stream`, `engine`, `error`, `last` (the
 | Playing | Ended, more in the queue | Requesting (next item) | stop |
 | Playing | Ended, nothing after | Done | stop |
 | Up next | countdown ends or OK | Requesting (next episode) | |
+| Playing | Previous episode (known once `NextEpisode` answers with `previous`) | Requesting (that episode, in this one's place) | stop |
 | Up next / Error / Playing | Back | Done / popped | stop |
 | any | **`closing`** (any pop or clear) | gone | stop |
 
@@ -167,7 +168,13 @@ The fields behind the states are `key`, `stream`, `engine`, `error`, `last` (the
 - **V2:** replies for an old key (after a restart, or for the next item) are ignored.
 - **V3:** the player never closes because it heard about the next episode late.
 
-### 3.3 Video window (TV, `platform::want_video_window`)
+### 3.3 The TV's media pipeline (`player/src/uri.rs`)
+
+Each `UriPlayer` runs on its own thread: register on the bus → `load` → play → (on Stop) `unload` → wait about 300 ms → unregister. Dropping a player only *asks* its thread to stop, so the unload happens after the app has moved on.
+
+**U1 (invariant):** one player thread holds the pipeline at a time. A new player waits (up to 3 s) in `take_pipeline` until the last one has unloaded and left the bus, and it doesn't load at all if it was stopped while waiting.
+
+### 3.4 Video window (TV, `platform::want_video_window`)
 
 A flag, wanted or not. The player wants it while a video stream is opening or playing. `PlayerPage::stop` lets it go, and `closing` makes sure that happens on every way out (P1).
 
@@ -204,6 +211,8 @@ The issues below are grouped by the fix they share. GitHub issues couldn't be op
 | **E1** | Low | Quick Connect signs in after the person left the code screen | The approval was noticed, then `authenticate_with_quick_connect` was awaited without checking the generation again | Fixed by inspection: the generation is checked before signing in | none (needs an HTTP server; noted) |
 | **F1** | Medium | A direct-played file whose seek the TV refuses slowly (more than 10 s, as with a large AV1 MKV over the network) shows "-1 unknown error" instead of going server-side | The fallback only covered failures within 10 s of a seek | Fixed: any failure of a direct play goes server-side once, from the seek target if one is within 30 s | `player::tests::a_direct_play_the_tv_gives_up_on_goes_server_side_from_the_seek` |
 | **F2** | Medium | Skip intro and Skip credits never show | A segment whose `Type` came as a number failed to parse, and the whole reply was silently dropped. Files with only chapter names had nothing to go on | Fixed: types read as names or numbers; chapter names as a fallback; the count is logged | `playback::tests::segments_are_read_with_their_type_as_a_name_or_a_number`, `…chapter_names_mark_openings_and_credits` |
+| **G1** | High | Every other song fails with -1; skipping the credits into the next episode fails with Media Not Found (202); the server fallback for a refused seek fails too | A new `UriPlayer` registered as `com.webos.media.client.kipper` and called `load` while the one just dropped was still unloading and still registered. The early-fetched next song hit this every time (no network round trip to hide it); so did a restart or the next episode | Fixed: U1 | `uri::tests::a_new_player_waits_for_the_last_to_let_go_of_the_pipeline` |
+| **G2** | Low | The next or previous episode asks for the last episode's audio track by number | `next()` kept `audio` (and the skipped list) from the item before | Fixed: `load_current` starts every item afresh | `player::tests::the_previous_episode_plays_in_this_ones_place_with_nothing_carried_over` |
 | **E2** | Low | The code shown belongs to a cancelled attempt, so approving it does nothing | Leave the code screen and come back quickly on a slow server. The first attempt's `Code` event could arrive after the second's | Fixed by inspection: stale generations don't send `Code` | none (as E1) |
 
 ### Known and not fixed (yet)

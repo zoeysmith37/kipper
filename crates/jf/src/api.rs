@@ -6,7 +6,7 @@ use anyhow::Result;
 
 use crate::client::{Client, ItemQuery};
 use crate::demo;
-use crate::model::{Album, Card, Kind, Season, Show, Track};
+use crate::model::{Album, Card, Details, Kind, Season, Show, Track};
 
 /// The rows of the home, in order.
 #[derive(Clone, Debug, PartialEq)]
@@ -199,7 +199,7 @@ impl Backend {
         let (extras, collection) = tokio::join!(client.extras(id), self.collection_of(client, id));
         let extras = Card::from_items(&extras.unwrap_or_default(), &client.base);
         if card.kind != Kind::Series {
-            return Ok(Show { card, seasons: Vec::new(), up_next: None, people, extras, collection });
+            return Ok(Show { card, seasons: Vec::new(), up_next: None, people, extras, collection, details: Details::from_item(&item) });
         }
         let (seasons, next) = tokio::join!(client.seasons(id), client.next_up_in(id));
         let seasons = seasons?
@@ -212,7 +212,7 @@ impl Backend {
             })
             .collect();
         let up_next = next.ok().flatten().and_then(|item| Card::from_item(&item, &client.base));
-        Ok(Show { card, seasons, up_next, people, extras, collection })
+        Ok(Show { card, seasons, up_next, people, extras, collection, details: Details::from_item(&item) })
     }
 
     /// The collection (box set) a title is in, if any. Jellyfin can't be asked that directly, so the server's
