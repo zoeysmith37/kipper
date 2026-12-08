@@ -139,7 +139,7 @@ The fields behind the states are `key`, `stream`, `engine`, `error`, `last` (the
 | **Requesting** | `stream` None, a `Stream` with `key` on its way |
 | **Waiting for window** (TV) | `stream` Some, `engine` None, no error |
 | **Playing / Paused / Buffering** | `engine` Some (`last.state` says which) |
-| **Seek on probation** | `seek_retry = Some((when, to))` for 10 s after a seek or a resumed start in a direct play |
+| **Seek on probation** | `seek_retry = Some((when, to))` for 30 s (`SEEK_PROBATION`) after a seek or a resumed start in a direct play |
 | **Restarting** | `restart(at)`: engine dropped, `stream` None, new key; a transcode seek, an audio or quality change, or the seek-refusal fallback |
 | **Up next** | `engine` None, `up_next_until` Some (10 s countdown, or a day when it waits for OK) |
 | **Error** | `error` Some |
@@ -148,12 +148,12 @@ The fields behind the states are `key`, `stream`, `engine`, `error`, `last` (the
 | From | Trigger | To | Side effects |
 |---|---|---|---|
 | Requesting | `Stream` Ok, a transcode that should start part-way | Requesting | asked again from that time (new key) |
-| Requesting | `Stream` Ok | Waiting / Playing | segments and the next episode asked for (`next_asked`); subtitle picked; **Start report (`started = true`)** |
+| Requesting | `Stream` Ok | Waiting / Playing | segments asked for (media segments, else chapter names); the next episode asked for (`next_asked`); subtitle picked; **Start report (`started = true`)** |
 | Requesting | `Stream` Err | Error | |
 | Waiting | the video window's id arrives | Playing | engine opens |
 | Playing | seek in a transcode / audio / quality | Restarting → Requesting | **Stopped report if `started`** |
-| Seek on probation | engine Failed within 10 s, not server-side yet | Restarting (server-side) | |
-| Playing | engine Failed | Error | |
+| Playing (a direct play, not server-side yet) | engine Failed | Restarting (server-side) | from the seek target if one is on probation, else from where it stopped (`fallback_from`) |
+| Playing (server-side or a transcode) | engine Failed | Error | |
 | Playing | Ended, next episode known | Up next | stop (Stopped report) |
 | Playing | Ended, **next episode still being asked for (< 15 s)** | Playing (waits) | |
 | Playing | Ended, more in the queue | Requesting (next item) | stop |
@@ -180,7 +180,7 @@ A flag, wanted or not. The player wants it while a video stream is opening or pl
 | **Home** (`home.rs`) | Unrequested → Requesting(`key`) → Loaded(`specs`, `all`) or Failed(`failures`, `retry_at`) → Requesting | Rows from an old `key` are dropped. After a settings change, the rows are rebuilt only if the visible order or the hidden set changed |
 | **Feed row** (`feed.rs`) | Unrequested → Requested → Loaded, or Failed(`retry_at`) → Unrequested | Only rows near the one in view are asked for. A row that has loaded never goes back to Failed |
 | **Show page** (`show.rs`) | the series: Loading → Loaded or Failed; a season list: unrequested / requested / loaded / retrying (`list_retry`); the shelf: none / Similar / Cast / Extras / Collection, each Loading(`key`) or Loaded | The shelf's key is its own. Cast and Extras arrive with the page, so they never wait. Pressing the open shelf again goes back to the episodes (a series) or to More like this (a film) |
-| **Grid** (`grid.rs`) | pages by `key`; a new query replaces the key | |
+| **Grid** (`grid.rs`) | pages by `key`; a new query replaces the key. Focus zones: `Header(i)` and `Pills` make up the side bar (one list, top to bottom), and `Grid` | Left from the grid's first column goes to the side bar from any row, to the place it was left from (`side_return`). Up from the first row goes to the top bar. Up from the top of the side bar goes to the top bar; Right, or Down past its end, goes back to the grid |
 | **Settings** | browsing, or a row's options open (`open: Some((row, focus, scroll))`) | Home rows are listed by their place in the order chosen |
 | **Picture** (`images.rs`) | absent → `Pending{tries}` → `Ready` or `Failed{at, tries}` → `Pending` (backoff 2 s × 2^tries, 3 tries at most) | Ready pictures are evicted least-recently-used |
 | **Collections cache** (`jf/api.rs`) | empty → filled for one server address | Filled once per session per address |
@@ -202,6 +202,8 @@ The issues below are grouped by the fix they share. GitHub issues couldn't be op
 | **C2** | Medium | The server ends up with a different favourite or watched state from the screen. A Progress report lands after Stopped and the item looks still playing | Every command was its own task, so two quick toggles, or a Progress and a Stopped close together, could reach the server in either order | Fixed: ordered lane | `worker::tests::writes_to_the_server_run_in_the_order_asked`, `…reports_toggles_and_signing_out_take_the_ordered_lane` |
 | **D1** | Low | The last episode in the queue closes the player even though another episode follows | The episode ends (a short one, or a slow server) before `NextEpisode` answers. `tick` saw no `next_card` and closed | Fixed: waits up to 15 s while `next_asked` | `player::tests::an_episode_that_ends_before_the_next_is_known_waits_for_it` |
 | **E1** | Low | Quick Connect signs in after the person left the code screen | The approval was noticed, then `authenticate_with_quick_connect` was awaited without checking the generation again | Fixed by inspection: the generation is checked before signing in | none (needs an HTTP server; noted) |
+| **F1** | Medium | A direct-played file whose seek the TV refuses slowly (more than 10 s, as with a large AV1 MKV over the network) shows "-1 unknown error" instead of going server-side | The fallback only covered failures within 10 s of a seek | Fixed: any failure of a direct play goes server-side once, from the seek target if one is within 30 s | `player::tests::a_direct_play_the_tv_gives_up_on_goes_server_side_from_the_seek` |
+| **F2** | Medium | Skip intro and Skip credits never show | A segment whose `Type` came as a number failed to parse, and the whole reply was silently dropped. Files with only chapter names had nothing to go on | Fixed: types read as names or numbers; chapter names as a fallback; the count is logged | `playback::tests::segments_are_read_with_their_type_as_a_name_or_a_number`, `…chapter_names_mark_openings_and_credits` |
 | **E2** | Low | The code shown belongs to a cancelled attempt, so approving it does nothing | Leave the code screen and come back quickly on a slow server. The first attempt's `Code` event could arrive after the second's | Fixed by inspection: stale generations don't send `Code` | none (as E1) |
 
 ### Known and not fixed (yet)
