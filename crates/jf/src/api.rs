@@ -67,6 +67,10 @@ pub struct Browse {
     pub search: Option<String>,
     /// an artist's albums
     pub artist: Option<String>,
+    /// one genre
+    pub genre: Option<String>,
+    /// names from this letter on
+    pub name_from: Option<String>,
     /// look through everything under the parent (a library), not just its top level (a collection)
     pub recursive: bool,
 }
@@ -90,6 +94,8 @@ impl Browse {
             filters: Some(filters.join(",")).filter(|f| !f.is_empty()),
             search_term: self.search.clone().filter(|s| !s.trim().is_empty()),
             artist_ids: self.artist.clone(),
+            genres: self.genre.clone(),
+            name_from: self.name_from.clone(),
             start_index: start,
             limit: Some(count),
             ..Default::default()
@@ -145,6 +151,13 @@ impl Backend {
         match self {
             Backend::Server(client) => Ok(Card::from_items(&client.views().await?, &client.base)),
             Backend::Demo => Ok(demo::libraries()),
+        }
+    }
+
+    pub async fn genres(&self, types: &str, parent: Option<&str>) -> Result<Vec<String>> {
+        match self {
+            Backend::Server(client) => client.genres(types, parent).await,
+            Backend::Demo => Ok(demo::genres(types)),
         }
     }
 

@@ -319,6 +319,8 @@ pub fn grid(browse: &Browse, start: usize, count: usize) -> Page {
             && (!browse.favourites_only || card.favourite)
             && browse.artist.as_deref().is_none_or(|a| card.artist.as_deref().is_some_and(|name| format!("ar-{name}") == a))
             && browse.search.as_deref().is_none_or(|s| card.title.to_lowercase().contains(&s.trim().to_lowercase()))
+            && browse.genre.as_deref().is_none_or(|g| card.genres.iter().any(|c| c == g))
+            && browse.name_from.as_deref().is_none_or(|from| card.title.trim_start_matches("The ").to_uppercase().as_str() >= from)
     });
     match browse.sort {
         Sort::Name | Sort::Random => cards.sort_by(|a, b| a.title.trim_start_matches("The ").cmp(b.title.trim_start_matches("The "))),
@@ -327,6 +329,14 @@ pub fn grid(browse: &Browse, start: usize, count: usize) -> Page {
     }
     let total = cards.len();
     Page { cards: cards.into_iter().skip(start).take(count).collect(), total }
+}
+
+/// The genres among the demo's `types`.
+pub fn genres(types: &str) -> Vec<String> {
+    let mut out: Vec<String> = everything().into_iter().filter(|c| kind_matches(types, c.kind)).flat_map(|c| c.genres).collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 pub fn similar(id: &str) -> Vec<Card> {

@@ -60,6 +60,8 @@ pub struct ItemQuery {
     pub search_term: Option<String>,
     pub genres: Option<String>,
     pub artist_ids: Option<String>,
+    /// names from this letter on ("Jump A–Z")
+    pub name_from: Option<String>,
     pub start_index: usize,
     pub limit: Option<usize>,
 }
@@ -88,6 +90,7 @@ impl ItemQuery {
         add("searchTerm", &self.search_term);
         add("genres", &self.genres);
         add("artistIds", &self.artist_ids);
+        add("nameStartsWithOrGreater", &self.name_from);
         if self.sort_by.is_some() {
             out.push(("sortOrder", if self.descending { "Descending" } else { "Ascending" }.to_string()));
         }
@@ -254,6 +257,16 @@ impl Client {
     }
 
     /// The user's libraries.
+    /// The genres among `types` under `parent` (a library), by name.
+    pub async fn genres(&self, types: &str, parent: Option<&str>) -> Result<Vec<String>> {
+        let mut params = vec![("userId", self.user_id()?.to_string()), ("sortBy", "SortName".to_string()), ("includeItemTypes", types.to_string())];
+        if let Some(parent) = parent {
+            params.push(("parentId", parent.to_string()));
+        }
+        let result: QueryResult = self.get("/Genres", &params).await?;
+        Ok(result.items.into_iter().map(|item| item.name).filter(|n| !n.is_empty()).collect())
+    }
+
     pub async fn views(&self) -> Result<Vec<Item>> {
         let result: QueryResult = self.get("/UserViews", &[("userId", self.user_id()?.to_string())]).await?;
         Ok(result.items)

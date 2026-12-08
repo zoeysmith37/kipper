@@ -79,6 +79,8 @@ pub enum Command {
     InstantMix(String),
     /// a song's lyrics
     Lyrics { key: u64, item_id: String },
+    /// the genres among `types` in a library (or all)
+    Genres { key: u64, types: String, parent: Option<String> },
     /// an item's intro, credits and so on
     Segments { key: u64, item_id: String },
     /// the episode after this one
@@ -126,6 +128,7 @@ pub enum Query {
 pub enum Event {
     Stream { key: u64, stream: std::result::Result<Box<kipper_jf::playback::Stream>, Text> },
     Segments { key: u64, segments: Vec<kipper_jf::playback::Segment> },
+    Genres { key: u64, names: Vec<String> },
     /// an Instant Mix to play
     InstantMix(Vec<Card>),
     Lyrics { key: u64, lines: Vec<(Option<f64>, String)> },
@@ -562,6 +565,10 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
                 Backend::Demo => Vec::new(),
             };
             let _ = shared.events.send(Event::Lyrics { key, lines });
+        }
+        Command::Genres { key, types, parent } => {
+            let names = backend(shared).await?.genres(&types, parent.as_deref()).await.unwrap_or_default();
+            let _ = shared.events.send(Event::Genres { key, names });
         }
         Command::Segments { key, item_id } => {
             let segments = match backend(shared).await? {

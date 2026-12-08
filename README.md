@@ -19,9 +19,9 @@ surface on the TV, or in a plain window on the desktop.
 |---|---|
 | ![Series](docs/screenshots/show.jpg) | ![Album](docs/screenshots/album.jpg) |
 
-| Films | Music |
+| Series grid | Now playing |
 |---|---|
-| ![Films](docs/screenshots/films.jpg) | ![Music](docs/screenshots/music.jpg) |
+| ![Series](docs/screenshots/series.jpg) | ![Now playing](docs/screenshots/now-playing.jpg) |
 
 ## Why
 
@@ -71,9 +71,6 @@ back to the server, so Continue Watching and watched marks keep up.
 
 ## Coming next
 
-- The music screens as the mockups have them: the now-playing view, and music that keeps playing while you browse
-  (with a queue, lyrics and Instant Mix).
-- The extra filters from the series mockup (genre, year, status and more).
 - Trickplay thumbnails while seeking, and ASS styling drawn on the TV (libass).
 - The desktop's own touches: back buttons, no on-screen keyboard, copy and paste, desktop settings.
 - A Flatpak.

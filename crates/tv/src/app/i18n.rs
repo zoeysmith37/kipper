@@ -427,6 +427,10 @@ static ENTRIES: &[[&str; 6]] = &[
     ["Off", "Desactivados", "Desativadas", "Désactivés", "Aus", "Disattivati"],
     ["Audio", "Audio", "Áudio", "Audio", "Audio", "Audio"],
     ["S{} · E{}", "T{} · E{}", "T{} · E{}", "S{} · É{}", "S{} · F{}", "S{} · E{}"],
+    ["All libraries", "Todas las bibliotecas", "Todas as bibliotecas", "Toutes les bibliothèques", "Alle Bibliotheken", "Tutte le librerie"],
+    ["All genres", "Todos los géneros", "Todos os gêneros", "Tous les genres", "Alle Genres", "Tutti i generi"],
+    ["Jump A–Z", "Saltar A–Z", "Ir para A–Z", "Aller à A–Z", "Springen A–Z", "Vai ad A–Z"],
+    ["{} unwatched", "{} sin ver", "{} não assistidos", "{} non vus", "{} ungesehen", "{} non visti"],
     // music
     ["Direct play", "Reproducción directa", "Reprodução direta", "Lecture directe", "Direktwiedergabe", "Riproduzione diretta"],
     ["Direct stream", "Transmisión directa", "Transmissão direta", "Flux direct", "Direktstream", "Streaming diretto"],

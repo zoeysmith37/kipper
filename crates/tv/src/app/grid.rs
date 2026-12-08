@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use kipper_jf::api::{Browse, Sort};
 use kipper_jf::model::{Card, Kind};
 
-use crate::gfx::{Font, Rect};
+use crate::gfx::{Color, Font, Rect};
 use crate::platform::Key;
 
 use super::controls::{DROPDOWN_AREA, DropNav, Dropdown, FIELD_AREA, FieldNav, OPTION_AREA, PILL_AREA, PillRow, SearchField};
@@ -307,11 +307,22 @@ pub struct GridPage {
     grid: CardGrid,
     field: SearchField,
     sort: Dropdown,
-    filter: Dropdown,
+    /// a catalog's library (after "All libraries"), genre (after "All genres") and starting letter
+    library: Dropdown,
+    genre: Dropdown,
+    jump: Dropdown,
+    unwatched: bool,
     pills: PillRow,
-    /// the libraries behind the pills (after "All")
     libraries: Vec<Card>,
     libraries_key: u64,
+    genres: Vec<String>,
+    genres_key: u64,
+    /// the library the genres were asked for
+    genres_for: Option<Option<String>>,
+    /// how many of the catalog are unwatched, and for which query
+    unwatched_key: u64,
+    unwatched_count: Option<usize>,
+    counted: Option<Query>,
     started: bool,
     /// focus moves into the grid once the first page arrives
     grab: bool,
@@ -323,7 +334,20 @@ const SORTS: [(Text, Sort); 4] = [
     (Text::Key("Release date"), Sort::Released),
     (Text::Key("Rating"), Sort::Rating),
 ];
-const FILTERS: [Text; 2] = [Text::Key("All"), Text::Key("Unwatched")];
+/// "Jump A–Z": names from a letter on.
+const LETTERS: [&str; 27] =
+    ["", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z"];
+
+/// The controls along a grid's header, left to right.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HeaderItem {
+    Field,
+    Library,
+    Sort,
+    Unwatched,
+    Genre,
+    Jump,
+}
 const MUSIC_PILLS: [(Text, &str); 3] =
     [(Text::Key("Albums"), "MusicAlbum"), (Text::Key("Artists"), "MusicArtist"), (Text::Key("Playlists"), "Playlist")];
 const FAVOURITE_PILLS: [(Text, &str); 4] = [
@@ -341,11 +365,20 @@ impl GridPage {
             zone: Zone::Grid,
             grid: CardGrid::new(Query::Browse(Browse::default()), Shape::Poster),
             field: SearchField::new(900.0),
-            sort: Dropdown::new(SORTS.iter().map(|(name, _)| name.clone()).collect(), 0, 330.0),
-            filter: Dropdown::new(FILTERS.to_vec(), 0, 280.0),
+            sort: Dropdown::new(SORTS.iter().map(|(name, _)| name.clone()).collect(), 0, 300.0),
+            library: Dropdown::new(vec![Text::Key("All libraries")], 0, 300.0),
+            genre: Dropdown::new(vec![Text::Key("All genres")], 0, 280.0),
+            jump: Dropdown::new(LETTERS.iter().map(|l| if l.is_empty() { Text::Key("Jump A–Z") } else { Text::Plain(l.to_string()) }).collect(), 0, 230.0),
+            unwatched: false,
             pills: PillRow::new(pills),
             libraries: Vec::new(),
             libraries_key: 0,
+            genres: Vec::new(),
+            genres_key: super::worker::next_key(),
+            genres_for: None,
+            unwatched_key: super::worker::next_key(),
+            unwatched_count: None,
+            counted: None,
             started: false,
             grab: true,
         };
@@ -357,8 +390,8 @@ impl GridPage {
     /// The page for a tab.
     pub fn tab(tab: Tab) -> GridPage {
         match tab {
-            Tab::Movies => GridPage::base(Kind2::Catalog { types: "Movie", collection: "movies" }, vec![Text::Key("All")]),
-            Tab::Series => GridPage::base(Kind2::Catalog { types: "Series", collection: "tvshows" }, vec![Text::Key("All")]),
+            Tab::Movies => GridPage::base(Kind2::Catalog { types: "Movie", collection: "movies" }, Vec::new()),
+            Tab::Series => GridPage::base(Kind2::Catalog { types: "Series", collection: "tvshows" }, Vec::new()),
             Tab::Music => GridPage::base(Kind2::Music, MUSIC_PILLS.iter().map(|(name, _)| name.clone()).collect()),
             Tab::Favourites => GridPage::base(Kind2::Favourites, FAVOURITE_PILLS.iter().map(|(name, _)| name.clone()).collect()),
             _ => {
@@ -397,8 +430,16 @@ impl GridPage {
         let pill = self.pills.selected;
         match &self.kind {
             Kind2::Catalog { types, .. } => {
-                let parent = pill.checked_sub(1).and_then(|i| self.libraries.get(i)).map(|library| library.id.clone());
-                let browse = Browse { types: (*types).into(), parent, sort, unwatched_only: self.filter.selected == 1, recursive: true, ..Default::default() };
+                let browse = Browse {
+                    types: (*types).into(),
+                    parent: self.library_id(),
+                    sort,
+                    unwatched_only: self.unwatched,
+                    genre: self.genre.selected.checked_sub(1).and_then(|i| self.genres.get(i)).cloned(),
+                    name_from: Some(LETTERS[self.jump.selected.min(26)].to_string()).filter(|l| !l.is_empty()),
+                    recursive: true,
+                    ..Default::default()
+                };
                 (Query::Browse(browse), Shape::Poster)
             }
             Kind2::Music => {
@@ -428,13 +469,47 @@ impl GridPage {
         !self.pills.labels.is_empty() && !(matches!(self.kind, Kind2::Catalog { .. }) && self.libraries.len() < 2)
     }
 
+    fn library_id(&self) -> Option<String> {
+        self.library.selected.checked_sub(1).and_then(|i| self.libraries.get(i)).map(|library| library.id.clone())
+    }
+
     /// The header's controls, left to right.
-    fn header_len(&self) -> usize {
+    fn header_items(&self) -> Vec<HeaderItem> {
         match self.kind {
-            Kind2::Catalog { .. } => 2,
-            Kind2::Search => 1,
-            _ => 1,
+            Kind2::Catalog { .. } => {
+                let mut items = Vec::new();
+                if self.libraries.len() > 1 {
+                    items.push(HeaderItem::Library);
+                }
+                items.extend([HeaderItem::Sort, HeaderItem::Unwatched]);
+                if !self.genres.is_empty() {
+                    items.push(HeaderItem::Genre);
+                }
+                items.push(HeaderItem::Jump);
+                items
+            }
+            Kind2::Search => vec![HeaderItem::Field],
+            _ => vec![HeaderItem::Sort],
         }
+    }
+
+    fn header_len(&self) -> usize {
+        self.header_items().len()
+    }
+
+    fn dropdown(&mut self, item: HeaderItem) -> Option<&mut Dropdown> {
+        match item {
+            HeaderItem::Library => Some(&mut self.library),
+            HeaderItem::Sort => Some(&mut self.sort),
+            HeaderItem::Genre => Some(&mut self.genre),
+            HeaderItem::Jump => Some(&mut self.jump),
+            HeaderItem::Field | HeaderItem::Unwatched => None,
+        }
+    }
+
+    /// The dropdown that's open, if one is.
+    fn open_dropdown(&mut self) -> Option<&mut Dropdown> {
+        [&mut self.sort, &mut self.library, &mut self.genre, &mut self.jump].into_iter().find(|d| d.open.is_some())
     }
 
     fn title(&self) -> String {
@@ -483,10 +558,18 @@ impl Page for GridPage {
             Event::Libraries { key, cards } if *key == self.libraries_key => {
                 let Kind2::Catalog { collection, .. } = &self.kind else { return };
                 self.libraries = cards.iter().filter(|c| c.collection.as_deref() == Some(*collection)).cloned().collect();
-                let mut labels = vec![Text::Key("All")];
+                let mut labels = vec![Text::Key("All libraries")];
                 labels.extend(self.libraries.iter().map(|library| Text::Plain(library.title.clone())));
-                self.pills.labels = labels;
+                self.library.options = labels;
             }
+            Event::Genres { key, names } if *key == self.genres_key => {
+                self.genres = names.clone();
+                let mut labels = vec![Text::Key("All genres")];
+                labels.extend(names.iter().map(|g| Text::Plain(g.clone())));
+                self.genre.options = labels;
+                self.genre.selected = 0;
+            }
+            Event::Grid { key, page, .. } if *key == self.unwatched_key => self.unwatched_count = Some(page.total),
             other => self.grid.event(other),
         }
     }
@@ -508,9 +591,8 @@ impl Page for GridPage {
             }
             return;
         }
-        if self.sort.open.is_some() || self.filter.open.is_some() {
+        if let Some(open) = self.open_dropdown() {
             if spot.area == OPTION_AREA {
-                let open = if spot.row == 0 { &mut self.sort } else { &mut self.filter };
                 open.hover(spot.index);
             }
             return;
@@ -533,12 +615,12 @@ impl Page for GridPage {
     fn click(&mut self, spot: Spot, _at: (f32, f32), env: &mut Env) -> Option<Nav> {
         // a click away from an open keyboard or list closes it (as Back does)
         let keyboard = self.field.keyboard.is_some() && spot.area != KEY_AREA;
-        let list = (self.sort.open.is_some() || self.filter.open.is_some()) && spot.area != OPTION_AREA;
+        let list = self.open_dropdown().is_some() && spot.area != OPTION_AREA;
         (keyboard || list).then(|| self.key(Key::Back, env))
     }
 
     fn wheel(&mut self, down: bool, _env: &mut Env) -> Option<Nav> {
-        if self.zone != Zone::Grid || self.field.keyboard.is_some() || self.sort.open.is_some() || self.filter.open.is_some() {
+        if self.zone != Zone::Grid || self.field.keyboard.is_some() || self.open_dropdown().is_some() {
             return None;
         }
         self.grid.wheel(down).map(|_| Nav::Stay)
@@ -561,14 +643,7 @@ impl Page for GridPage {
             }
             return Nav::Stay;
         }
-        let open = if self.sort.open.is_some() {
-            Some(&mut self.sort)
-        } else if self.filter.open.is_some() {
-            Some(&mut self.filter)
-        } else {
-            None
-        };
-        if let Some(dropdown) = open {
+        if let Some(dropdown) = self.open_dropdown() {
             if let DropNav::Changed = dropdown.key(key) {
                 self.refresh();
             }
@@ -577,15 +652,19 @@ impl Page for GridPage {
         match self.zone {
             Zone::Header(i) => {
                 if key == Key::Ok {
-                    match (&self.kind, i) {
-                        (Kind2::Search, _) => {
+                    let item = self.header_items().get(i).copied().unwrap_or(HeaderItem::Sort);
+                    match item {
+                        HeaderItem::Field => {
                             self.field.key(Key::Ok);
                         }
-                        (_, 0) => {
-                            self.sort.key(Key::Ok);
+                        HeaderItem::Unwatched => {
+                            self.unwatched = !self.unwatched;
+                            self.refresh();
                         }
-                        _ => {
-                            self.filter.key(Key::Ok);
+                        other => {
+                            if let Some(dropdown) = self.dropdown(other) {
+                                dropdown.key(Key::Ok);
+                            }
                         }
                     }
                     return Nav::Stay;
@@ -642,6 +721,32 @@ impl Page for GridPage {
         if self.field.tick() {
             self.refresh();
         }
+        if let Kind2::Catalog { types, .. } = self.kind {
+            // the library's genres, and how much of it is unwatched, follow the library and filters
+            let parent = self.library_id();
+            if self.started && self.genres_for.as_ref() != Some(&parent) {
+                self.genres_for = Some(parent.clone());
+                self.genres_key = super::worker::next_key();
+                ui.worker.send(Command::Genres { key: self.genres_key, types: types.into(), parent: parent.clone() });
+            }
+            if let (Query::Browse(browse), _) = self.query() {
+                let counting = Browse { unwatched_only: true, name_from: None, ..browse };
+                let query = Query::Browse(counting.clone());
+                if self.started && self.counted.as_ref() != Some(&query) {
+                    self.counted = Some(query.clone());
+                    self.unwatched_key = super::worker::next_key();
+                    self.unwatched_count = None;
+                    ui.worker.send(Command::Grid { key: self.unwatched_key, query, start: 0, count: 1 });
+                }
+            }
+            // the focused title's backdrop, top right, fading into the page
+            if let Some(card) = self.grid.focused() {
+                let r = Rect::new(740.0, 0.0, 1180.0, 520.0);
+                ui.picture_blurred(card.backdrop.as_deref(), card.blur.as_deref(), r, 0.0, 1.0, 1280);
+                ui.gfx.gradient(r, BG, Color(BG.0, BG.1, BG.2, 0.45), false);
+                ui.gfx.gradient(Rect::new(0.0, 200.0, 1920.0, 320.0), Color(BG.0, BG.1, BG.2, 0.0), BG, true);
+            }
+        }
         // every grid sits under the top bar, a library opened from a row too
         let header_y = 136.0;
         let focus = |zone| focused && self.zone == zone;
@@ -654,22 +759,63 @@ impl Page for GridPage {
             }
         } else {
             let title = self.title();
-            let w = ui.gfx.text(Font::Bold, 52.0, PAD, header_y - 2.0, &title, TEXT, Some(900.0));
+            let w = ui.gfx.text(Font::Bold, 52.0, PAD, header_y - 2.0, &title, TEXT, Some(560.0));
+            // "Anime · 214 titles · 31 unwatched"
+            let mut summary = Vec::new();
+            if let Some(library) = self.library.selected.checked_sub(1).and_then(|i| self.libraries.get(i)) {
+                summary.push(library.title.clone());
+            }
             if self.grid.arrived {
-                let count = tr!("{} titles", self.grid.len());
-                ui.gfx.text(Font::Regular, 26.0, PAD + w + 22.0, header_y + 22.0, &count, MUTED, None);
+                summary.push(tr!("{} titles", self.grid.len()));
             }
-            // the dropdowns on the right
-            let mut x = 1920.0 - PAD;
-            if matches!(self.kind, Kind2::Catalog { .. }) {
-                x -= self.filter.width;
-                self.filter.draw(ui, x, header_y, focus(Zone::Header(1)), 1);
-                lists.push((&self.filter, x, 1));
-                x -= 16.0;
+            if let Some(count) = self.unwatched_count.filter(|_| matches!(self.kind, Kind2::Catalog { .. })) {
+                summary.push(tr!("{} unwatched", count));
             }
-            x -= self.sort.width;
-            self.sort.draw(ui, x, header_y, focus(Zone::Header(0)), 0);
-            lists.push((&self.sort, x, 0));
+            ui.gfx.text(Font::Regular, 24.0, PAD + w + 22.0, header_y + 22.0, &summary.join(" · "), MUTED, Some(1920.0 - PAD - (PAD + w + 22.0) - 1150.0));
+            // the controls on the right, laid out from the right edge
+            let items = self.header_items();
+            let width = |page: &GridPage, item: HeaderItem| match item {
+                HeaderItem::Library => page.library.width,
+                HeaderItem::Sort => page.sort.width,
+                HeaderItem::Genre => page.genre.width,
+                HeaderItem::Jump => page.jump.width,
+                HeaderItem::Unwatched => 200.0,
+                HeaderItem::Field => 0.0,
+            };
+            let total: f32 = items.iter().map(|i| width(self, *i)).sum::<f32>() + 12.0 * (items.len().saturating_sub(1)) as f32;
+            let mut x = 1920.0 - PAD - total;
+            for (index, item) in items.iter().enumerate() {
+                let w = width(self, *item);
+                let focus = focus(Zone::Header(index));
+                match item {
+                    HeaderItem::Unwatched => {
+                        let r = Rect::new(x, header_y, w, 56.0);
+                        ui.hit(r, Spot::new(DROPDOWN_AREA, index, 0));
+                        let (fill, ink) = if focus { (TEXT, BG) } else if self.unwatched { (Color(0.0, 0.0, 0.0, 0.0), ACCENT) } else { (Color::rgb(0x2c2c31), TEXT) };
+                        if self.unwatched && !focus {
+                            ui.gfx.rect(r, 28.0, ACCENT);
+                            ui.gfx.rect(r.inset(2.0), 26.0, BG);
+                        } else {
+                            ui.gfx.rect(r, 28.0, fill);
+                        }
+                        let label = t("Unwatched");
+                        let lw = ui.gfx.measure(Font::SemiBold, 26.0, label);
+                        ui.gfx.text(Font::SemiBold, 26.0, r.x + (w - lw) / 2.0, r.y + 14.0, label, ink, None);
+                    }
+                    HeaderItem::Field => {}
+                    other => {
+                        let dropdown = match other {
+                            HeaderItem::Library => &self.library,
+                            HeaderItem::Genre => &self.genre,
+                            HeaderItem::Jump => &self.jump,
+                            _ => &self.sort,
+                        };
+                        dropdown.draw(ui, x, header_y, focus, index);
+                        lists.push((dropdown, x, index));
+                    }
+                }
+                x += w + 12.0;
+            }
         }
         if self.has_pills() {
             self.pills.draw(ui, PAD, header_y + 90.0, 1824.0, focus(Zone::Pills));
