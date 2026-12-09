@@ -268,7 +268,22 @@ struct MediaStream {
 /// The server's progressive stream of the file with its video and audio copied as they are (into Matroska, which
 /// takes any codec), from `start_ticks`. Jellyfin copies a track when the codec asked for is the track's own.
 fn remux_url(item_id: &str, source: &Source, session: &str, device_id: &str, audio_index: Option<i32>, start_ticks: i64) -> String {
-    let video = source.media_streams.iter().find(|s| s.kind == "Video").and_then(|s| s.codec.clone()).unwrap_or_else(|| "copy".into());
+    server_stream_url(item_id, source, session, device_id, audio_index, start_ticks, None)
+}
+
+/// The server converting the video to H.264 at up to `bitrate`, in the same progressive MP4 as a copy. Not the
+/// server's HLS: the TV's own HLS player fails on Jellyfin's playlists (a 404, error 40400, on every try).
+fn convert_url(item_id: &str, source: &Source, session: &str, device_id: &str, audio_index: Option<i32>, start_ticks: i64, bitrate: u64) -> String {
+    server_stream_url(item_id, source, session, device_id, audio_index, start_ticks, Some(bitrate))
+}
+
+/// A progressive MP4 stream from the server from `start_ticks`: the video copied, or converted to H.264 at up to
+/// `convert` bits a second.
+fn server_stream_url(item_id: &str, source: &Source, session: &str, device_id: &str, audio_index: Option<i32>, start_ticks: i64, convert: Option<u64>) -> String {
+    let video = match convert {
+        Some(_) => "h264".to_string(),
+        None => source.media_streams.iter().find(|s| s.kind == "Video").and_then(|s| s.codec.clone()).unwrap_or_else(|| "copy".into()),
+    };
     let audio_stream = audio_index
         .or(source.default_audio_stream_index)
         .and_then(|i| source.media_streams.iter().find(|s| s.kind == "Audio" && s.index == i))
@@ -281,9 +296,14 @@ fn remux_url(item_id: &str, source: &Source, session: &str, device_id: &str, aud
         _ => ("aac".to_string(), false),
     };
     let mut url = format!(
-        "/Videos/{item_id}/stream.mp4?static=false&mediaSourceId={}&playSessionId={session}&deviceId={device_id}&VideoCodec={video}&AudioCodec={audio}&AllowVideoStreamCopy=true&AllowAudioStreamCopy={copy_audio}&BreakOnNonKeyFrames=false",
-        source.id
+        "/Videos/{item_id}/stream.mp4?static=false&mediaSourceId={}&playSessionId={session}&deviceId={device_id}&VideoCodec={video}&AudioCodec={audio}&AllowVideoStreamCopy={}&AllowAudioStreamCopy={copy_audio}&BreakOnNonKeyFrames=false",
+        source.id,
+        convert.is_none()
     );
+    if let Some(bitrate) = convert {
+        // the sound's share off the top
+        url.push_str(&format!("&VideoBitrate={}&AudioBitrate=192000", bitrate.saturating_sub(192_000).max(1_000_000)));
+    }
     if let Some(stream) = audio_stream {
         url.push_str(&format!("&AudioStreamIndex={}", stream.index));
     }
@@ -307,6 +327,9 @@ pub fn redact(url: &str) -> String {
 }
 
 const TICKS: f64 = 10_000_000.0;
+
+/// The server's conversion with no quality cap: enough for 1080p H.264 to look like its source.
+const CONVERT_BITRATE: u64 = 20_000_000;
 
 /// The device profile the server decides against.
 pub fn device_profile(profile: Profile) -> Value {
@@ -372,17 +395,19 @@ impl Client {
                     let status = response.status();
                     let kind = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("?").to_string();
                     let body = response.bytes().await.unwrap_or_default();
-                    let text = String::from_utf8_lossy(&body[..body.len().min(600)]).to_string();
+                    // all of it, to find the next URL (a playlist's lines run long); the start of it for the log
+                    let text = String::from_utf8_lossy(&body).to_string();
+                    let shown: String = text.chars().take(600).collect();
                     out.push(format!("{step}: {status} {kind}, {} bytes", body.len()));
                     if !status.is_success() || step == "segment" {
                         if !status.is_success() {
-                            out.push(format!("{step} said: {}", text.replace('\n', " | ")));
+                            out.push(format!("{step} said: {}", shown.replace('\n', " | ")));
                         }
                         break;
                     }
                     // the next URL: the first line that isn't a tag, relative to this one
                     let Some(next) = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')) else {
-                        out.push(format!("{step} has no entries: {}", text.replace('\n', " | ")));
+                        out.push(format!("{step} has no entries: {}", shown.replace('\n', " | ")));
                         break;
                     };
                     at = if next.starts_with("http") {
@@ -502,6 +527,10 @@ impl Client {
                 url.push_str(&format!("&audioStreamIndex={index}"));
             }
             (url, if source.supports_direct_play { PlayMethod::DirectPlay } else { PlayMethod::DirectStream })
+        } else if video {
+            // converted by the server: a progressive H.264 MP4, capped at the quality asked (else generously)
+            let bitrate = max_bitrate.unwrap_or(CONVERT_BITRATE);
+            (convert_url(item_id, &source, &session, &self.device.id, audio_index, start_ticks, bitrate), PlayMethod::Transcode)
         } else {
             let mut url = source.transcoding_url.clone().context("the server can't stream this")?;
             if start_ticks > 0 && !url.to_ascii_lowercase().contains("starttimeticks=") {
@@ -811,6 +840,11 @@ mod tests {
         let english = remux_url("item", &source, "ps", "dev", Some(2), 0);
         assert!(english.contains("AudioCodec=aac") && english.contains("AllowAudioStreamCopy=true"), "AAC goes as it is");
         assert!(english.contains("AudioStreamIndex=2") && !english.contains("StartTimeTicks"));
+        let converted = convert_url("item", &source, "ps", "dev", None, 4_550_000_000, 8_000_000);
+        assert!(converted.starts_with("/Videos/item/stream.mp4?static=false"), "progressive, not the server's HLS: {converted}");
+        for part in ["VideoCodec=h264", "AllowVideoStreamCopy=false", "VideoBitrate=7808000", "AudioCodec=aac", "StartTimeTicks=4550000000"] {
+            assert!(converted.contains(part), "{part} in {converted}");
+        }
     }
 }
 
