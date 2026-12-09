@@ -220,6 +220,12 @@ fn wont_seek(item_id: &str) -> bool {
     WONT_SEEK.lock().is_ok_and(|ids| ids.iter().any(|id| id == item_id))
 }
 
+/// Seeks and resumes in this file go to the server: the TV refused one already this session, or the video is AV1 or
+/// VP9 (every AV1 file the TV was asked to resume or seek in refused, and those can't be copied: they're converted).
+fn seeks_on_server(stream: &Stream) -> bool {
+    !stream.copyable || wont_seek(&stream.item_id)
+}
+
 fn remember_wont_seek(item_id: &str) {
     if let Ok(mut ids) = WONT_SEEK.lock()
         && !ids.iter().any(|id| id == item_id)
@@ -438,13 +444,23 @@ impl PlayerPage {
         self.ask(worker, Some(at.as_secs_f64()));
     }
 
+    /// The server streams it from here on: a copy where the video can be copied, else converted.
+    fn to_server(&mut self, copyable: bool) {
+        if copyable {
+            self.remux = true;
+        } else {
+            self.remux = false;
+            self.server_side = true;
+        }
+    }
+
     /// Goes to `to`: a seek, or for a stream the server makes as it goes, that stream started again there.
     fn seek_to(&mut self, to: Duration, worker: &super::worker::Worker) {
         let to = Duration::from_secs_f64(to.as_secs_f64().clamp(0.0, (self.duration() - 1.0).max(0.0)));
-        // a file the TV has refused a seek in already: the server copies it from there straight away
-        if !self.transcoded() && self.stream.as_ref().is_some_and(|s| wont_seek(&s.item_id)) {
-            eprintln!("player: seek to {:.1} s: the TV won't seek in this file, so the server copies it from there", to.as_secs_f64());
-            self.remux = true;
+        // a file the TV won't seek in (refused already, or AV1/VP9): the server streams it from there straight away
+        if !self.transcoded() && self.stream.as_ref().is_some_and(seeks_on_server) {
+            eprintln!("player: seek to {:.1} s: the TV won't seek in this file, so the server streams it from there", to.as_secs_f64());
+            self.to_server(self.stream.as_ref().is_some_and(|s| s.copyable));
             self.restart(to, worker);
             return;
         }
@@ -838,14 +854,9 @@ impl Page for PlayerPage {
                     let resume = self.start_at.map(|d| d.as_secs_f64()).unwrap_or(
                         if stream.resume_secs > 0.0 && stream.resume_secs < stream.duration_secs * 0.95 { stream.resume_secs } else { 0.0 },
                     );
-                    if stream.method != PlayMethod::Transcode && !self.remux && !self.server_side && resume > 1.0 && wont_seek(&stream.item_id) {
-                        if stream.copyable {
-                            eprintln!("player: the TV won't resume this file: the server copies it from {resume:.1} s");
-                            self.remux = true;
-                        } else {
-                            eprintln!("player: the TV won't resume this file: the server converts it from {resume:.1} s");
-                            self.server_side = true;
-                        }
+                    if stream.method != PlayMethod::Transcode && !self.remux && !self.server_side && resume > 1.0 && seeks_on_server(stream) {
+                        eprintln!("player: the TV won't resume this file: the server streams it from {resume:.1} s");
+                        self.to_server(stream.copyable);
                         self.ask(env.worker, Some(resume));
                         return;
                     }
@@ -1508,6 +1519,17 @@ mod tests {
         av1.copyable = false;
         page.stream = Some(av1);
         assert_eq!(page.fallback_from(Duration::from_secs(5)), Some((Duration::from_secs(5), Fallback::Convert)), "copies of it played sound over black");
+    }
+
+    #[test]
+    fn a_seek_in_av1_goes_to_the_server_converting_it_never_a_copy() {
+        let (worker, _commands, _events) = Worker::detached();
+        let mut page = PlayerPage::new(vec![Card { id: "e1".into(), kind: Kind::Episode, ..Default::default() }], 0);
+        let mut av1 = stream(PlayMethod::DirectPlay);
+        av1.copyable = false;
+        page.stream = Some(av1);
+        page.seek_to(Duration::from_secs(300), &worker);
+        assert!(page.server_side && !page.remux, "TS carries no AV1: a copy of it can't play");
     }
 
     #[test]
