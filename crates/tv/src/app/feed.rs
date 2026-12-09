@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use kipper_jf::model::{BACKDROP_WIDTH, Card, LOGO_WIDTH};
 
-use crate::gfx::{Color, Font, Rect};
+use crate::gfx::{Color, Font, Icon, Rect};
 use crate::platform::Key;
 
 use super::i18n::{Text, t};
@@ -75,6 +75,12 @@ const HOME_CARD_H: f32 = 169.0;
 const HOME_STEP: f32 = 328.0;
 /// Where the row's cards start under its title.
 const CARDS_BELOW_TITLE: f32 = 46.0;
+/// The rows stop here, short of the lane on the right where the track shows where on the page they are; the cards
+/// fade out from FADE_FROM as they near it (so nothing slides under the track).
+const ROWS_RIGHT: f32 = 1800.0;
+const FADE_FROM: f32 = 1450.0;
+const TRACK_W: f32 = 6.0;
+const TRACK_X: f32 = 1920.0 - PAD - TRACK_W;
 
 impl Feed {
     pub fn new(mut rows: Vec<FeedRow>, hero_top: f32) -> Feed {
@@ -270,7 +276,7 @@ impl Feed {
 
         // the shelf: two rows in view, the focused one on top
         self.row_pos = approach(self.row_pos, self.row as f32, ui.dt, 14.0);
-        ui.gfx.clip(Some(Rect::new(0.0, SHELF_TOP, 1920.0, ROW_H * ROWS_SHOWN)));
+        ui.gfx.clip(Some(Rect::new(0.0, SHELF_TOP, ROWS_RIGHT, ROW_H * ROWS_SHOWN)));
         for (index, row) in self.rows.iter_mut().enumerate() {
             let y = SHELF_TOP + (index as f32 - self.row_pos) * ROW_H;
             if y <= SHELF_TOP - ROW_H || y >= SHELF_TOP + ROW_H * ROWS_SHOWN {
@@ -300,7 +306,7 @@ impl Feed {
                         if index == self.row || index == self.row + 1 {
                             ui.hit(Rect::new(x, cards_y, HOME_CARD_W, HOME_CARD_H + 84.0), Spot::new(0, index, slot));
                         }
-                        ui.card(card, Rect::new(x, cards_y, HOME_CARD_W, HOME_CARD_H), is_focus, 1.0);
+                        ui.card(card, Rect::new(x, cards_y, HOME_CARD_W, HOME_CARD_H), is_focus, fade_toward_lane(x));
                     }
                     // pictures a card ahead load before they slide in
                     for card in cards.iter().skip(first + 6).take(2) {
@@ -319,8 +325,9 @@ impl Feed {
         {
             let (left, right) = row_arrow_spots(cards.len(), row.scroll, HOME_STEP, 5, 4);
             let spot = |index: usize| Spot::new(0, self.row, index);
-            ui.row_arrows(SHELF_TOP + CARDS_BELOW_TITLE + HOME_CARD_H / 2.0, left.map(spot), right.map(spot));
+            ui.row_arrows_to(SHELF_TOP + CARDS_BELOW_TITLE + HOME_CARD_H / 2.0, left.map(spot), right.map(spot), ROWS_RIGHT - 8.0);
         }
+        self.draw_track(ui);
         // the cards of the rows above and below, before Up or Down slides them in
         for row in [self.row.checked_sub(1), Some(self.row + 1), Some(self.row + 2)].into_iter().flatten().filter_map(|i| self.rows.get(i)) {
             let first = (row.scroll / HOME_STEP) as usize;
@@ -329,6 +336,28 @@ impl Feed {
                     ui.images.prefetch(ui.worker, url, CARD_PICTURE);
                 }
             }
+        }
+    }
+
+    /// Where on the page the rows in view are: a thin track in the lane right of them, as tall as the two rows'
+    /// pictures, lit for the rows on screen (sliding with them), with a small chevron where there's more.
+    fn draw_track(&self, ui: &mut Ui) {
+        let rows = self.rows.len();
+        if rows as f32 <= ROWS_SHOWN {
+            return;
+        }
+        let (top, bottom) = track_span();
+        let track = Rect::new(TRACK_X, top, TRACK_W, bottom - top);
+        ui.gfx.rect(track, TRACK_W / 2.0, Color(0.96, 0.96, 0.97, 0.18));
+        let (y, h) = track_thumb(self.row_pos, rows, track.h);
+        ui.gfx.rect(Rect::new(TRACK_X, top + y, TRACK_W, h), TRACK_W / 2.0, TEXT);
+        let ink = Color(0.96, 0.96, 0.97, 0.8);
+        let mid = TRACK_X + TRACK_W / 2.0;
+        if self.row > 0 {
+            ui.gfx.icon_centered(Icon::ChevronUp, mid, top - 22.0, 20.0, ink);
+        }
+        if self.row + (ROWS_SHOWN as usize) < rows {
+            ui.gfx.icon_centered(Icon::ChevronDown, mid, bottom + 22.0, 20.0, ink);
         }
     }
 
@@ -383,6 +412,26 @@ impl Feed {
         }
         ui.worker.send(Command::Download(downloads));
     }
+}
+
+/// The track's span: from the top of the upper row's pictures to the bottom of the lower row's.
+fn track_span() -> (f32, f32) {
+    (SHELF_TOP + CARDS_BELOW_TITLE, SHELF_TOP + ROW_H + CARDS_BELOW_TITLE + HOME_CARD_H)
+}
+
+/// The lit part of a track `track_h` long, for `rows` rows with the top one in view at `row_pos` (fractional while
+/// it slides): its offset and length, kept inside the track (the last row alone in view lights the end).
+fn track_thumb(row_pos: f32, rows: usize, track_h: f32) -> (f32, f32) {
+    let rows = rows.max(1) as f32;
+    let h = track_h * (ROWS_SHOWN / rows).min(1.0);
+    let y = (track_h * row_pos / rows).clamp(0.0, track_h - h);
+    (y, h)
+}
+
+/// A card's opacity by where its middle is: whole until FADE_FROM, gone by ROWS_RIGHT (so a card is invisible by the
+/// time the lane's edge would cut it).
+fn fade_toward_lane(x: f32) -> f32 {
+    ((ROWS_RIGHT - (x + HOME_CARD_W / 2.0)) / (ROWS_RIGHT - FADE_FROM)).clamp(0.0, 1.0)
 }
 
 /// The hero follows the focus once it rests this long, so moving along a row doesn't redraw it on every press.
@@ -451,6 +500,23 @@ mod tests {
         assert_eq!((feed.row, feed.rows[1].focus), (1, 3), "the second row in view answers the pointer");
         feed.hover(Spot::new(0, 0, 2));
         assert_eq!(feed.row, 1, "the row scrolled out above doesn't");
+    }
+
+    #[test]
+    fn the_track_lights_the_rows_in_view_and_stays_inside() {
+        // ten rows, the first two in view: the top fifth
+        assert_eq!(track_thumb(0.0, 10, 500.0), (0.0, 100.0));
+        // rows 7 and 8 (0-based 6): from 60% down
+        assert_eq!(track_thumb(6.0, 10, 500.0), (300.0, 100.0));
+        // the last row alone in view: the end lit, not past it
+        assert_eq!(track_thumb(9.0, 10, 500.0), (400.0, 100.0));
+    }
+
+    #[test]
+    fn cards_fade_as_they_near_the_lane() {
+        assert!(fade_toward_lane(1300.0) >= 1.0, "the fifth card across, whole");
+        assert!((fade_toward_lane(1475.0) - 0.5).abs() < 1e-3, "half gone with its middle halfway through the fade");
+        assert_eq!(fade_toward_lane(1650.0), 0.0, "gone before the edge cuts it");
     }
 }
 

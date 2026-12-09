@@ -64,11 +64,16 @@ impl Ui<'_> {
     /// of view: a click focuses `left` (or `right`) and lets the row slide to it. `y` is the middle of the row's
     /// pictures.
     pub fn row_arrows(&mut self, y: f32, left: Option<Spot>, right: Option<Spot>) {
+        self.row_arrows_to(y, left, right, 1920.0 - 12.0);
+    }
+
+    /// The same, the right arrow ending at `right_edge` (a row that stops short of the screen's edge).
+    pub fn row_arrows_to(&mut self, y: f32, left: Option<Spot>, right: Option<Spot>, right_edge: f32) {
         if !self.pointing() {
             return;
         }
         const D: f32 = 72.0;
-        for (spot, x, icon) in [(left, 12.0, Icon::Back), (right, 1920.0 - 12.0 - D, Icon::ChevronRight)] {
+        for (spot, x, icon) in [(left, 12.0, Icon::Back), (right, right_edge - D, Icon::ChevronRight)] {
             let Some(spot) = spot else { continue };
             let r = Rect::new(x, y - D / 2.0, D, D);
             let lit = self.over(r);
