@@ -6,7 +6,6 @@ pub mod api;
 pub mod client;
 pub mod demo;
 pub mod dto;
-pub mod keyframes;
 pub mod model;
 pub mod playback;
 pub mod subtitles;

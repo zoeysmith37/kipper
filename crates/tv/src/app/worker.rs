@@ -722,6 +722,7 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
                 // for trying the players out: a local file stands in for every demo item
                 Backend::Demo => match std::env::var("KIPPER_DEMO_AUDIO") {
                     Ok(path) => Ok(Box::new(kipper_jf::playback::Stream {
+            copyable: true,
                         trickplay: None,
                         default_subtitle: None,
                         fonts: Vec::new(),

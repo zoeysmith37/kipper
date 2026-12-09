@@ -1005,6 +1005,7 @@ mod tests {
 
     fn stream_for(id: &str, video: bool) -> Box<kipper_jf::playback::Stream> {
         Box::new(kipper_jf::playback::Stream {
+            copyable: true,
             trickplay: None,
             default_subtitle: None,
             fonts: Vec::new(),

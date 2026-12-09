@@ -462,8 +462,11 @@ impl PlayerPage {
     /// person wanted to be.
     fn fallback_from(&self, position: Duration) -> Option<(Duration, Fallback)> {
         let stream = self.stream.as_ref()?;
-        // the TV playing the file itself → the server copies it; the copy failing → the server converts it
-        let next = if !self.remux && !self.server_side && stream.method != PlayMethod::Transcode {
+        // the TV playing the file itself → the server copies it; the copy failing → the server converts it. A file
+        // whose video can't be copied cleanly (AV1) goes straight to the server converting it
+        let next = if !self.remux && !self.server_side && stream.method != PlayMethod::Transcode && !stream.copyable {
+            Fallback::Convert
+        } else if !self.remux && !self.server_side && stream.method != PlayMethod::Transcode {
             Fallback::Remux
         } else if self.remux && !self.server_side {
             Fallback::Convert
@@ -846,8 +849,13 @@ impl Page for PlayerPage {
                         if stream.resume_secs > 0.0 && stream.resume_secs < stream.duration_secs * 0.95 { stream.resume_secs } else { 0.0 },
                     );
                     if stream.method != PlayMethod::Transcode && !self.remux && !self.server_side && resume > 1.0 && wont_seek(&stream.item_id) {
-                        eprintln!("player: the TV won't resume this file: the server copies it from {resume:.1} s");
-                        self.remux = true;
+                        if stream.copyable {
+                            eprintln!("player: the TV won't resume this file: the server copies it from {resume:.1} s");
+                            self.remux = true;
+                        } else {
+                            eprintln!("player: the TV won't resume this file: the server converts it from {resume:.1} s");
+                            self.server_side = true;
+                        }
                         self.ask(env.worker, Some(resume));
                         return;
                     }
@@ -1047,8 +1055,10 @@ impl Page for PlayerPage {
                     Some((at, next)) => {
                         // the TV gave up on it (a refused seek or resume, or a part it can't decode): the server
                         // streams it from there instead, copying first, converting only if that fails too
+                        // the TV playing the file itself refused: it's remembered, so its next resume goes to the server at once
                         if let Some(stream) = &self.stream
-                            && next == Fallback::Remux
+                            && !self.remux
+                            && !self.server_side
                         {
                             remember_wont_seek(&stream.item_id);
                         }
@@ -1378,6 +1388,7 @@ mod tests {
 
     fn stream(method: PlayMethod) -> Stream {
         Stream {
+            copyable: true,
             trickplay: None,
             default_subtitle: None,
             fonts: Vec::new(),
@@ -1509,6 +1520,36 @@ mod tests {
         // a transcode from the start (a quality cap) isn't second-guessed
         page.server_side = false;
         assert_eq!(page.fallback_from(Duration::from_secs(42)), None);
+    }
+
+    #[test]
+    fn av1_the_tv_gives_up_on_is_converted_by_the_server_not_copied() {
+        let mut page = PlayerPage::new(vec![Card { id: "e1".into(), kind: Kind::Episode, ..Default::default() }], 0);
+        let mut av1 = stream(PlayMethod::DirectPlay);
+        av1.copyable = false;
+        page.stream = Some(av1);
+        assert_eq!(page.fallback_from(Duration::from_secs(5)), Some((Duration::from_secs(5), Fallback::Convert)), "copies of it played sound over black");
+    }
+
+    #[test]
+    fn av1_the_tv_wont_resume_is_converted_from_where_it_was_left() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let mut state = crate::app::testing::state();
+        let mut env = Env { worker: &worker, state: &mut state };
+        remember_wont_seek("stubborn-av1");
+        let mut page = PlayerPage::new(vec![Card { id: "stubborn-av1".into(), kind: Kind::Episode, ..Default::default() }], 0);
+        page.shown(&mut env);
+        let key = page.key;
+        let mut direct = stream(PlayMethod::DirectPlay);
+        direct.item_id = "stubborn-av1".into();
+        direct.copyable = false;
+        direct.resume_secs = 455.0;
+        direct.duration_secs = 1600.0;
+        crate::app::testing::sent(&mut commands);
+        page.event(&Event::Stream { key, stream: Ok(Box::new(direct)) }, &mut env);
+        assert!(page.server_side && !page.remux);
+        let asked = crate::app::testing::sent(&mut commands);
+        assert!(asked.iter().any(|c| matches!(c, Command::Stream { options, .. } if options.server_side && !options.remux && options.start == Some(455.0))), "{asked:?}");
     }
 
     #[test]

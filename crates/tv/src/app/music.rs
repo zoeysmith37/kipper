@@ -626,6 +626,7 @@ mod tests {
 
     fn stream(id: &str) -> Stream {
         Stream {
+            copyable: true,
             trickplay: None,
             default_subtitle: None,
             fonts: Vec::new(),

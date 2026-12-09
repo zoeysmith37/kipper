@@ -198,6 +198,9 @@ pub struct Stream {
     pub subtitles: Vec<SubtitleTrack>,
     pub audio: Vec<AudioTrack>,
     pub video: bool,
+    /// the server can copy its video into a fresh stream that the TV starts cleanly (AV1's can't be counted on:
+    /// copies of it played sound over black), so it's copied before it's converted
+    pub copyable: bool,
     /// the subtitle track the user's preferences pick (index into `subtitles`), when the server said:
     /// `Some(None)` means none
     pub default_subtitle: Option<Option<usize>>,
@@ -325,7 +328,7 @@ pub fn device_profile(profile: Profile) -> Value {
                 {"Type": "Audio", "Container": "mp3,flac,m4a,aac,ogg,opus,wav,webma", "AudioCodec": "mp3,flac,aac,alac,vorbis,opus,pcm_s16le,pcm_s24le"}
             ],
             "TranscodingProfiles": [
-                {"Type": "Video", "Container": "ts", "Protocol": "hls", "VideoCodec": "hevc,h264", "AudioCodec": "aac,ac3,eac3",
+                {"Type": "Video", "Container": "ts", "Protocol": "hls", "VideoCodec": "h264,hevc", "AudioCodec": "aac,ac3,eac3",
                  "Context": "Streaming", "MaxAudioChannels": "6", "BreakOnNonKeyFrames": true, "MinSegments": 1},
                 {"Type": "Audio", "Container": "mp3", "Protocol": "http", "AudioCodec": "mp3", "Context": "Streaming"}
             ],
@@ -429,7 +432,7 @@ impl Client {
             body["MaxStreamingBitrate"] = bitrate.into();
             body["DeviceProfile"]["MaxStreamingBitrate"] = bitrate.into();
         }
-        let mut start_ticks = start.map_or(0, |s| (s.max(0.0) * TICKS) as i64);
+        let start_ticks = start.map_or(0, |s| (s.max(0.0) * TICKS) as i64);
         if start_ticks > 0 {
             body["StartTimeTicks"] = start_ticks.into();
         }
@@ -483,16 +486,6 @@ impl Client {
         }
         let session = info.play_session_id.unwrap_or_default();
         let video = source.media_streams.iter().any(|s| s.kind == "Video");
-        // an AV1 MKV's copy starts at a true key frame: from a marked point that isn't one, the TV plays sound over black
-        let av1 = source.media_streams.iter().any(|s| s.kind == "Video" && s.codec.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("av1")));
-        let mkv = source.container.as_deref().is_some_and(|c| c.split(',').any(|c| c == "mkv" || c == "matroska"));
-        if remux && av1 && mkv && start_ticks > 0
-            && let Some(key) = self.av1_key_before(item_id, &source.id, start_ticks as f64 / TICKS).await
-        {
-            // a hair past it: the server's copy starts at the marked point at or before the time asked, and rounding
-            // mustn't land it on the one before
-            start_ticks = ((key + 0.05) * TICKS) as i64;
-        }
         let (url, method) = if remux && video {
             (remux_url(&item_id, &source, &session, &self.device.id, audio_index, start_ticks), PlayMethod::Transcode)
         } else if direct && (source.supports_direct_play || source.supports_direct_stream) {
@@ -596,6 +589,7 @@ impl Client {
             subtitles,
             audio,
             video,
+            copyable: !source.media_streams.iter().any(|s| s.kind == "Video" && s.codec.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("av1"))),
         })
     }
 
