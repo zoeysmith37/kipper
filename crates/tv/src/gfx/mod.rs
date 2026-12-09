@@ -140,6 +140,8 @@ impl Uploads {
                 if finished.send((job.key, texture, job.pixels.len())).is_err() {
                     break;
                 }
+                // the picture is ready: the loop may be resting
+                crate::platform::wake();
             }
         })?;
         ready.recv().map_err(|_| anyhow!("the upload thread ended"))??;

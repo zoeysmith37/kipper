@@ -202,6 +202,17 @@ struct Saved {
     demo: bool,
 }
 
+/// The worker's side of the news channel: each send also wakes the UI's loop, which may be resting.
+struct EventSender(Sender<Event>);
+
+impl EventSender {
+    fn send(&self, event: Event) -> Result<(), std::sync::mpsc::SendError<Event>> {
+        let sent = self.0.send(event);
+        crate::platform::wake();
+        sent
+    }
+}
+
 struct Shared {
     dir: PathBuf,
     device: Device,
@@ -210,7 +221,7 @@ struct Shared {
     /// the server being signed in to
     server: Mutex<Option<Client>>,
     http: reqwest::Client,
-    events: Sender<Event>,
+    events: EventSender,
     /// pictures on screen decoded at once (decoding is CPU work on a 4-core TV; the UI keeps a core)
     decoding: Semaphore,
     /// pictures asked ahead of time get one core of their own, so they never hold up what's on screen
@@ -251,7 +262,7 @@ impl Worker {
                             .timeout(Duration::from_secs(30))
                             .build()
                             .expect("http client"),
-                        events,
+                        events: EventSender(events),
                         decoding: Semaphore::new(3),
                         background: Semaphore::new(1),
                         downloads: AtomicU64::new(0),

@@ -77,6 +77,23 @@ const FRAME: Duration = Duration::from_micros(16_667);
 /// How long a screen at rest waits for the remote (or the worker's news, or a timer) before looking again.
 const AT_REST: Duration = Duration::from_millis(250);
 
+/// The doorbell: an eventfd that background threads ring ([`wake`]) and the loop waits on beside the compositor.
+static DOORBELL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+unsafe extern "C" {
+    fn eventfd(initial: std::ffi::c_uint, flags: std::ffi::c_int) -> std::ffi::c_int;
+    fn write(fd: std::ffi::c_int, buf: *const c_void, count: usize) -> isize;
+    fn read(fd: std::ffi::c_int, buf: *mut c_void, count: usize) -> isize;
+}
+
+pub fn wake() {
+    let fd = DOORBELL.load(std::sync::atomic::Ordering::Relaxed);
+    if fd >= 0 {
+        let one = 1u64;
+        unsafe { write(fd, &one as *const u64 as *const c_void, 8) };
+    }
+}
+
 #[derive(Default)]
 struct State {
     input: Vec<Input>,
@@ -188,7 +205,12 @@ pub fn run(mut app: impl App + 'static) -> Result<()> {
     // frame pacing over the last 600 frames: the average and the slowest
     let mut window_start = std::time::Instant::now();
     let mut last_frame = window_start;
+    // the slowest frame of an animation (two drawn frames in a row): a screen at rest between frames isn't slow
     let mut worst = Duration::ZERO;
+    let mut drew_last = false;
+    // EFD_NONBLOCK | EFD_CLOEXEC
+    let doorbell = unsafe { eventfd(0, 0o4000 | 0o2000000) };
+    DOORBELL.store(doorbell, std::sync::atomic::Ordering::Relaxed);
     // where the time goes: drawing (CPU, and the GL calls that wait on the GPU), the swap (the GPU finishing, the
     // compositor, the vblank), and how much was drawn
     let (mut drawing, mut swapping, mut fill, mut draws) = (Duration::ZERO, Duration::ZERO, 0.0f32, 0u32);
@@ -206,7 +228,7 @@ pub fn run(mut app: impl App + 'static) -> Result<()> {
             1..=30 => FRAME,
             _ => AT_REST,
         };
-        pump(&connection, &mut queue, &mut state, wait)?;
+        pump(&connection, &mut queue, &mut state, wait, doorbell)?;
         match (&video, super::video_window_wanted(), &foreign) {
             (None, true, Some(foreign)) => {
                 let exported = foreign.export_element(&surface, foreign::wl_webos_foreign::WebosExportedType::VideoObject as u32, &qh, ());
@@ -269,7 +291,10 @@ pub fn run(mut app: impl App + 'static) -> Result<()> {
         }
         frames += 1;
         let now = std::time::Instant::now();
-        worst = worst.max(now - last_frame);
+        if renderer.presented && drew_last {
+            worst = worst.max(now - last_frame);
+        }
+        drew_last = renderer.presented;
         last_frame = now;
         if frames < 3 {
             eprintln!("kipper: {frames} frames");
@@ -341,13 +366,18 @@ fn background_uploads(
     })
 }
 
-/// Handles whatever the compositor sent, waiting up to `wait` for something to come.
-fn pump(connection: &Connection, queue: &mut wayland_client::EventQueue<State>, state: &mut State, wait: Duration) -> Result<()> {
+/// Handles whatever the compositor sent, waiting up to `wait` for something to come (or the doorbell).
+fn pump(connection: &Connection, queue: &mut wayland_client::EventQueue<State>, state: &mut State, wait: Duration, doorbell: i32) -> Result<()> {
     queue.dispatch_pending(state)?;
     connection.flush()?;
     if let Some(guard) = queue.prepare_read() {
         let fd = guard.connection_fd().as_raw_fd();
-        if readable(fd, wait) {
+        let (compositor, rung) = readable(fd, doorbell, wait);
+        if rung {
+            let mut count = 0u64;
+            unsafe { read(doorbell, &mut count as *mut u64 as *mut c_void, 8) };
+        }
+        if compositor {
             guard.read()?;
         }
     }
@@ -355,7 +385,8 @@ fn pump(connection: &Connection, queue: &mut wayland_client::EventQueue<State>, 
     Ok(())
 }
 
-fn readable(fd: i32, timeout: Duration) -> bool {
+/// Waits up to `timeout` for the compositor's connection or the doorbell: which of them has something.
+fn readable(fd: i32, doorbell: i32, timeout: Duration) -> (bool, bool) {
     use std::ffi::{c_int, c_short, c_ulong};
     #[repr(C)]
     struct PollFd {
@@ -367,9 +398,10 @@ fn readable(fd: i32, timeout: Duration) -> bool {
         // nfds_t is an unsigned long: 32 bits on the TV
         fn poll(fds: *mut PollFd, count: c_ulong, timeout: c_int) -> c_int;
     }
-    let mut fds = [PollFd { fd, events: 1, revents: 0 }];
-    let ready = unsafe { poll(fds.as_mut_ptr(), 1, timeout.as_millis() as i32) };
-    ready > 0 && fds[0].revents & 1 != 0
+    let mut fds = [PollFd { fd, events: 1, revents: 0 }, PollFd { fd: doorbell, events: 1, revents: 0 }];
+    let count = if doorbell >= 0 { 2 } else { 1 };
+    let ready = unsafe { poll(fds.as_mut_ptr(), count, timeout.as_millis() as i32) };
+    (ready > 0 && fds[0].revents & 1 != 0, ready > 0 && count == 2 && fds[1].revents & 1 != 0)
 }
 
 /// Linux input codes of the LG remote's keys (Wayland reports evdev codes).

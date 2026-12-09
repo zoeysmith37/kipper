@@ -62,6 +62,13 @@ pub const APP_ID: &str = "org.kipper.tv";
 
 /// The id SAM launched the app with (`APPID`), else [`APP_ID`].
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+/// Wakes the main loop at once: a background thread has handed it something (the worker's news, a picture on the
+/// GPU). On the TV a screen at rest otherwise looks only every quarter second; the desktop loop never rests.
+pub fn wake() {
+    #[cfg(webos)]
+    webos::wake();
+}
+
 pub fn app_id() -> String {
     std::env::var("APPID").unwrap_or_else(|_| APP_ID.to_string())
 }
