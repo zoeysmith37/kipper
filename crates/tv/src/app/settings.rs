@@ -467,9 +467,12 @@ fn value(row: Row, state: &State) -> Option<String> {
 
 fn value_label(row: Row, state: &State) -> Option<String> {
     let value = value(row, state)?;
-    match row {
-        _ => options(row, state).into_iter().find(|(v, _)| *v == value).map(|(_, label)| label),
+    let options = options(row, state);
+    // a row with nothing to choose (who's signed in, where the log is) shows its value as it is
+    if options.is_empty() {
+        return Some(value);
     }
+    options.into_iter().find(|(v, _)| *v == value).map(|(_, label)| label)
 }
 
 pub struct SettingsPage {
@@ -742,7 +745,7 @@ impl Page for SettingsPage {
                     let soft = if look { Color(0.043, 0.043, 0.055, 0.62) } else { MUTED };
                     ui.gfx.icon(row.icon(), r.x + 26.0, r.y + 24.0, 28.0, ink);
                     ui.gfx.text(Font::Regular, 25.0, r.x + 72.0, r.y + 23.0, row.label(), ink, Some(r.w - 600.0));
-                    let has_options = !matches!(row, Row::SignOut | Row::Account | Row::RefreshLibraries);
+                    let has_options = !matches!(row, Row::SignOut | Row::Account | Row::RefreshLibraries | Row::LogFile);
                     let mut right = r.x + r.w - 26.0;
                     if has_options {
                         ui.gfx.icon(Icon::ChevronRight, right - 22.0, r.y + 27.0, 22.0, if look { soft } else { DIM });
@@ -751,8 +754,10 @@ impl Page for SettingsPage {
                     let shown = value_label(row, state);
                     match shown {
                         Some(text) => {
-                            let w = ui.gfx.measure(Font::Regular, 25.0, &text).min(520.0);
-                            ui.gfx.text(Font::Regular, 25.0, right - w, r.y + 23.0, &text, soft, Some(520.0));
+                            // as wide as the label leaves room for (a log's path is long)
+                            let room = (right - (r.x + 72.0 + ui.gfx.measure(Font::Regular, 25.0, row.label()) + 32.0)).max(200.0);
+                            let w = ui.gfx.measure(Font::Regular, 25.0, &text).min(room);
+                            ui.gfx.text(Font::Regular, 25.0, right - w, r.y + 23.0, &text, soft, Some(room));
                         }
                         None if has_options => ui.skeleton(Rect::new(right - 140.0, r.y + 27.0, 140.0, 22.0), 6.0),
                         None => {}
@@ -825,4 +830,15 @@ mod tests {
         assert_eq!(settings.ui_language, "auto");
         assert_eq!((settings.video_quality.as_str(), settings.clock_24h), ("720p", false));
     }
+
+    #[test]
+    fn rows_with_nothing_to_choose_show_their_value() {
+        use super::*;
+        use crate::app::i18n::tr;
+        let mut state = crate::app::testing::state();
+        state.account = Some(crate::app::worker::Account { user_name: "Zoey".into(), server_name: "Attic".into(), ..Default::default() });
+        assert_eq!(value_label(Row::Account, &state).as_deref(), Some(tr!("{} on {}", "Zoey", "Attic").as_str()));
+        assert!(value_label(Row::LogFile, &state).is_some_and(|v| !v.is_empty()), "where the log is");
+    }
 }
+

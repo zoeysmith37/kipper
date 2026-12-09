@@ -152,8 +152,11 @@ The fields behind the states are `key`, `stream`, `engine`, `error`, `last` (the
 | Requesting | `Stream` Err | Error | |
 | Waiting | the video window's id arrives | Playing | engine opens |
 | Playing | seek in a transcode / audio / quality | Restarting → Requesting | **Stopped report if `started`** |
-| Playing (a direct play, not server-side yet) | engine Failed | Restarting (server-side) | from the seek target if one is on probation, else from where it stopped (`fallback_from`) |
-| Playing (server-side or a transcode) | engine Failed | Error | |
+| Playing (a direct play) | engine Failed | Restarting (the server **copies** it: `remux`) | from the seek target if one is on probation, else from where it stopped (`fallback_from`); the file goes on `WONT_SEEK` |
+| Playing (the server's copy) | engine Failed | Restarting (the server **converts** it: `server_side`, HLS) | |
+| Playing (converted, or a transcode from the start) | engine Failed | Error (once) | an HLS stream's playlist, variant and first segment are fetched for the log (`ProbeHls`) |
+| Requesting (a direct play of a file on `WONT_SEEK`, resuming part-way) | `Stream` Ok | Requesting (the server's copy from there) | |
+| Playing (a direct play of a file on `WONT_SEEK`) | seek | Restarting (the server's copy from there) | |
 | Playing | Ended, next episode known | Up next | stop (Stopped report) |
 | Playing | Ended, **next episode still being asked for (< 15 s)** | Playing (waits) | |
 | Playing | Ended, more in the queue | Requesting (next item) | stop |
@@ -171,6 +174,8 @@ The fields behind the states are `key`, `stream`, `engine`, `error`, `last` (the
 ### 3.3 The TV's media pipeline (`player/src/uri.rs`)
 
 Each `UriPlayer` runs on its own thread: register on the bus → `load` → play → (on Stop) `unload` → wait about 300 ms → unregister. Dropping a player only *asks* its thread to stop, so the unload happens after the app has moved on.
+
+**U2 (invariant):** a failure sticks: once the service reports an error, a later "playing" doesn't hide it (`set_state`).
 
 **U1 (invariant):** one player thread holds the pipeline at a time. A new player waits (up to 3 s) in `take_pipeline` until the last one has unloaded and left the bus, and it doesn't load at all if it was stopped while waiting.
 
@@ -214,6 +219,9 @@ The issues below are grouped by the fix they share. GitHub issues couldn't be op
 | **G1** | High | Every other song fails with -1; skipping the credits into the next episode fails with Media Not Found (202); the server fallback for a refused seek fails too | A new `UriPlayer` registered as `com.webos.media.client.kipper` and called `load` while the one just dropped was still unloading and still registered. The early-fetched next song hit this every time (no network round trip to hide it); so did a restart or the next episode | Fixed: U1 | `uri::tests::a_new_player_waits_for_the_last_to_let_go_of_the_pipeline` |
 | **G3** | High | Server-side streams (the fallback for a refused seek, every seek after it, a resume) fail with Media Not Found (202): the subtitles show for a moment, then the feed closes | The load sent no `mediaTransportType`, so the pipeline took the server's HLS playlist for a plain file. A resume also loaded from the top and then seeked, which some files refuse | Fixed: `.m3u8` loads as HLS; a start part-way goes in the load as `transmission.playTime.start`, with a seek only if the pipeline ignored it | `uri::tests::a_server_stream_is_loaded_as_hls_and_a_resume_starts_where_it_left_off` |
 | **G2** | Low | The next or previous episode asks for the last episode's audio track by number | `next()` kept `audio` (and the skipped list) from the item before | Fixed: `load_current` starts every item afresh | `player::tests::the_previous_episode_plays_in_this_ones_place_with_nothing_carried_over` |
+| **G4** | High | An AV1/Opus MKV the TV plays but won't resume or seek in (702, 700) can't be resumed, scrubbed or skipped: the server's HLS answers its first segment with 40400, then 202 | The only fallback was the server converting to HLS, which fails on this server for reasons only it knows | Fixed around it: the server first **copies** the file (video and audio as they are, into Matroska, from the time wanted; every seek is a new copy), converting only if that fails; files the TV refused go straight to the copy for the rest of the session; a failing HLS stream is probed and the server's answers logged | `player::tests::a_stream_the_tv_gives_up_on_is_copied_by_the_server_then_converted`, `…a_file_the_tv_wont_seek_in_resumes_and_seeks_through_the_server_from_then_on`, `playback::tests::a_remux_copies_the_files_own_codecs_from_the_start_asked` |
+| **G5** | Medium | A refused resume plays from 0:00 with no fallback | The service sent "Resume error (702)" then "playing" a moment later; the error lasted less than a frame and was never seen | Fixed: U2 | `uri::tests::a_refused_resume_stays_a_failure_when_the_tv_plays_on_from_the_top` |
+| **G6** | Low | "giving up" logged on every frame after a failure | The failed state was acted on every frame | Fixed: acted on once, while no error is shown | (by inspection) |
 | **E2** | Low | The code shown belongs to a cancelled attempt, so approving it does nothing | Leave the code screen and come back quickly on a slow server. The first attempt's `Code` event could arrive after the second's | Fixed by inspection: stale generations don't send `Code` | none (as E1) |
 
 ### Known and not fixed (yet)

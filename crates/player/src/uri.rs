@@ -303,6 +303,16 @@ pub fn parse(text: &str) -> Message {
     }
 }
 
+/// Moves the player to `state`, unless it has failed: a failure sticks. The service often reports "playing" a
+/// moment after an error (a resume or seek it refused, carrying on from 0:00), and the app must see the error to
+/// stream the file another way.
+fn set_state(status: &Mutex<Status>, state: State) {
+    let mut status = status.lock().unwrap();
+    if !matches!(status.state, State::Failed(_)) {
+        status.state = state;
+    }
+}
+
 /// The TV's media pipeline, one player at a time: a player holds this from registering on the bus to leaving it.
 /// A new stream (the next song, the next episode, a restart from the server) starts the moment the app drops the
 /// last player, but that player is still unloading and still holds `com.webos.media.client.kipper` for a moment;
@@ -350,7 +360,9 @@ fn run(load: &str, controls: Receiver<Control>, status: &Mutex<Status>, from: Du
     // a start part-way: checked against where it reports it is first
     let mut start_check = from > Duration::from_secs(1);
     let asked = Instant::now();
-    let set = |state: State| status.lock().unwrap().state = state;
+    // a failure sticks: the service often reports "playing" a moment after an error (a resume or seek it refused,
+    // carrying on from 0:00), and the app must see the error to stream the file another way
+    let set = |state: State| set_state(status, state);
     let result = 'main: loop {
         // the app's controls
         match controls.recv_timeout(Duration::from_millis(10)) {
@@ -532,6 +544,14 @@ mod tests {
         let logged = redact(&load);
         assert!(!logged.contains("secret"), "{logged}");
         assert!(logged.contains("ApiKey=…&a=1"));
+    }
+
+    #[test]
+    fn a_refused_resume_stays_a_failure_when_the_tv_plays_on_from_the_top() {
+        let status = Mutex::new(Status { state: State::Loading, position: Duration::ZERO });
+        set_state(&status, State::Failed("Resume error (702)".into()));
+        set_state(&status, State::Playing);
+        assert_eq!(status.lock().unwrap().state, State::Failed("Resume error (702)".into()));
     }
 }
 

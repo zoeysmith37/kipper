@@ -204,6 +204,30 @@ fn as_ass(url: &str) -> String {
     if query.is_empty() { path } else { format!("{path}?{query}") }
 }
 
+/// What the server does next for a stream the TV gave up on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fallback {
+    /// copies the file's video and audio into a fresh stream from the time wanted
+    Remux,
+    /// converts it (HLS)
+    Convert,
+}
+
+/// Files the TV has refused a seek or a resume in, this session: their seeks and resumes go to the server at once.
+static WONT_SEEK: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn wont_seek(item_id: &str) -> bool {
+    WONT_SEEK.lock().is_ok_and(|ids| ids.iter().any(|id| id == item_id))
+}
+
+fn remember_wont_seek(item_id: &str) {
+    if let Ok(mut ids) = WONT_SEEK.lock()
+        && !ids.iter().any(|id| id == item_id)
+    {
+        ids.push(item_id.to_string());
+    }
+}
+
 /// How long after a seek a failure is taken as the TV refusing it (a large file over the network can take a
 /// while to give up).
 const SEEK_PROBATION: Duration = Duration::from_secs(30);
@@ -252,6 +276,10 @@ pub struct PlayerPage {
     seek_retry: Option<(Instant, Duration)>,
     /// the server was told this stream started (and not yet that it stopped)
     started: bool,
+    /// the server copies the file into a fresh stream from where it's wanted (the TV won't seek in it)
+    remux: bool,
+    /// the server's HLS stream for this item was looked into for the log already
+    probed: bool,
     /// when the episode after this one was asked for, until the answer comes
     next_asked: Option<Instant>,
     /// the last scrub step, to speed up held arrows
@@ -303,6 +331,8 @@ impl PlayerPage {
             quality: 0,
             seek_retry: None,
             started: false,
+            remux: false,
+            probed: false,
             next_asked: None,
             scrub_step: None,
             segments: Vec::new(),
@@ -323,7 +353,7 @@ impl PlayerPage {
 
     fn ask(&mut self, worker: &super::worker::Worker, start: Option<f64>) {
         self.key = next_key();
-        let options = kipper_jf::playback::StreamOptions { audio: self.audio, start, server_side: self.server_side, max_bitrate: QUALITIES[self.quality].1 };
+        let options = kipper_jf::playback::StreamOptions { audio: self.audio, start, server_side: self.server_side, max_bitrate: QUALITIES[self.quality].1, remux: self.remux };
         worker.send(Command::Stream { key: self.key, item_id: self.card().id.clone(), options });
     }
 
@@ -410,6 +440,13 @@ impl PlayerPage {
     /// Goes to `to`: a seek, or for a stream the server makes as it goes, that stream started again there.
     fn seek_to(&mut self, to: Duration, worker: &super::worker::Worker) {
         let to = Duration::from_secs_f64(to.as_secs_f64().clamp(0.0, (self.duration() - 1.0).max(0.0)));
+        // a file the TV has refused a seek in already: the server copies it from there straight away
+        if !self.transcoded() && self.stream.as_ref().is_some_and(|s| wont_seek(&s.item_id)) {
+            eprintln!("player: seek to {:.1} s: the TV won't seek in this file, so the server copies it from there", to.as_secs_f64());
+            self.remux = true;
+            self.restart(to, worker);
+            return;
+        }
         eprintln!("player: seek to {:.1} s ({})", to.as_secs_f64(), if self.transcoded() { "restarting the server's stream there" } else { "in the file" });
         if self.transcoded() {
             self.restart(to, worker);
@@ -423,14 +460,21 @@ impl PlayerPage {
     /// Where to go on from, server-side, when the engine fails at `position`: only for a file the TV was playing
     /// itself, once (server-side is the last resort). A seek asked for in the last half a minute is where the
     /// person wanted to be.
-    fn fallback_from(&self, position: Duration) -> Option<Duration> {
-        if self.server_side || self.transcoded() || self.stream.is_none() {
+    fn fallback_from(&self, position: Duration) -> Option<(Duration, Fallback)> {
+        let stream = self.stream.as_ref()?;
+        // the TV playing the file itself → the server copies it; the copy failing → the server converts it
+        let next = if !self.remux && !self.server_side && stream.method != PlayMethod::Transcode {
+            Fallback::Remux
+        } else if self.remux && !self.server_side {
+            Fallback::Convert
+        } else {
             return None;
-        }
-        Some(match self.seek_retry {
+        };
+        let at = match self.seek_retry {
             Some((at, to)) if at.elapsed() < SEEK_PROBATION => to,
             _ => position,
-        })
+        };
+        Some((at, next))
     }
 
     /// Opens the engine once the stream is known (and on the TV, once the video window has an id).
@@ -553,6 +597,8 @@ impl PlayerPage {
         self.subtitle = None;
         self.audio = None;
         self.server_side = false;
+        self.remux = false;
+        self.probed = false;
         self.skipped.clear();
         self.ask(env.worker, None);
     }
@@ -795,6 +841,16 @@ impl Page for PlayerPage {
                         "player: stream for {}: {:?}, {} s long, resume at {:.0} s, starts {:.1} s in, wanted from {:?}, server-side {}",
                         stream.item_id, stream.method, stream.duration_secs as u32, stream.resume_secs, stream.offset_secs, self.start_at, self.server_side
                     );
+                    // resuming a file the TV has refused to resume or seek in: the server copies it from there
+                    let resume = self.start_at.map(|d| d.as_secs_f64()).unwrap_or(
+                        if stream.resume_secs > 0.0 && stream.resume_secs < stream.duration_secs * 0.95 { stream.resume_secs } else { 0.0 },
+                    );
+                    if stream.method != PlayMethod::Transcode && !self.remux && !self.server_side && resume > 1.0 && wont_seek(&stream.item_id) {
+                        eprintln!("player: the TV won't resume this file: the server copies it from {resume:.1} s");
+                        self.remux = true;
+                        self.ask(env.worker, Some(resume));
+                        return;
+                    }
                     // a transcode starts where it's wanted rather than seeking there: ask again from that time
                     let wanted = self.start_at.map(|d| d.as_secs_f64()).unwrap_or(if stream.resume_secs < stream.duration_secs * 0.95 { stream.resume_secs } else { 0.0 });
                     if stream.method == PlayMethod::Transcode && stream.offset_secs == 0.0 && wanted > 1.0 {
@@ -985,19 +1041,35 @@ impl Page for PlayerPage {
             if status.state != self.last.state {
                 eprintln!("player: {:?} → {:?} at {:.1} s", self.last.state, status.state, status.position.as_secs_f64());
             }
-            if let PlayState::Failed(message) = &status.state {
+            if let (PlayState::Failed(message), None) = (&status.state, &self.error) {
                 let message = message.clone();
                 match self.fallback_from(status.position) {
-                    Some(at) => {
-                        // the TV gave up on the file (a refused seek, often long after it was asked for, or a part it
-                        // can't decode): the server streams it from there instead
-                        eprintln!("player: the TV couldn't go on ({message}); the server streams it from {at:?}");
-                        self.server_side = true;
+                    Some((at, next)) => {
+                        // the TV gave up on it (a refused seek or resume, or a part it can't decode): the server
+                        // streams it from there instead, copying first, converting only if that fails too
+                        if let Some(stream) = &self.stream
+                            && next == Fallback::Remux
+                        {
+                            remember_wont_seek(&stream.item_id);
+                        }
+                        eprintln!("player: the TV couldn't go on ({message}); next: the server {} it from {:.1} s", if next == Fallback::Remux { "copies" } else { "converts" }, at.as_secs_f64());
+                        match next {
+                            Fallback::Remux => self.remux = true,
+                            Fallback::Convert => {
+                                self.remux = false;
+                                self.server_side = true;
+                            }
+                        }
                         self.restart(at, ui.worker);
                         return;
                     }
                     None => {
-                        eprintln!("player: giving up ({message}): server-side {}, transcoded {}", self.server_side, self.transcoded());
+                        eprintln!("player: giving up ({message}): remux {}, server-side {}, transcoded {}", self.remux, self.server_side, self.transcoded());
+                        // the server's HLS failing: what the server says goes in the log, once
+                        if let Some(stream) = self.stream.as_ref().filter(|s| s.url.contains(".m3u8") && !self.probed) {
+                            ui.worker.send(Command::ProbeHls(stream.url.clone()));
+                            self.probed = true;
+                        }
                         self.error = Some(Text::Plain(message));
                     }
                 }
@@ -1419,21 +1491,47 @@ mod tests {
     }
 
     #[test]
-    fn a_direct_play_the_tv_gives_up_on_goes_server_side_from_the_seek() {
+    fn a_stream_the_tv_gives_up_on_is_copied_by_the_server_then_converted() {
         let mut page = PlayerPage::new(vec![Card { id: "e1".into(), kind: Kind::Episode, ..Default::default() }], 0);
         page.stream = Some(stream(PlayMethod::DirectPlay));
-        // refused 20 s after the seek (past the old 10 s window)
+        // refused 20 s after the seek: from where it was sent
         page.seek_retry = Some((Instant::now() - Duration::from_secs(20), Duration::from_secs(600)));
-        assert_eq!(page.fallback_from(Duration::from_secs(5)), Some(Duration::from_secs(600)));
-        // a failure with no seek: from where it stopped
+        assert_eq!(page.fallback_from(Duration::from_secs(5)), Some((Duration::from_secs(600), Fallback::Remux)), "first the server copies it");
+        // the copy (a server stream) failing: converted
+        page.remux = true;
+        page.stream = Some(stream(PlayMethod::Transcode));
         page.seek_retry = None;
-        assert_eq!(page.fallback_from(Duration::from_secs(42)), Some(Duration::from_secs(42)));
-        // once server-side, an error is an error
+        assert_eq!(page.fallback_from(Duration::from_secs(42)), Some((Duration::from_secs(42), Fallback::Convert)));
+        // converted and failing: an error is an error
+        page.remux = false;
         page.server_side = true;
         assert_eq!(page.fallback_from(Duration::from_secs(42)), None);
+        // a transcode from the start (a quality cap) isn't second-guessed
         page.server_side = false;
-        page.stream = Some(stream(PlayMethod::Transcode));
-        assert_eq!(page.fallback_from(Duration::from_secs(42)), None, "a transcode is server-side already");
+        assert_eq!(page.fallback_from(Duration::from_secs(42)), None);
+    }
+
+    #[test]
+    fn a_file_the_tv_wont_seek_in_resumes_and_seeks_through_the_server_from_then_on() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let mut state = crate::app::testing::state();
+        let mut env = Env { worker: &worker, state: &mut state };
+        remember_wont_seek("stubborn");
+        let mut page = PlayerPage::new(vec![Card { id: "stubborn".into(), kind: Kind::Episode, ..Default::default() }], 0);
+        page.shown(&mut env);
+        let key = page.key;
+        let mut direct = stream(PlayMethod::DirectPlay);
+        direct.item_id = "stubborn".into();
+        direct.resume_secs = 455.0;
+        direct.duration_secs = 1600.0;
+        crate::app::testing::sent(&mut commands);
+        page.event(&Event::Stream { key, stream: Ok(Box::new(direct)) }, &mut env);
+        assert!(page.remux);
+        let asked = crate::app::testing::sent(&mut commands);
+        assert!(
+            asked.iter().any(|c| matches!(c, Command::Stream { options, .. } if options.remux && options.start == Some(455.0))),
+            "asked for the server's copy from where it was left: {asked:?}"
+        );
     }
 
     #[test]

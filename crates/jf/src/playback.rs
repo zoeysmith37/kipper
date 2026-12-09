@@ -87,6 +87,9 @@ pub struct StreamOptions {
     pub start: Option<f64>,
     pub server_side: bool,
     pub max_bitrate: Option<u64>,
+    /// the server copies the file's video and audio as they are into a fresh stream from `start` (no decoding:
+    /// cheap for the server, and a seek is a new stream); for a file the TV plays but won't seek in
+    pub remux: bool,
 }
 
 /// A chapter of a file, as the server lists it.
@@ -259,6 +262,28 @@ struct MediaStream {
     channels: Option<u32>,
 }
 
+/// The server's progressive stream of the file with its video and audio copied as they are (into Matroska, which
+/// takes any codec), from `start_ticks`. Jellyfin copies a track when the codec asked for is the track's own.
+fn remux_url(item_id: &str, source: &Source, session: &str, device_id: &str, audio_index: Option<i32>, start_ticks: i64) -> String {
+    let video = source.media_streams.iter().find(|s| s.kind == "Video").and_then(|s| s.codec.clone()).unwrap_or_else(|| "copy".into());
+    let audio_stream = audio_index
+        .or(source.default_audio_stream_index)
+        .and_then(|i| source.media_streams.iter().find(|s| s.kind == "Audio" && s.index == i))
+        .or_else(|| source.media_streams.iter().find(|s| s.kind == "Audio"));
+    let audio = audio_stream.and_then(|s| s.codec.clone()).unwrap_or_else(|| "copy".into());
+    let mut url = format!(
+        "/Videos/{item_id}/stream.mkv?static=false&mediaSourceId={}&playSessionId={session}&deviceId={device_id}&VideoCodec={video}&AudioCodec={audio}&AllowVideoStreamCopy=true&AllowAudioStreamCopy=true&BreakOnNonKeyFrames=false",
+        source.id
+    );
+    if let Some(stream) = audio_stream {
+        url.push_str(&format!("&AudioStreamIndex={}", stream.index));
+    }
+    if start_ticks > 0 {
+        url.push_str(&format!("&StartTimeTicks={start_ticks}"));
+    }
+    url
+}
+
 /// A URL fit for a log: the token in it hidden.
 pub fn redact(url: &str) -> String {
     let Some((path, query)) = url.split_once('?') else { return url.to_string() };
@@ -322,6 +347,48 @@ impl Client {
     }
 
     /// A server path with the token on it, as a full URL.
+    /// For the log, when an HLS stream fails on the TV: fetches it the way the TV does (the playlist, its first
+    /// variant, the first segment's opening bytes) and says what the server answered at each step.
+    pub async fn probe_hls(&self, url: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut at = url.to_string();
+        for step in ["playlist", "variant", "segment"] {
+            let request = self.http.get(&at).header("Range", "bytes=0-4095");
+            match request.send().await {
+                Err(error) => {
+                    out.push(format!("{step}: no answer ({error})"));
+                    break;
+                }
+                Ok(response) => {
+                    let status = response.status();
+                    let kind = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("?").to_string();
+                    let body = response.bytes().await.unwrap_or_default();
+                    let text = String::from_utf8_lossy(&body[..body.len().min(600)]).to_string();
+                    out.push(format!("{step}: {status} {kind}, {} bytes", body.len()));
+                    if !status.is_success() || step == "segment" {
+                        if !status.is_success() {
+                            out.push(format!("{step} said: {}", text.replace('\n', " | ")));
+                        }
+                        break;
+                    }
+                    // the next URL: the first line that isn't a tag, relative to this one
+                    let Some(next) = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')) else {
+                        out.push(format!("{step} has no entries: {}", text.replace('\n', " | ")));
+                        break;
+                    };
+                    at = if next.starts_with("http") {
+                        next.to_string()
+                    } else {
+                        let dir = at.split('?').next().unwrap_or(&at);
+                        let dir = &dir[..dir.rfind('/').map_or(dir.len(), |i| i + 1)];
+                        format!("{dir}{next}")
+                    };
+                }
+            }
+        }
+        out
+    }
+
     pub fn media_url(&self, path: &str) -> Result<String> {
         let sep = if path.contains('?') { '&' } else { '?' };
         let mut url = format!("{}{}", self.base, path);
@@ -336,7 +403,7 @@ impl Client {
     /// `server_side`: no direct play: the server streams it (copying what it can), for a file the TV can't seek in
     /// or an audio track it can't switch to. `max_bitrate`: a quality cap, which the server meets by transcoding.
     pub async fn stream(&self, item_id: &str, profile: Profile, options: StreamOptions) -> Result<Stream> {
-        let StreamOptions { audio: audio_index, start, server_side, max_bitrate } = options;
+        let StreamOptions { audio: audio_index, start, server_side, max_bitrate, remux } = options;
         let direct = !server_side && max_bitrate.is_none();
         let user_id = self.user_id()?.to_string();
         let mut body = json!({
@@ -410,7 +477,9 @@ impl Client {
         }
         let session = info.play_session_id.unwrap_or_default();
         let video = source.media_streams.iter().any(|s| s.kind == "Video");
-        let (url, method) = if direct && (source.supports_direct_play || source.supports_direct_stream) {
+        let (url, method) = if remux && video {
+            (remux_url(&item_id, &source, &session, &self.device.id, audio_index, start_ticks), PlayMethod::Transcode)
+        } else if direct && (source.supports_direct_play || source.supports_direct_stream) {
             let path = if video { "Videos" } else { "Audio" };
             let container = source.container.clone().unwrap_or_default();
             let ext = container.split(',').next().unwrap_or("");
@@ -710,6 +779,27 @@ mod tests {
     fn a_logged_url_hides_the_token() {
         assert_eq!(redact("http://nas/videos/x/master.m3u8?MediaSourceId=x&ApiKey=secret&a=1"), "http://nas/videos/x/master.m3u8?MediaSourceId=x&ApiKey=…&a=1");
         assert_eq!(redact("http://nas/Videos/x/stream.mkv?static=true&api_key=secret"), "http://nas/Videos/x/stream.mkv?static=true&api_key=…");
+    }
+
+    #[test]
+    fn a_remux_copies_the_files_own_codecs_from_the_start_asked() {
+        let source = Source {
+            id: "src".into(),
+            media_streams: vec![
+                MediaStream { kind: "Video".into(), index: 0, codec: Some("av1".into()), ..Default::default() },
+                MediaStream { kind: "Audio".into(), index: 1, codec: Some("opus".into()), ..Default::default() },
+                MediaStream { kind: "Audio".into(), index: 2, codec: Some("aac".into()), ..Default::default() },
+            ],
+            default_audio_stream_index: Some(1),
+            ..Default::default()
+        };
+        let url = remux_url("item", &source, "ps", "dev", None, 4_550_000_000);
+        assert!(url.starts_with("/Videos/item/stream.mkv?static=false"));
+        for part in ["VideoCodec=av1", "AudioCodec=opus", "AudioStreamIndex=1", "StartTimeTicks=4550000000", "playSessionId=ps", "mediaSourceId=src"] {
+            assert!(url.contains(part), "{part} in {url}");
+        }
+        let english = remux_url("item", &source, "ps", "dev", Some(2), 0);
+        assert!(english.contains("AudioCodec=aac") && english.contains("AudioStreamIndex=2") && !english.contains("StartTimeTicks"));
     }
 }
 
