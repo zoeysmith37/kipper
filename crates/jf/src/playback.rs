@@ -270,9 +270,15 @@ fn remux_url(item_id: &str, source: &Source, session: &str, device_id: &str, aud
         .or(source.default_audio_stream_index)
         .and_then(|i| source.media_streams.iter().find(|s| s.kind == "Audio" && s.index == i))
         .or_else(|| source.media_streams.iter().find(|s| s.kind == "Audio"));
-    let audio = audio_stream.and_then(|s| s.codec.clone()).unwrap_or_else(|| "copy".into());
+    // into MP4 (fragmented, as the server streams it): the TV's own home for AV1, where a live MKV copy played sound
+    // over a black screen. Sound MP4 holds well is copied; the rest (Opus, FLAC, DTS…) becomes AAC.
+    let audio = audio_stream.and_then(|s| s.codec.clone()).unwrap_or_else(|| "aac".into()).to_lowercase();
+    let (audio, copy_audio) = match audio.as_str() {
+        "aac" | "ac3" | "eac3" | "mp3" => (audio.clone(), true),
+        _ => ("aac".to_string(), false),
+    };
     let mut url = format!(
-        "/Videos/{item_id}/stream.mkv?static=false&mediaSourceId={}&playSessionId={session}&deviceId={device_id}&VideoCodec={video}&AudioCodec={audio}&AllowVideoStreamCopy=true&AllowAudioStreamCopy=true&BreakOnNonKeyFrames=false",
+        "/Videos/{item_id}/stream.mp4?static=false&mediaSourceId={}&playSessionId={session}&deviceId={device_id}&VideoCodec={video}&AudioCodec={audio}&AllowVideoStreamCopy=true&AllowAudioStreamCopy={copy_audio}&BreakOnNonKeyFrames=false",
         source.id
     );
     if let Some(stream) = audio_stream {
@@ -782,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn a_remux_copies_the_files_own_codecs_from_the_start_asked() {
+    fn a_remux_copies_the_video_into_mp4_from_the_start_asked() {
         let source = Source {
             id: "src".into(),
             media_streams: vec![
@@ -794,12 +800,13 @@ mod tests {
             ..Default::default()
         };
         let url = remux_url("item", &source, "ps", "dev", None, 4_550_000_000);
-        assert!(url.starts_with("/Videos/item/stream.mkv?static=false"));
-        for part in ["VideoCodec=av1", "AudioCodec=opus", "AudioStreamIndex=1", "StartTimeTicks=4550000000", "playSessionId=ps", "mediaSourceId=src"] {
+        assert!(url.starts_with("/Videos/item/stream.mp4?static=false"));
+        for part in ["VideoCodec=av1", "AllowVideoStreamCopy=true", "AudioCodec=aac", "AllowAudioStreamCopy=false", "AudioStreamIndex=1", "StartTimeTicks=4550000000", "playSessionId=ps", "mediaSourceId=src"] {
             assert!(url.contains(part), "{part} in {url}");
         }
         let english = remux_url("item", &source, "ps", "dev", Some(2), 0);
-        assert!(english.contains("AudioCodec=aac") && english.contains("AudioStreamIndex=2") && !english.contains("StartTimeTicks"));
+        assert!(english.contains("AudioCodec=aac") && english.contains("AllowAudioStreamCopy=true"), "AAC goes as it is");
+        assert!(english.contains("AudioStreamIndex=2") && !english.contains("StartTimeTicks"));
     }
 }
 

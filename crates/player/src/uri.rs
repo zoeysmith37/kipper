@@ -270,6 +270,10 @@ pub struct Message {
     pub return_value: Option<bool>,
     pub error: Option<String>,
     pub position_ms: Option<i64>,
+    /// what the pipeline found in the stream ("sourceInfo"): its video tracks
+    pub video_tracks: Option<u64>,
+    /// the pipeline is drawing pictures ("videoInfo": it comes once frames decode)
+    pub picture: bool,
     pub load_completed: bool,
     pub ended: bool,
     pub playing: bool,
@@ -296,6 +300,8 @@ pub fn parse(text: &str) -> Message {
             (json.get("returnValue").and_then(|r| r.as_bool()) == Some(false)).then(|| error_of(&json).unwrap_or_else(|| "refused".into()))
         }),
         position_ms: json.get("currentTime").and_then(|t| number(t).or_else(|| t.get("currentTime").and_then(number))),
+        video_tracks: json.pointer("/sourceInfo/programInfo/0/numVideoTracks").and_then(|n| n.as_u64()),
+        picture: json.get("videoInfo").is_some(),
         load_completed: json.get("loadCompleted").is_some(),
         ended: json.get("endOfStream").is_some(),
         playing: json.get("playing").is_some(),
@@ -333,7 +339,13 @@ fn take_pipeline(patience: Duration) -> Option<std::sync::MutexGuard<'static, ()
     }
 }
 
+/// Playing this long with no picture decoded is a failure.
+const NO_PICTURE_MS: i64 = 10_000;
+
 fn run(load: &str, controls: Receiver<Control>, status: &Mutex<Status>, from: Duration) -> Result<()> {
+    // a video window: pictures are expected
+    let video = serde_json::from_str::<serde_json::Value>(load).ok().and_then(|v| v.pointer("/payload/option/windowId").cloned()).is_some();
+    let (mut picture, mut found_tracks, mut first_position) = (false, None::<u64>, None::<i64>);
     let waited = Instant::now();
     let _pipeline = take_pipeline(Duration::from_secs(3));
     if waited.elapsed() > Duration::from_millis(20) {
@@ -446,6 +458,31 @@ fn run(load: &str, controls: Receiver<Control>, status: &Mutex<Status>, from: Du
                     }
                 }
             }
+            // sound without pictures: a stream whose video the TV can't decode plays on, black. It's a failure,
+            // so the app can stream the file another way. (Only once the pipeline has said what's in the stream:
+            // a pipeline that never says leaves this alone.)
+            if let Some(tracks) = message.video_tracks {
+                found_tracks = Some(tracks);
+                if video && tracks == 0 {
+                    eprintln!("player: the TV found no video in the stream");
+                    set(State::Failed("No picture: the TV found no video in the stream".into()));
+                }
+            }
+            if message.picture && !picture {
+                picture = true;
+                eprintln!("player: pictures are coming");
+            }
+            if let Some(ms) = message.position_ms
+                && video
+                && !picture
+                && found_tracks.is_some()
+            {
+                let first = *first_position.get_or_insert(ms);
+                if ms - first > NO_PICTURE_MS {
+                    eprintln!("player: {} s of sound and no picture", (ms - first) / 1000);
+                    set(State::Failed("No picture: the TV couldn't decode the video".into()));
+                }
+            }
             if let Some(ms) = message.position_ms {
                 let mut s = status.lock().unwrap();
                 s.position = Duration::from_millis(ms as u64);
@@ -516,6 +553,10 @@ mod tests {
         assert_eq!(parse(r#"{"error":{"errorCode":200,"errorText":"Audio Codec Not Supported"}}"#).error.as_deref(), Some("Audio Codec Not Supported (200)"));
         assert_eq!(parse(r#"{"returnValue":false,"errorText":"Denied method call"}"#).error.as_deref(), Some("Denied method call"));
         assert!(parse(r#"{"endOfStream":{"mediaId":"_m"}}"#).ended);
+        let source = parse(r#"{"sourceInfo":{"numPrograms":1,"container":"mp4","programInfo":[{"numVideoTracks":0,"numAudioTracks":1}]}}"#);
+        assert_eq!((source.video_tracks, source.picture), (Some(0), false), "a stream the TV found no video in");
+        assert!(parse(r#"{"videoInfo":{"width":1920,"height":1080}}"#).picture);
+        assert_eq!(parse(r#"{"currentTime":5}"#).video_tracks, None);
         assert!(parse(r#"{"loadCompleted":{"mediaId":"_m"}}"#).load_completed);
     }
 
