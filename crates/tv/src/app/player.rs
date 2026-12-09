@@ -248,6 +248,9 @@ pub struct PlayerPage {
     key: u64,
     stream: Option<Stream>,
     engine: Option<Engine>,
+    /// a stream has been shown in the video window: the next one gets a fresh window (the TV shows a second
+    /// pipeline's sound in a used window, but not its picture)
+    window_used: bool,
     error: Option<Text>,
     /// the subtitle track shown (index into the stream's), and its cues once read (the TV draws them)
     subtitle: Option<usize>,
@@ -312,6 +315,7 @@ impl PlayerPage {
             key: next_key(),
             stream: None,
             engine: None,
+            window_used: false,
             error: None,
             subtitle: None,
             cues: None,
@@ -494,6 +498,11 @@ impl PlayerPage {
             Duration::from_secs_f64(if resume > 0.0 && resume < stream.duration_secs * 0.95 { resume } else { 0.0 })
         });
         let window = if cfg!(webos) && stream.video {
+            if self.window_used {
+                self.window_used = false;
+                crate::platform::renew_video_window();
+                return; // the new one comes a frame or two later
+            }
             crate::platform::want_video_window(true);
             match crate::platform::video_window() {
                 Some(id) => Some(id),
@@ -513,6 +522,7 @@ impl PlayerPage {
         match Engine::open(&url, &title, from, video, window.as_deref(), &subs, self.fullscreen) {
             Ok(engine) => {
                 self.engine = Some(engine);
+                self.window_used = video;
                 // a start part-way into a direct play is a seek the TV may refuse too
                 if from > Duration::from_secs(1) && !self.transcoded() {
                     self.seek_retry = Some((Instant::now(), from));

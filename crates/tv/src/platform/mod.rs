@@ -82,6 +82,21 @@ pub fn want_video_window(wanted: bool) {
     VIDEO_WINDOW.lock().unwrap().0 = wanted;
 }
 
+static VIDEO_RENEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A new video window for the next stream. The TV ties a window's picture to the first pipeline shown in it: a
+/// second stream loaded into the same window played its sound under a black screen (every restart after a refused
+/// seek, every seek in a server stream), where a stream in a fresh window always showed.
+pub fn renew_video_window() {
+    VIDEO_WINDOW.lock().unwrap().1 = None;
+    VIDEO_RENEW.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn take_video_renew() -> bool {
+    VIDEO_RENEW.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
 /// The video window's id once the compositor assigned one.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn video_window() -> Option<String> {

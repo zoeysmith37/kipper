@@ -231,6 +231,14 @@ pub fn run(mut app: impl App + 'static) -> Result<()> {
             _ => AT_REST,
         };
         pump(&connection, &mut queue, &mut state, wait, doorbell)?;
+        // the player wants a fresh window for its next stream: this one goes, and a new one is asked for below
+        if super::take_video_renew()
+            && let Some(exported) = video.take()
+        {
+            exported.destroy();
+            super::set_video_window(None);
+            eprintln!("kipper: video window renewed for the next stream");
+        }
         match (&video, super::video_window_wanted(), &foreign) {
             (None, true, Some(foreign)) => {
                 let exported = foreign.export_element(&surface, foreign::wl_webos_foreign::WebosExportedType::VideoObject as u32, &qh, ());
