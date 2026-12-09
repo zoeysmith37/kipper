@@ -304,9 +304,11 @@ impl TopBar {
                     if now.paused || now.loading {
                         ui.gfx.icon_centered(if now.loading { Icon::Note } else { Icon::Pause }, cx + 4.0, mid, 22.0, accent);
                     } else {
-                        // four bars, each to its own beat
+                        // four bars, each to its own beat, moving 12 times a second: the frames between are the same as
+                        // the last, so they aren't drawn (at 60 they had the whole screen drawn every frame a song played)
+                        let t = (ui.t * 12.0).floor() / 12.0;
                         for i in 0..4 {
-                            let phase = ui.t * (5.0 + i as f32 * 1.7) + i as f32 * 1.3;
+                            let phase = t * (5.0 + i as f32 * 1.7) + i as f32 * 1.3;
                             let h = 8.0 + 18.0 * (0.5 + 0.5 * phase.sin()).powf(1.4);
                             ui.gfx.rect(Rect::new(cx - 10.0 + i as f32 * 7.0, mid - h / 2.0, 4.5, h), 2.25, accent);
                         }

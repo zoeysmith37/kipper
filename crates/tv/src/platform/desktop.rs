@@ -120,7 +120,8 @@ impl<A: App> Simulator<A> {
         let gl = unsafe { glow::Context::from_loader_function_cstr(|name| display.get_proc_address(name)) };
         let mut renderer = unsafe { Renderer::new(gl, GlFlavor::DesktopCore)? };
         // screenshots read the frame back: there must always be one
-        renderer.always_draw = true;
+        // KIPPER_DRAW_CHANGES: frames the same as the last aren't drawn, as on the TV (to count them; the window may show old buffers)
+        renderer.always_draw = std::env::var_os("KIPPER_DRAW_CHANGES").is_none();
         Ok(Running { window, surface, context, renderer })
     }
 

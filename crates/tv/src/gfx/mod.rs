@@ -542,6 +542,15 @@ impl Renderer {
 
     /// A quad with a colour per corner (top-left, top-right, bottom-left, bottom-right): gradients.
     fn quad_colors(&mut self, r: Rect, uv: [f32; 4], colors: [Color; 4], radius: f32, mode: f32) {
+        // edges on whole screen pixels: something creeping a fraction of a pixel a frame (a progress bar, the tail of
+        // an easing) then draws the same frame until it has really moved, and the same frame isn't drawn again
+        let r = {
+            let (x0, y0) = (self.snap(r.x), self.snap(r.y));
+            let one = 1.0 / self.scale;
+            let x1 = self.snap(r.x + r.w).max(if r.w > 0.0 { x0 + one } else { x0 });
+            let y1 = self.snap(r.y + r.h).max(if r.h > 0.0 { y0 + one } else { y0 });
+            Rect::new(x0, y0, x1 - x0, y1 - y0)
+        };
         // past half the short side the distance field has no inside: a circle is the most it can be
         let radius = radius.min(r.w.min(r.h) / 2.0);
         self.fill += r.w * r.h;
