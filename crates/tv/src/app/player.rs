@@ -796,22 +796,6 @@ fn button_icon(button: Button, paused: bool) -> Icon {
     }
 }
 
-fn button_label(button: Button) -> &'static str {
-    match button {
-        Button::Favourite => t("Favourite"),
-        Button::Watched => t("Watched"),
-        Button::Back => t("Back 10 s"),
-        Button::PlayPause => t("Play / pause"),
-        Button::Forward => t("Forward 30 s"),
-        Button::NextEpisode => t("Next episode"),
-        Button::PrevEpisode => t("Previous episode"),
-        Button::Subtitles => t("Subtitles"),
-        Button::SubtitleStyle => t("Subtitle style"),
-        Button::Audio => t("Audio"),
-        Button::Quality => t("Quality"),
-    }
-}
-
 impl Page for PlayerPage {
     fn shown(&mut self, env: &mut Env) {
         let s = &env.state.settings;
@@ -1378,12 +1362,6 @@ impl PlayerPage {
             let icon = d * if *button == Button::PlayPause { 0.38 } else { 0.42 };
             ui.gfx.icon_centered(button_icon(*button, paused), x + d / 2.0, mid, icon, ink);
             ui.hit(Rect::new(x, mid - d / 2.0, d, d), Spot::new(BUTTON_AREA, 0, index));
-            if focused {
-                let label = button_label(*button);
-                let lw = ui.gfx.measure(Font::SemiBold, 20.0, label);
-                let lx = (x + d / 2.0 - lw / 2.0).clamp(PAD, 1920.0 - PAD - lw);
-                ui.gfx.text(Font::SemiBold, 20.0, lx, mid - d / 2.0 - 34.0, label, TEXT, None);
-            }
         }
         if !cfg!(webos) && self.stream.as_ref().is_some_and(|s| s.video) {
             ui.text_centered(Font::Regular, 22.0, 960.0, 180.0, t("Playing in mpv. Back stops it."), MUTED);
