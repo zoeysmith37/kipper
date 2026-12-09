@@ -198,9 +198,8 @@ pub struct Stream {
     pub subtitles: Vec<SubtitleTrack>,
     pub audio: Vec<AudioTrack>,
     pub video: bool,
-    /// the server can copy its video into a fresh stream the TV starts cleanly (H.264, HEVC, MPEG-2 into TS; AV1's
-    /// copies played sound over black, and TS carries no AV1 or VP9:
-    /// copies of it played sound over black), so it's copied before it's converted
+    /// the server can copy its video into a fresh TS stream (H.264, HEVC, MPEG-2; TS carries no AV1 or VP9), so it's
+    /// copied before it's converted
     pub copyable: bool,
     /// the subtitle track the user's preferences pick (index into `subtitles`), when the server said:
     /// `Some(None)` means none
