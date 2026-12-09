@@ -215,6 +215,8 @@ pub fn run(mut app: impl App + 'static) -> Result<()> {
     // compositor, the vblank), and how much was drawn
     let (mut drawing, mut swapping, mut fill, mut draws) = (Duration::ZERO, Duration::ZERO, 0.0f32, 0u32);
     let mut waiting = Duration::ZERO;
+    // vertex bytes sent, over the frames drawn
+    let mut sent = 0usize;
     let mut video: Option<WlWebosExported> = None;
     // frames the same as the one on screen aren't drawn or presented; without a swap to wait on, the loop waits for
     // the remote (or a frame's time) instead
@@ -278,6 +280,7 @@ pub fn run(mut app: impl App + 'static) -> Result<()> {
         }
         unchanged = if renderer.presented || !input.is_empty() { 0 } else { unchanged.saturating_add(1) };
         if renderer.presented {
+            sent += renderer.vertex_bytes;
             // blocks until the next vblank: the frame pacing
             egl.swap_buffers(display, egl_surface)?;
             presented += 1;
@@ -303,14 +306,16 @@ pub fn run(mut app: impl App + 'static) -> Result<()> {
             let per_frame = |time: Duration| time.as_secs_f32() * 1000.0 / 600.0;
             eprintln!(
                 "kipper: {frames} frames ({presented} drawn), {average:.1} ms average, {:.1} ms worst; drawing {:.1} ms \
-                 (waiting {:.1}), swap {:.1} ms, {:.2} screens filled, {} draws a frame",
+                 (waiting {:.1}), swap {:.1} ms, {:.2} screens filled, {} draws a frame, {} KB of vertices a frame drawn",
                 worst.as_secs_f32() * 1000.0,
                 per_frame(drawing),
                 per_frame(waiting),
                 per_frame(swapping),
                 fill / 600.0 / (WIDTH * HEIGHT) as f32,
                 draws / 600,
+                sent / 1024 / presented.max(1) as usize,
             );
+            sent = 0;
             window_start = now;
             worst = Duration::ZERO;
             presented = 0;

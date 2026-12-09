@@ -173,8 +173,13 @@ pub enum GlFlavor {
     DesktopCore,
 }
 
-/// Floats per vertex: position 2, uv 2, colour 4, position inside the quad 2, quad size 2, corner radius 1, mode 1.
-const STRIDE: usize = 14;
+/// Slots (4 bytes each) per vertex: position 2, uv 2, colour 1 (four bytes, unpacked by the GPU), position inside
+/// the quad 2, quad size 2, corner radius 1, mode 1. A quad is 4 vertices, its two triangles drawn by index: 176
+/// bytes a quad, where 6 vertices of 14 floats were 336 (the vertices go to the GPU each frame drawn, and the TV's
+/// driver takes its time over every megabyte).
+const STRIDE: usize = 11;
+/// Quads in one draw at most: their indices are 16-bit, counted from the draw's first vertex.
+const MAX_QUADS: usize = 16384;
 const MODE_SOLID: f32 = 0.0;
 const MODE_IMAGE: f32 = 1.0;
 const MODE_TEXT: f32 = 2.0;
@@ -274,6 +279,8 @@ pub struct Renderer {
     changed: bool,
     /// the frame just ended was drawn (else the screen still shows the last one, and there's nothing to present)
     pub presented: bool,
+    /// the bytes of vertices the last drawn frame sent the GPU
+    pub vertex_bytes: usize,
     /// draw every frame, the same or not (the simulator, whose screenshots read the frame back)
     pub always_draw: bool,
     pub text: TextAtlas,
@@ -338,13 +345,16 @@ impl Renderer {
             }
             let vbo = gl.create_buffer().map_err(|e| anyhow!(e))?;
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            let stride = (STRIDE * 4) as i32;
-            let mut offset = 0;
-            for (index, size) in [2, 2, 4, 2, 2, 2].iter().enumerate() {
-                gl.enable_vertex_attrib_array(index as u32);
-                gl.vertex_attrib_pointer_f32(index as u32, *size, glow::FLOAT, false, stride, offset);
-                offset += size * 4;
-            }
+            point_attributes(&gl, 0);
+            // two triangles a quad, the same for every frame: 0 1 2, 2 1 3, then 4 5 6, 6 5 7…
+            let indices: Vec<u16> = (0..MAX_QUADS as u16).flat_map(|q| [0, 1, 2, 2, 1, 3].map(|i| q * 4 + i)).collect();
+            let ibo = gl.create_buffer().map_err(|e| anyhow!(e))?;
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ibo));
+            gl.buffer_data_u8_slice(
+                glow::ELEMENT_ARRAY_BUFFER,
+                std::slice::from_raw_parts(indices.as_ptr() as *const u8, indices.len() * 2),
+                glow::STATIC_DRAW,
+            );
             gl.enable(glow::BLEND);
             // coverage adds up as "over" in the alpha channel too: the compositor lays the frame over the video by it,
             // and squaring it (plain SRC_ALPHA blending) let a fade meant to be 80% dark show 64%
@@ -360,7 +370,7 @@ impl Renderer {
                 u_fade,
                 white,
                 current: None,
-                vertices: Vec::with_capacity(STRIDE * 6 * 512),
+                vertices: Vec::with_capacity(STRIDE * 4 * 1024),
                 steps: Vec::new(),
                 batch_start: 0,
                 clear: Color(0.0, 0.0, 0.0, 0.0),
@@ -370,6 +380,7 @@ impl Renderer {
                 last_fb: (0, 0),
                 changed: true,
                 presented: false,
+                vertex_bytes: 0,
                 always_draw: false,
                 text,
                 scale: 1.0,
@@ -441,11 +452,18 @@ impl Renderer {
             gl.active_texture(glow::TEXTURE0);
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&self.vertices), glow::STREAM_DRAW);
+            self.vertex_bytes = bytes(&self.vertices).len();
+            static SHOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *SHOW.get_or_init(|| std::env::var_os("KIPPER_VERTS").is_some()) {
+                eprintln!("verts: {} KB, {} draws", self.vertex_bytes / 1024, self.steps.len());
+            }
             for step in &self.steps {
                 match *step {
                     Step::Draw { texture, first, count } => {
                         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                        gl.draw_arrays(glow::TRIANGLES, first, count);
+                        // the indices count from the batch's first vertex
+                        point_attributes(gl, first);
+                        gl.draw_elements(glow::TRIANGLES, count / 4 * 6, glow::UNSIGNED_SHORT, 0);
                     }
                     Step::Clip(Some([x, y, w, h])) => {
                         gl.enable(glow::SCISSOR_TEST);
@@ -534,10 +552,12 @@ impl Renderer {
             (r.x, r.y + r.h, u0, v1, 0.0, r.h),
             (r.x + r.w, r.y + r.h, u1, v1, r.w, r.h),
         ];
-        for &index in &[0usize, 1, 2, 2, 1, 3] {
-            let (x, y, u, v, lx, ly) = corners[index];
-            let c = colors[index];
-            self.vertices.extend_from_slice(&[x, y, u, v, c.0, c.1, c.2, c.3, lx, ly, r.w, r.h, radius, mode]);
+        // a draw's indices reach so far: past it, a new batch
+        if self.vertices.len() - self.batch_start >= MAX_QUADS * 4 * STRIDE {
+            self.flush();
+        }
+        for (index, &(x, y, u, v, lx, ly)) in corners.iter().enumerate() {
+            self.vertices.extend_from_slice(&[x, y, u, v, pack(colors[index]), lx, ly, r.w, r.h, radius, mode]);
         }
     }
 
@@ -724,6 +744,30 @@ impl Renderer {
         self.changed = true;
         unsafe { self.gl.delete_texture(texture.id) };
     }
+}
+
+/// The vertex attributes, for vertices from `first` on (the start of a batch).
+unsafe fn point_attributes(gl: &glow::Context, first: i32) {
+    let stride = (STRIDE * 4) as i32;
+    let mut offset = first * stride;
+    for (index, size) in [2, 2, 1, 2, 2, 2].iter().enumerate() {
+        unsafe {
+            gl.enable_vertex_attrib_array(index as u32);
+            if index == 2 {
+                // the colour: four bytes, 0 to 255 read as 0 to 1
+                gl.vertex_attrib_pointer_f32(index as u32, 4, glow::UNSIGNED_BYTE, true, stride, offset);
+            } else {
+                gl.vertex_attrib_pointer_f32(index as u32, *size, glow::FLOAT, false, stride, offset);
+            }
+        }
+        offset += size * 4;
+    }
+}
+
+/// A colour as four bytes in one vertex slot (its bits, not a number: it's only ever copied).
+fn pack(c: Color) -> f32 {
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    f32::from_bits(u32::from_le_bytes([byte(c.0), byte(c.1), byte(c.2), byte(c.3)]))
 }
 
 /// A frame's vertices as bytes, for GL and for telling two frames apart.
