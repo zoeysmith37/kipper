@@ -228,7 +228,7 @@ impl UriPlayer {
     pub fn start(url: &str, app_id: &str, window: Option<&str>, from: Duration) -> Result<UriPlayer> {
         api()?;
         let load = payload(url, app_id, window, from);
-        let status = Arc::new(Mutex::new(Status { state: State::Loading, position: from }));
+        let status = Arc::new(Mutex::new(Status { state: State::Loading, position: from, seeks_done: 0 }));
         let (control, controls) = channel();
         let thread_status = status.clone();
         std::thread::Builder::new().name("player".into()).spawn(move || {
@@ -274,6 +274,8 @@ pub struct Message {
     pub video_tracks: Option<u64>,
     /// the pipeline is drawing pictures ("videoInfo": it comes once frames decode)
     pub picture: bool,
+    /// a seek finished ("seekDone")
+    pub seek_done: bool,
     pub load_completed: bool,
     pub ended: bool,
     pub playing: bool,
@@ -302,6 +304,7 @@ pub fn parse(text: &str) -> Message {
         position_ms: json.get("currentTime").and_then(|t| number(t).or_else(|| t.get("currentTime").and_then(number))),
         video_tracks: json.pointer("/sourceInfo/programInfo/0/numVideoTracks").and_then(|n| n.as_u64()),
         picture: json.get("videoInfo").is_some(),
+        seek_done: json.get("seekDone").is_some(),
         load_completed: json.get("loadCompleted").is_some(),
         ended: json.get("endOfStream").is_some(),
         playing: json.get("playing").is_some(),
@@ -498,6 +501,9 @@ fn run(load: &str, controls: Receiver<Control>, status: &Mutex<Status>, from: Du
                     s.state = State::Playing;
                 }
             }
+            if message.seek_done {
+                status.lock().unwrap().seeks_done += 1;
+            }
             if message.playing {
                 set(State::Playing);
             }
@@ -597,7 +603,7 @@ mod tests {
 
     #[test]
     fn a_refused_resume_stays_a_failure_when_the_tv_plays_on_from_the_top() {
-        let status = Mutex::new(Status { state: State::Loading, position: Duration::ZERO });
+        let status = Mutex::new(Status { state: State::Loading, position: Duration::ZERO, seeks_done: 0 });
         set_state(&status, State::Failed("Resume error (702)".into()));
         set_state(&status, State::Playing);
         assert_eq!(status.lock().unwrap().state, State::Failed("Resume error (702)".into()));

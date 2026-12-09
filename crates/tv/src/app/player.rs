@@ -70,7 +70,7 @@ pub(super) mod fake {
         if url.contains("fail") {
             return Err("can't play that".into());
         }
-        let status = Arc::new(Mutex::new(Status { state: State::Playing, position: std::time::Duration::ZERO }));
+        let status = Arc::new(Mutex::new(Status { state: State::Playing, position: std::time::Duration::ZERO, seeks_done: 0 }));
         Ok(Fake { status })
     }
 }
@@ -213,6 +213,43 @@ enum Fallback {
     Convert,
 }
 
+/// A seek sent, waited on.
+struct SeekWait {
+    since: Instant,
+    to: Duration,
+    /// the engine's count of finished seeks when it was sent (`None`: a new stream, which has its own count)
+    done_before: Option<u32>,
+}
+
+/// Longest a seek shows its spinner, landed or not.
+const SPINNER_MAX: Duration = Duration::from_secs(10);
+/// A seek that lands sooner shows no spinner.
+const SPINNER_AFTER: Duration = Duration::from_millis(150);
+
+impl SeekWait {
+    /// The seek is done: the pipeline said so, or it's playing (or paused) near where it was sent.
+    fn landed(&self, status: &kipper_player::Status) -> bool {
+        let said = self.done_before.is_some_and(|before| status.seeks_done > before);
+        let near = (status.position.as_secs_f64() - self.to.as_secs_f64()).abs() < 3.0;
+        let there = matches!(status.state, PlayState::Playing | PlayState::Paused) && near && self.since.elapsed() >= Duration::from_millis(400);
+        said || there || matches!(status.state, PlayState::Failed(_) | PlayState::Ended) || self.since.elapsed() >= SPINNER_MAX
+    }
+}
+
+/// A ring of dots turning, centred on (`x`, `y`): something's on its way.
+fn spinner(ui: &mut Ui, x: f32, y: f32) {
+    ui.gfx.rect(Rect::new(x - 44.0, y - 44.0, 88.0, 88.0), 44.0, Color(0.0, 0.0, 0.0, 0.45));
+    // twelve steps a second: the frames between are the same and aren't drawn
+    let step = (ui.t * 12.0).floor() as usize;
+    for i in 0..10 {
+        let angle = i as f32 / 10.0 * std::f32::consts::TAU;
+        let age = (step + 10 - i % 10) % 10;
+        let alpha = 1.0 - age as f32 / 10.0;
+        let (dx, dy) = (angle.cos() * 26.0, angle.sin() * 26.0);
+        ui.gfx.rect(Rect::new(x + dx - 4.0, y + dy - 4.0, 8.0, 8.0), 4.0, Color(1.0, 1.0, 1.0, 0.25 + 0.75 * alpha));
+    }
+}
+
 /// Files the TV has refused a seek or a resume in, this session: their seeks and resumes go to the server at once.
 static WONT_SEEK: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -254,6 +291,8 @@ pub struct PlayerPage {
     key: u64,
     stream: Option<Stream>,
     engine: Option<Engine>,
+    /// a seek (or a restart) on its way: the spinner shows until the picture is moving where it was sent
+    seeking: Option<SeekWait>,
     /// a stream has been shown in the video window: the next one gets a fresh window (the TV shows a second
     /// pipeline's sound in a used window, but not its picture)
     window_used: bool,
@@ -319,6 +358,7 @@ impl PlayerPage {
             key: next_key(),
             stream: None,
             engine: None,
+            seeking: None,
             window_used: false,
             error: None,
             subtitle: None,
@@ -332,7 +372,7 @@ impl PlayerPage {
             zone: Zone::Controls(1),
             menu: None,
             reported: None,
-            last: kipper_player::Status { state: PlayState::Loading, position: Duration::ZERO },
+            last: kipper_player::Status { state: PlayState::Loading, position: Duration::ZERO, seeks_done: 0 },
             done: false,
             audio: None,
             server_side: false,
@@ -441,6 +481,7 @@ impl PlayerPage {
         self.start_at = Some(at);
         self.last.position = at;
         self.last.state = PlayState::Loading;
+        self.seeking = Some(SeekWait { since: Instant::now(), to: at, done_before: None });
         self.ask(worker, Some(at.as_secs_f64()));
     }
 
@@ -469,6 +510,7 @@ impl PlayerPage {
             self.restart(to, worker);
         } else if let Some(engine) = &self.engine {
             engine.seek(to);
+            self.seeking = Some(SeekWait { since: Instant::now(), to, done_before: Some(self.last.seeks_done) });
             self.seek_retry = Some((Instant::now(), to));
             self.last.position = to;
         }
@@ -1084,6 +1126,9 @@ impl Page for PlayerPage {
                 self.seek_retry = None;
             }
             self.last = status;
+            if self.seeking.as_ref().is_some_and(|wait| wait.landed(&self.last)) {
+                self.seeking = None;
+            }
         }
         let video = self.stream.as_ref().is_some_and(|s| s.video);
         if !video || self.error.is_some() || !cfg!(webos) || self.engine.is_none() {
@@ -1143,6 +1188,13 @@ impl Page for PlayerPage {
                     if cue.top { top += size + 10.0 } else { bottom -= size + 10.0 }
                 }
             }
+        }
+        // a seek on its way: a spinner in the middle (not for the first moments: most seeks land before it'd show)
+        if let Some(wait) = &self.seeking
+            && wait.since.elapsed() >= SPINNER_AFTER
+            && self.error.is_none()
+        {
+            spinner(ui, 960.0, 540.0);
         }
         let state_now = self.last.state.clone();
         // the server hears where it's got to
@@ -1519,6 +1571,20 @@ mod tests {
         av1.copyable = false;
         page.stream = Some(av1);
         assert_eq!(page.fallback_from(Duration::from_secs(5)), Some((Duration::from_secs(5), Fallback::Convert)), "copies of it played sound over black");
+    }
+
+    #[test]
+    fn a_seek_has_landed_when_the_tv_says_or_the_picture_moves_there() {
+        let status = |state: PlayState, secs: u64, done: u32| kipper_player::Status { state, position: Duration::from_secs(secs), seeks_done: done };
+        let sent = SeekWait { since: Instant::now() - Duration::from_secs(1), to: Duration::from_secs(300), done_before: Some(2) };
+        assert!(!sent.landed(&status(PlayState::Playing, 40, 2)), "still where it was");
+        assert!(sent.landed(&status(PlayState::Playing, 40, 3)), "the TV's seekDone");
+        assert!(sent.landed(&status(PlayState::Playing, 301, 2)), "playing there");
+        let restart = SeekWait { since: Instant::now() - Duration::from_secs(1), to: Duration::from_secs(300), done_before: None };
+        assert!(!restart.landed(&status(PlayState::Loading, 300, 0)), "the new stream still loading");
+        assert!(restart.landed(&status(PlayState::Playing, 300, 0)));
+        let stuck = SeekWait { since: Instant::now() - SPINNER_MAX, to: Duration::from_secs(300), done_before: Some(0) };
+        assert!(stuck.landed(&status(PlayState::Loading, 0, 0)), "never for ever");
     }
 
     #[test]

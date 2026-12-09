@@ -54,7 +54,7 @@ impl Mpv {
         }
         command.arg(options.url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         let child = command.spawn().context("mpv isn't installed (the desktop plays through it)")?;
-        let status = Arc::new(Mutex::new(Status { state: State::Loading, position: options.from }));
+        let status = Arc::new(Mutex::new(Status { state: State::Loading, position: options.from, seeks_done: 0 }));
         let socket = Arc::new(Mutex::new(None));
         let (thread_status, thread_socket, thread_path) = (status.clone(), socket.clone(), path.clone());
         std::thread::Builder::new().name("mpv".into()).spawn(move || listen(thread_path, thread_socket, thread_status))?;

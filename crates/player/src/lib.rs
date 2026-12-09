@@ -54,4 +54,6 @@ pub enum State {
 pub struct Status {
     pub state: State,
     pub position: std::time::Duration,
+    /// seeks the pipeline has said it finished (the TV's `seekDone`): a seek sent is done when this moves
+    pub seeks_done: u32,
 }
