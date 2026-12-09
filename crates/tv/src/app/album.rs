@@ -229,7 +229,7 @@ impl Page for AlbumPage {
             None => eyebrow(card.kind).to_string(),
         };
         y += ui.eyebrow(&eyebrow, RIGHT_X, y, 1.0) + 2.0;
-        for line in ui.gfx.wrap(Font::Bold, 72.0, &card.title, width, 2) {
+        for line in ui.gfx.wrap(Font::Bold, 72.0, &card.title, width, 2).iter() {
             ui.gfx.text(Font::Bold, 72.0, RIGHT_X, y, &line, TEXT, Some(width));
             y += 76.0;
         }

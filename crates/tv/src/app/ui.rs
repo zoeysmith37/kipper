@@ -489,7 +489,7 @@ impl Ui<'_> {
             };
             y += if compact { 8.0 } else { 12.0 };
             let lines = self.gfx.wrap(Font::Bold, size, &card.title, view.width, 2);
-            for line in &lines {
+            for line in lines.iter() {
                 self.gfx.text(Font::Bold, size, x, y, line, TEXT.alpha(alpha), Some(view.width));
                 y += size * 1.04;
             }

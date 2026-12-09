@@ -78,7 +78,7 @@ impl Alert {
         y += 44.0;
         if !lines.is_empty() {
             y += 16.0;
-            for line in &lines {
+            for line in lines.iter() {
                 ui.text_centered(Font::Regular, 24.0, 960.0, y, line, MUTED);
                 y += 35.0;
             }

@@ -629,7 +629,7 @@ impl Renderer {
         self.use_texture(atlas.id);
         let ascent = self.text.ascent(font, size);
         let mut width = 0.0;
-        for glyph in &glyphs {
+        for glyph in glyphs.iter() {
             if let Some(cell) = glyph.cell {
                 // on whole screen pixels: a glyph between two pixel rows gets smeared across both
                 let r = Rect::new(self.snap(x + glyph.x + cell.left), self.snap(y + ascent - cell.top), cell.width, cell.height);
@@ -679,7 +679,7 @@ impl Renderer {
     }
 
     /// The lines `text` wraps into at `max_width`, at most `max_lines`.
-    pub fn wrap(&mut self, font: Font, size: f32, text: &str, max_width: f32, max_lines: usize) -> Vec<String> {
+    pub fn wrap(&mut self, font: Font, size: f32, text: &str, max_width: f32, max_lines: usize) -> std::rc::Rc<[String]> {
         self.text.wrap(font, size, text, max_width, max_lines)
     }
 

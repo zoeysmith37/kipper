@@ -3,6 +3,8 @@
 //! the UI needs. Characters Inter lacks come from the fallback fonts (`fallback.rs`).
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 use anyhow::{Result, anyhow};
 use fontdue::{Font as FontFace, FontSettings};
@@ -33,6 +35,15 @@ pub struct Cell {
     pub uv: [f32; 4],
 }
 
+/// A laid-out line in the cache, with what it was laid out for (a hash can collide).
+struct Line {
+    font: Font,
+    px: u32,
+    max: Option<u32>,
+    text: Box<str>,
+    placed: Rc<[Placed]>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Placed {
     pub x: f32,
@@ -55,7 +66,11 @@ pub struct TextAtlas {
     glyphs: HashMap<(Font, char, u32), Glyph>,
     icons: HashMap<(Icon, u32), Option<Cell>>,
     /// paragraphs already wrapped (a frame wraps the same ones as the last, and wrapping measures a line per word)
-    wraps: HashMap<(Font, u32, u32, usize, String), Vec<String>>,
+    /// wrapped paragraphs, by a hash of (font, size, width, lines allowed, text); checked against the text
+    wraps: HashMap<u64, (Box<str>, (Font, u32, u32, usize), Rc<[String]>)>,
+    /// laid-out lines, by a hash of (font, size, width allowed, text): most of a screen's text is the same each
+    /// frame, and laying a line out is a glyph lookup and a kerning lookup a character
+    lines: HashMap<u64, Line>,
     shelf_x: u32,
     shelf_y: u32,
     shelf_h: u32,
@@ -92,6 +107,7 @@ impl TextAtlas {
             glyphs: HashMap::new(),
             icons: HashMap::new(),
             wraps: HashMap::new(),
+            lines: HashMap::new(),
             shelf_x: 0,
             shelf_y: 0,
             shelf_h: 0,
@@ -127,6 +143,7 @@ impl TextAtlas {
         self.glyphs.clear();
         self.icons.clear();
         self.wraps.clear();
+        self.lines.clear();
         self.pixels.iter_mut().for_each(|p| *p = 0);
         self.shelf_x = 0;
         self.shelf_y = 0;
@@ -244,8 +261,33 @@ impl TextAtlas {
         self.faces[face_index(font)].horizontal_kern(left, right, px).unwrap_or(0.0) / self.scale
     }
 
-    /// Glyph positions for one line, cut with "…" when it's wider than `max_width`.
-    pub fn layout_line(&mut self, font: Font, size: f32, text: &str, max_width: Option<f32>) -> Vec<Placed> {
+    /// Glyph positions for one line, cut with "…" when it's wider than `max_width` (laid out once, then cached).
+    pub fn layout_line(&mut self, font: Font, size: f32, text: &str, max_width: Option<f32>) -> Rc<[Placed]> {
+        let px = self.px(size);
+        let max = max_width.map(f32::to_bits);
+        let key = {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (font, px, max, text).hash(&mut hasher);
+            hasher.finish()
+        };
+        if let Some(line) = self.lines.get(&key)
+            && line.font == font
+            && line.px == px
+            && line.max == max
+            && &*line.text == text
+        {
+            return line.placed.clone();
+        }
+        let placed: Rc<[Placed]> = self.layout_now(font, size, text, max_width).into();
+        // a bound on it: lines that change every frame (a clock, a position) don't pile up
+        if self.lines.len() >= 4096 {
+            self.lines.clear();
+        }
+        self.lines.insert(key, Line { font, px, max, text: text.into(), placed: placed.clone() });
+        placed
+    }
+
+    fn layout_now(&mut self, font: Font, size: f32, text: &str, max_width: Option<f32>) -> Vec<Placed> {
         let mut placed = Vec::with_capacity(text.len());
         let mut x = 0.0;
         let mut previous: Option<char> = None;
@@ -279,16 +321,24 @@ impl TextAtlas {
     }
 
     /// Greedy word wrap; the last allowed line keeps the rest (and gets cut with an ellipsis when drawn).
-    pub fn wrap(&mut self, font: Font, size: f32, text: &str, max_width: f32, max_lines: usize) -> Vec<String> {
-        let key = (font, self.px(size), max_width.round() as u32, max_lines, text.to_string());
-        if let Some(lines) = self.wraps.get(&key) {
+    pub fn wrap(&mut self, font: Font, size: f32, text: &str, max_width: f32, max_lines: usize) -> Rc<[String]> {
+        let shape = (font, self.px(size), max_width.round() as u32, max_lines);
+        let key = {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (shape, text).hash(&mut hasher);
+            hasher.finish()
+        };
+        if let Some((cached, cached_shape, lines)) = self.wraps.get(&key)
+            && &**cached == text
+            && *cached_shape == shape
+        {
             return lines.clone();
         }
-        let lines = self.wrap_now(font, size, text, max_width, max_lines);
+        let lines: Rc<[String]> = self.wrap_now(font, size, text, max_width, max_lines).into();
         if self.wraps.len() >= 512 {
             self.wraps.clear();
         }
-        self.wraps.insert(key, lines.clone());
+        self.wraps.insert(key, (text.into(), shape, lines.clone()));
         lines
     }
 
