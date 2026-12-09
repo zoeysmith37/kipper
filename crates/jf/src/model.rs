@@ -10,7 +10,9 @@ use crate::dto::Item;
 /// Picture width 16:9 cards ask for, in UI pixels (cards are 384-420 wide on the 1920x1080 UI).
 pub const CARD_IMAGE_WIDTH: u32 = 420;
 /// Picture width for a full-screen backdrop, in UI pixels.
-pub const BACKDROP_WIDTH: u32 = 1920;
+/// Backdrops lie under shading and gradients: 1280 wide looks the same as 1920 there, and decodes in under half the
+/// time on the TV (a 1920 one took most of a second, holding up the posters around it).
+pub const BACKDROP_WIDTH: u32 = 1280;
 /// Picture width for a 2:3 poster or a square cover in a grid, in UI pixels.
 pub const POSTER_WIDTH: u32 = 320;
 /// Picture width for a title logo, in UI pixels (the widest logo box).

@@ -661,6 +661,9 @@ fn splits(before: &[usize]) -> usize {
     before.windows(2).filter(|pair| pair[1] != pair[0]).count()
 }
 
+/// How long the focus rests on a title before its backdrop is asked for.
+const BACKDROP_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// What a grid page is.
 #[derive(Clone, Debug, PartialEq)]
 enum Kind2 {
@@ -728,6 +731,9 @@ pub struct GridPage {
     letter_keys: Vec<u64>,
     letter_counts: Vec<Option<usize>>,
     sections_for: Option<u64>,
+    /// the focused title and since when (its backdrop shows once the focus rests), and the backdrop shown
+    backdrop_focus: Option<(String, std::time::Instant)>,
+    backdrop_shown: Option<(Option<String>, Option<String>)>,
     /// the server's sort names compare as small letters (learnt from the counts): the rail asks that way too
     small_names: bool,
 }
@@ -799,6 +805,8 @@ impl GridPage {
             letter_keys: Vec::new(),
             letter_counts: Vec::new(),
             sections_for: None,
+            backdrop_focus: None,
+            backdrop_shown: None,
             small_names: false,
         };
         if let Some(kind) = page.view_kind() {
@@ -1420,9 +1428,20 @@ impl Page for GridPage {
             }
             // the focused title's backdrop, top right, fading into the page
             let focused_card = if self.shelves_live() { self.shelves.focused() } else { self.grid.focused() };
+            // the backdrop follows the focus once it rests: scrolling past titles asks for none of theirs (each is a
+            // decode of most of a second on the TV, and the posters coming into view would wait behind them)
             if let Some(card) = focused_card {
+                let now = std::time::Instant::now();
+                if self.backdrop_focus.as_ref().is_none_or(|(id, _)| *id != card.id) {
+                    self.backdrop_focus = Some((card.id.clone(), now));
+                }
+                if self.backdrop_focus.as_ref().is_some_and(|(_, since)| now - *since >= BACKDROP_SETTLE) || self.backdrop_shown.is_none() {
+                    self.backdrop_shown = Some((card.backdrop.clone(), card.blur.clone()));
+                }
+            }
+            if let Some((backdrop, blur)) = self.backdrop_shown.clone() {
                 let r = Rect::new(740.0, 0.0, 1180.0, 520.0);
-                ui.picture_blurred(card.backdrop.as_deref(), card.blur.as_deref(), r, 0.0, 1.0, 1280);
+                ui.picture_blurred(backdrop.as_deref(), blur.as_deref(), r, 0.0, 1.0, 1280);
                 ui.gfx.gradient(r, BG, Color(BG.0, BG.1, BG.2, 0.45), false);
                 ui.gfx.gradient(Rect::new(0.0, 200.0, 1920.0, 320.0), Color(BG.0, BG.1, BG.2, 0.0), BG, true);
             }

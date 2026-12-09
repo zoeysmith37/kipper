@@ -226,6 +226,8 @@ struct Shared {
     decoding: Semaphore,
     /// pictures asked ahead of time get one core of their own, so they never hold up what's on screen
     background: Semaphore,
+    /// backdrops on screen: one at a time, beside the posters' lanes
+    wide: Semaphore,
     /// the last [`Command::Download`]: an earlier one stops when it sees it changed
     downloads: AtomicU64,
     /// bumped when a Quick Connect code is asked for or left: an older poll stops
@@ -265,6 +267,7 @@ impl Worker {
                         events: EventSender(events),
                         decoding: Semaphore::new(3),
                         background: Semaphore::new(1),
+                        wide: Semaphore::new(1),
                         downloads: AtomicU64::new(0),
                         quick_connect: AtomicU64::new(0),
                     });
@@ -963,6 +966,21 @@ fn trim_images(dir: &std::path::Path) {
     }
 }
 
+/// Pictures this wide or wider are backdrops: their own decode lane.
+const WIDE: u32 = 1000;
+
+/// A server picture's address asking for `width` where it asked for more (`fillWidth`), so the server sends what's
+/// drawn rather than the TV decoding more and shrinking it.
+fn narrower(url: &str, width: u32) -> String {
+    let Some(at) = url.find("fillWidth=") else { return url.to_string() };
+    let from = at + "fillWidth=".len();
+    let end = url[from..].find('&').map_or(url.len(), |i| from + i);
+    match url[from..end].parse::<u32>() {
+        Ok(asked) if width < asked => format!("{}{width}{}", &url[..from], &url[end..]),
+        _ => url.to_string(),
+    }
+}
+
 /// A picture from the disk cache or the network (or painted, for the demo), decoded and shrunk to `max_width`.
 async fn picture(shared: &Shared, url: &str, max_width: u32, soon: bool) -> Result<(u32, u32, PixelFormat, Vec<u8>)> {
     if let Some(spec) = url.strip_prefix("demo:") {
@@ -970,9 +988,15 @@ async fn picture(shared: &Shared, url: &str, max_width: u32, soon: bool) -> Resu
         return tokio::task::spawn_blocking(move || demo_picture(&spec, max_width)).await?;
     }
     let started = std::time::Instant::now();
-    let (bytes, cached) = picture_bytes(shared, url).await?;
+    // the server makes it the size it's drawn: a smaller decode (a 1920 backdrop took the TV most of a second)
+    let (bytes, cached) = picture_bytes(shared, &narrower(url, max_width)).await?;
     let fetched = started.elapsed();
-    let _permit = if soon { shared.decoding.acquire().await? } else { shared.background.acquire().await? };
+    // wide pictures (backdrops) decode in a lane of their own: posters coming into view never wait behind them
+    let _permit = match (soon, max_width >= WIDE) {
+        (true, true) => shared.wide.acquire().await?,
+        (true, false) => shared.decoding.acquire().await?,
+        (false, _) => shared.background.acquire().await?,
+    };
     tokio::task::spawn_blocking(move || -> Result<(u32, u32, PixelFormat, Vec<u8>)> {
         let t0 = std::time::Instant::now();
         let mut image = image::load_from_memory(&bytes).context("decoding")?;
@@ -1082,6 +1106,16 @@ fn rgb565_dithered(rgb: &image::RgbImage) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_picture_is_asked_of_the_server_at_the_width_drawn() {
+        let url = "http://nas/Items/x/Images/Backdrop/0?tag=t&fillWidth=1920&quality=90";
+        assert_eq!(narrower(url, 1280), "http://nas/Items/x/Images/Backdrop/0?tag=t&fillWidth=1280&quality=90");
+        assert_eq!(narrower(url, 3840), url, "never wider than asked");
+        assert_eq!(narrower("http://nas/a?fillWidth=420", 300), "http://nas/a?fillWidth=300");
+        assert_eq!(narrower("demo:x", 300), "demo:x");
+    }
+
     use super::*;
 
     #[test]
