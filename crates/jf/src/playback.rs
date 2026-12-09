@@ -429,7 +429,7 @@ impl Client {
             body["MaxStreamingBitrate"] = bitrate.into();
             body["DeviceProfile"]["MaxStreamingBitrate"] = bitrate.into();
         }
-        let start_ticks = start.map_or(0, |s| (s.max(0.0) * TICKS) as i64);
+        let mut start_ticks = start.map_or(0, |s| (s.max(0.0) * TICKS) as i64);
         if start_ticks > 0 {
             body["StartTimeTicks"] = start_ticks.into();
         }
@@ -483,6 +483,16 @@ impl Client {
         }
         let session = info.play_session_id.unwrap_or_default();
         let video = source.media_streams.iter().any(|s| s.kind == "Video");
+        // an AV1 MKV's copy starts at a true key frame: from a marked point that isn't one, the TV plays sound over black
+        let av1 = source.media_streams.iter().any(|s| s.kind == "Video" && s.codec.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("av1")));
+        let mkv = source.container.as_deref().is_some_and(|c| c.split(',').any(|c| c == "mkv" || c == "matroska"));
+        if remux && av1 && mkv && start_ticks > 0
+            && let Some(key) = self.av1_key_before(item_id, &source.id, start_ticks as f64 / TICKS).await
+        {
+            // a hair past it: the server's copy starts at the marked point at or before the time asked, and rounding
+            // mustn't land it on the one before
+            start_ticks = ((key + 0.05) * TICKS) as i64;
+        }
         let (url, method) = if remux && video {
             (remux_url(&item_id, &source, &session, &self.device.id, audio_index, start_ticks), PlayMethod::Transcode)
         } else if direct && (source.supports_direct_play || source.supports_direct_stream) {

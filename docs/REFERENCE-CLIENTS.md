@@ -43,3 +43,13 @@ the server can't be made to stream what the TV won't seek in.
 `[Trix] CITY THE ANIMATION - 09 (WEB 1080p AV1 Opus)`: the TV reports it `seekable: true, trickable: true`, then
 answers a resume with `702 Resume error` and every seek, even 11 s in, with `700 seek Failure`. That's the TV's
 reader failing on this file, not how Kipper asks, so the fix is the server streaming it from where it's wanted.
+
+### Sound over black after a copy (and why)
+
+With the copy in MP4, the TV reports `videoInfo` (its decoder started) within two seconds every time, plays sound and
+reports no error, yet the picture stays black for seconds or for good. The likely reason: the file is "open GOP".
+Its marked seek points are intra-only frames, which a decoder can't start from, so a copy started at one shows
+nothing until the next true key frame. The TV's own seeks in the file failing (700) fits the same cause. Kipper now
+reads the file's Cues and the frames they mark (range requests, a few kilobytes each) and starts the copy at the last
+true key frame before the time wanted (`crates/jf/src/keyframes.rs`). The log says what it found:
+`keyframes: from 331.2 s for 339.2 s (marked points: 339.0 s IntraOnly, 331.2 s Key)`.
