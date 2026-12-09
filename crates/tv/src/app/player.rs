@@ -328,6 +328,11 @@ pub struct PlayerPage {
     remux: bool,
     /// when the episode after this one was asked for, until the answer comes
     next_asked: Option<Instant>,
+    /// the key of this item's own answers (its skippable parts, its neighbours): one an item, kept through restarts
+    /// of its stream, which each take a new `key`
+    item_key: u64,
+    /// this item's own answers were asked for
+    item_asked: bool,
     /// the last scrub step, to speed up held arrows
     scrub_step: Option<(Instant, f64)>,
     segments: Vec<Segment>,
@@ -381,6 +386,8 @@ impl PlayerPage {
             started: false,
             remux: false,
             next_asked: None,
+            item_key: next_key(),
+            item_asked: false,
             scrub_step: None,
             segments: Vec::new(),
             next_card: None,
@@ -660,6 +667,9 @@ impl PlayerPage {
         self.up_next_until = None;
         self.seek_retry = None;
         self.next_asked = None;
+        self.item_key = next_key();
+        self.item_asked = false;
+        self.seeking = None;
         self.cues = None;
         self.ass = None;
         self.subtitle = None;
@@ -908,11 +918,11 @@ impl Page for PlayerPage {
                         self.ask(env.worker, Some(wanted));
                         return;
                     }
-                    let first = self.segments.is_empty() && self.next_card.is_none();
-                    if first {
-                        env.worker.send(Command::Segments { key: self.key, item_id: stream.item_id.clone() });
+                    if !self.item_asked {
+                        self.item_asked = true;
+                        env.worker.send(Command::Segments { key: self.item_key, item_id: stream.item_id.clone() });
                         if let (Kind::Episode, Some(series)) = (self.card().kind, self.card().series_id.clone()) {
-                            env.worker.send(Command::NextEpisode { key: self.key, series_id: series, item_id: stream.item_id.clone() });
+                            env.worker.send(Command::NextEpisode { key: self.item_key, series_id: series, item_id: stream.item_id.clone() });
                             self.next_asked = Some(Instant::now());
                         }
                     }
@@ -955,11 +965,11 @@ impl Page for PlayerPage {
                     }
                 }
             }
-            Event::Segments { key, segments } if *key == self.key => {
+            Event::Segments { key, segments } if *key == self.item_key => {
                 eprintln!("player: {} skippable part(s): {:?}", segments.len(), segments.iter().map(|s| s.kind.as_str()).collect::<Vec<_>>());
                 self.segments = segments.clone();
             }
-            Event::NextEpisode { key, card, previous } if *key == self.key => {
+            Event::NextEpisode { key, card, previous } if *key == self.item_key => {
                 self.next_card = card.as_deref().cloned();
                 self.prev_card = previous.as_deref().cloned();
                 self.next_asked = None;
@@ -1523,6 +1533,57 @@ mod tests {
         assert_eq!(reports(&mut commands), vec![Phase::Start, Phase::Stopped]);
     }
 
+    /// The episode's own answers (skippable parts, its neighbours) belong to the episode, not to one stream of it:
+    /// a restart while they're on their way (a seek in a server stream, the TV refusing a resume) mustn't lose them.
+    #[test]
+    fn a_restart_doesnt_lose_the_episodes_segments_or_neighbours() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let mut state = crate::app::testing::state();
+        let mut env = Env { worker: &worker, state: &mut state };
+        let episode = Card { id: "e1".into(), kind: Kind::Episode, series_id: Some("s".into()), ..Default::default() };
+        let mut page = PlayerPage::new(vec![episode], 0);
+        page.shown(&mut env);
+        let key = page.key;
+        page.event(&Event::Stream { key, stream: Ok(Box::new(stream(PlayMethod::Transcode))) }, &mut env);
+        let (mut seg_key, mut next_key) = (None, None);
+        for command in crate::app::testing::sent(&mut commands) {
+            match command {
+                Command::Segments { key, .. } => seg_key = Some(key),
+                Command::NextEpisode { key, .. } => next_key = Some(key),
+                _ => {}
+            }
+        }
+        let (seg_key, next_key) = (seg_key.expect("segments asked"), next_key.expect("next episode asked"));
+        page.event(&Event::Segments { key: seg_key, segments: vec![Segment { kind: "Intro".into(), start_secs: 60.0, end_secs: 150.0 }] }, &mut env);
+        // a seek in the server's stream: it starts again, and the next episode's answer comes after
+        page.seek_to(Duration::from_secs(300), &worker);
+        let next = Card { id: "e2".into(), kind: Kind::Episode, series_id: Some("s".into()), ..Default::default() };
+        page.event(&Event::NextEpisode { key: next_key, card: Some(Box::new(next)), previous: None }, &mut env);
+        let key = page.key;
+        page.event(&Event::Stream { key, stream: Ok(Box::new(Stream { offset_secs: 300.0, ..stream(PlayMethod::Transcode) })) }, &mut env);
+        assert_eq!(page.next_card.as_ref().map(|c| c.id.as_str()), Some("e2"), "the next episode is still known after the restart");
+        assert_eq!(page.segments.len(), 1, "the intro is still known");
+        let again = crate::app::testing::sent(&mut commands).into_iter().filter(|c| matches!(c, Command::Segments { .. } | Command::NextEpisode { .. })).count();
+        assert_eq!(again, 0, "asked once an episode");
+    }
+
+    /// A seek's spinner is for that stream: the next item doesn't start under it.
+    #[test]
+    fn the_next_item_doesnt_inherit_a_seek_spinner() {
+        let (worker, _commands, _events) = Worker::detached();
+        let mut state = crate::app::testing::state();
+        let mut env = Env { worker: &worker, state: &mut state };
+        let cards = vec![Card { id: "e1".into(), ..Default::default() }, Card { id: "e2".into(), ..Default::default() }];
+        let mut page = PlayerPage::new(cards, 0);
+        page.shown(&mut env);
+        let key = page.key;
+        page.event(&Event::Stream { key, stream: Ok(Box::new(stream(PlayMethod::Transcode))) }, &mut env);
+        page.seek_to(Duration::from_secs(600), &worker);
+        assert!(page.seeking.is_some());
+        page.next(&mut env);
+        assert!(page.seeking.is_none(), "the spinner went with the item it was for");
+    }
+
     #[test]
     fn an_episode_that_ends_before_the_next_is_known_waits_for_it() {
         let (worker, _commands, _events) = Worker::detached();
@@ -1538,7 +1599,7 @@ mod tests {
         page.tick(&mut env);
         assert!(!page.finished(), "the player doesn't close while the next episode may be on its way");
         let next = Card { id: "e2".into(), kind: Kind::Episode, series_id: Some("s".into()), ..Default::default() };
-        page.event(&Event::NextEpisode { key, card: Some(Box::new(next)), previous: None }, &mut env);
+        page.event(&Event::NextEpisode { key: page.item_key, card: Some(Box::new(next)), previous: None }, &mut env);
         page.tick(&mut env);
         assert!(page.up_next_until.is_some(), "Up next counts down");
     }
@@ -1654,7 +1715,7 @@ mod tests {
         page.event(&Event::Stream { key, stream: Ok(Box::new(stream(PlayMethod::DirectPlay))) }, &mut env);
         page.audio = Some(3);
         let before = Card { id: "e1".into(), kind: Kind::Episode, series_id: Some("s".into()), ..Default::default() };
-        page.event(&Event::NextEpisode { key, card: None, previous: Some(Box::new(before)) }, &mut env);
+        page.event(&Event::NextEpisode { key: page.item_key, card: None, previous: Some(Box::new(before)) }, &mut env);
         assert!(page.buttons().contains(&Button::PrevEpisode));
         crate::app::testing::sent(&mut commands);
         page.play_previous_episode(&mut env);

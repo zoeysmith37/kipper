@@ -962,10 +962,20 @@ impl GridPage {
     /// A letter's count came: once every letter's has, the sections are known.
     fn letter_counted(&mut self, index: usize, before: usize) {
         self.letter_counts[index] = Some(before);
+        self.place_sections();
+    }
+
+    /// The sections, once every letter's count and the list's length (from its first page) are known: either can
+    /// come last.
+    fn place_sections(&mut self) {
+        if self.sections_for != Some(self.grid.key) {
+            return;
+        }
+        let Some(total) = self.grid.total else { return };
         if let Some(counts) = self.letter_counts.iter().copied().collect::<Option<Vec<usize>>>() {
             let (capitals, small) = counts.split_at(LETTERS.len());
             self.small_names = splits(small) > splits(capitals);
-            self.grid.sections = sections_of(if self.small_names { small } else { capitals }, self.grid.total.unwrap_or(usize::MAX));
+            self.grid.sections = sections_of(if self.small_names { small } else { capitals }, total);
         }
     }
 
@@ -1210,6 +1220,9 @@ impl Page for GridPage {
             other => {
                 if !self.shelves.event(other) {
                     self.grid.event(other);
+                    if matches!(other, Event::Grid { key, .. } if *key == self.grid.key) && self.grid.sections.is_empty() {
+                        self.place_sections();
+                    }
                 }
             }
         }
@@ -1777,6 +1790,22 @@ mod tests {
         page.ask_letters(&worker);
         assert!(answer_letters(&mut page, &mut commands, &names) > 0, "the new list asks for its letters again");
         assert_eq!(page.grid.sections.len(), 4, "and splits into sections again");
+    }
+
+    /// The letters' counts are small answers and can all come before the list's first page (which says how long
+    /// it is): the sections wait for both, rather than guess an end and keep the empty letters after the last name.
+    #[test]
+    fn sections_wait_for_the_lists_length_when_the_counts_come_first() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let names = ["apple", "avocado", "banana", "cherry", "date"];
+        let mut page = GridPage::tab(Tab::Movies);
+        page.apply_view(View::Sections);
+        page.ask_letters(&worker);
+        answer_letters(&mut page, &mut commands, &names);
+        let mut state = crate::app::testing::state();
+        let mut env = Env { worker: &worker, state: &mut state };
+        page.event(&Event::Grid { key: page.grid.key, start: 0, page: kipper_jf::api::Page { total: 5, cards: Vec::new() } }, &mut env);
+        assert_eq!(page.grid.sections, [(0, "A"), (2, "B"), (3, "C"), (4, "D")], "no empty letters after the last name");
     }
 
     #[test]

@@ -132,44 +132,57 @@ The fields behind the states are `queue`, `at`, `key`, `stream`, `engine`, `stat
 
 ### 3.2 Player page (`app/player.rs`, `PlayerPage`)
 
-The fields behind the states are `key`, `stream`, `engine`, `error`, `last` (the engine's status), `start_at`, `seek_retry`, `server_side`, `started`, `next_card`, `next_asked`, `up_next_until`, `done`, and the controls (`zone`, `menu`).
+The fields behind the states are `key` (this stream's answers), `item_key` (this item's own answers: segments, neighbours), `stream`, `engine`, `error`, `last` (the engine's status, with `seeks_done`), `start_at`, `seek_retry`, `seeking` (`SeekWait`), `remux` and `server_side` (how the server streams it), `window_used`, `started`, `item_asked`, `next_card`, `next_asked`, `up_next_until`, `done`, and the controls (`zone`, `menu`). One global sits beside them: `WONT_SEEK`, the files the TV has refused to resume or seek in this session.
+
+How a stream is made, as the fields say it:
+
+| `remux` | `server_side` | `stream.method` | What plays |
+|---|---|---|---|
+| false | false | DirectPlay / DirectStream | the TV plays the file itself |
+| true | false | Transcode | the server **copies** the video (h264, hevc, mpeg2) into progressive MPEG-TS from the time asked |
+| false | true | Transcode | the server **converts** it to H.264 in MPEG-TS from the time asked |
+| true | true | never: `to_server` and the fallback set one and clear the other | |
 
 | State | Fields |
 |---|---|
 | **Requesting** | `stream` None, a `Stream` with `key` on its way |
-| **Waiting for window** (TV) | `stream` Some, `engine` None, no error |
+| **Waiting for window** (TV) | `stream` Some, `engine` None, no error. A stream after the first in this window renews it first (`window_used`) |
 | **Playing / Paused / Buffering** | `engine` Some (`last.state` says which) |
+| **Seek on its way** | `seeking` Some until the pipeline says it's done (`seeks_done` passes `done_before`), it plays near the target, it fails or ends, or 10 s. The spinner shows after 150 ms |
 | **Seek on probation** | `seek_retry = Some((when, to))` for 30 s (`SEEK_PROBATION`) after a seek or a resumed start in a direct play |
-| **Restarting** | `restart(at)`: engine dropped, `stream` None, new key; a transcode seek, an audio or quality change, or the seek-refusal fallback |
+| **Restarting** | `restart(at)`: engine dropped, `stream` None, new `key`, `seeking` from `at`; a seek in a server stream, a seek the TV won't do, an audio or quality change, or the fallback |
 | **Up next** | `engine` None, `up_next_until` Some (10 s countdown, or a day when it waits for OK) |
 | **Error** | `error` Some |
 | **Done** | `done`; the app closes the page at the end of the frame |
 
 | From | Trigger | To | Side effects |
 |---|---|---|---|
-| Requesting | `Stream` Ok, a transcode that should start part-way | Requesting | asked again from that time (new key) |
-| Requesting | `Stream` Ok | Waiting / Playing | segments asked for (media segments, else chapter names); the next episode asked for (`next_asked`); subtitle picked; **Start report (`started = true`)** |
+| Requesting | `Stream` Ok, a server stream that should start part-way but came from 0 | Requesting | asked again from that time (new key) |
+| Requesting (a direct play of a file that `seeks_on_server`: AV1/VP9, or on `WONT_SEEK`, resuming part-way) | `Stream` Ok | Requesting | `to_server(copyable)`: a copy if the video can be copied, else converted |
+| Requesting | `Stream` Ok | Waiting / Playing | **once an item** (`item_asked`): segments and the next episode asked for with `item_key`; subtitle picked; **Start report (`started = true`)** |
 | Requesting | `Stream` Err | Error | |
-| Waiting | the video window's id arrives | Playing | engine opens |
-| Playing | seek in a transcode / audio / quality | Restarting → Requesting | **Stopped report if `started`** |
-| Playing (a direct play) | engine Failed | Restarting (the server **copies** it: `remux`) | from the seek target if one is on probation, else from where it stopped (`fallback_from`); the file goes on `WONT_SEEK` |
-| Playing (the server's copy) | engine Failed | Restarting (the server **converts** it: `server_side`, HLS) | |
-| Playing (converted, or a transcode from the start) | engine Failed | Error (once) | an HLS stream's playlist, variant and first segment are fetched for the log (`ProbeHls`) |
-| Requesting (a direct play of a file on `WONT_SEEK`, resuming part-way) | `Stream` Ok | Requesting (the server's copy from there) | |
-| Playing (a direct play of a file on `WONT_SEEK`) | seek | Restarting (the server's copy from there) | |
+| Waiting | the video window's id arrives (a fresh one if `window_used`) | Playing | engine opens; `window_used` set |
+| Playing (a server stream) | seek, audio, quality | Restarting → Requesting | **Stopped report if `started`** |
+| Playing (a direct play that `seeks_on_server`) | seek | Restarting (the server's copy, or its conversion if not `copyable`) | |
+| Playing (a direct play) | seek | Seek on its way + probation | `engine.seek` |
+| Playing (a direct play) | engine Failed | Restarting: copied (`remux`), or converted at once if not `copyable` | from the seek target if one is on probation, else from where it stopped; the file goes on `WONT_SEEK` |
+| Playing (the server's copy) | engine Failed | Restarting (converted: `server_side`) | |
+| Playing (converted) | engine Failed | Error (once) | |
 | Playing | Ended, next episode known | Up next | stop (Stopped report) |
 | Playing | Ended, **next episode still being asked for (< 15 s)** | Playing (waits) | |
-| Playing | Ended, more in the queue | Requesting (next item) | stop |
+| Playing | Ended, more in the queue | Requesting (next item: `load_current` clears the item's state, `seeking` and `item_key` included) | stop |
 | Playing | Ended, nothing after | Done | stop |
 | Up next | countdown ends or OK | Requesting (next episode) | |
-| Playing | Previous episode (known once `NextEpisode` answers with `previous`) | Requesting (that episode, in this one's place) | stop |
+| Playing | Previous episode | Requesting (that episode, in this one's place) | stop |
 | Up next / Error / Playing | Back | Done / popped | stop |
 | any | **`closing`** (any pop or clear) | gone | stop |
 
 **Invariants.**
 - **V1:** every Start the server was sent gets a Stopped. `started` tracks it, and `stop` and `restart` report Stopped when `started` is set, whether or not an engine ever opened.
-- **V2:** replies for an old key (after a restart, or for the next item) are ignored.
+- **V2:** a stream's replies for an old `key` (after a restart, or for the next item) are ignored. An item's own replies use `item_key`, which a restart keeps and only the next item replaces (H1).
 - **V3:** the player never closes because it heard about the next episode late.
+- **V4:** never both `remux` and `server_side`. A file whose video can't be copied (`!copyable`) never goes to the copy.
+- **V5:** nothing of one item's seek (`seeking`, `seek_retry`) carries to the next (H4).
 
 ### 3.3 The TV's media pipeline (`player/src/uri.rs`)
 
@@ -179,9 +192,9 @@ Each `UriPlayer` runs on its own thread: register on the bus → `load` → play
 
 **U1 (invariant):** one player thread holds the pipeline at a time. A new player waits (up to 3 s) in `take_pipeline` until the last one has unloaded and left the bus, and it doesn't load at all if it was stopped while waiting.
 
-### 3.4 Video window (TV, `platform::want_video_window`)
+### 3.4 Video window (TV, `platform::want_video_window`, `renew_video_window`)
 
-A flag, wanted or not. The player wants it while a video stream is opening or playing. `PlayerPage::stop` lets it go, and `closing` makes sure that happens on every way out (P1).
+Wanted or not, plus the compositor's id once assigned. The player wants it while a video stream is opening or playing. `PlayerPage::stop` lets it go, and `closing` makes sure that happens on every way out (P1). The TV ties a window's picture to the first pipeline shown in it, so every stream after the first in one window (`window_used`) asks for a renewal: the platform loop destroys the window and exports a new one, and the engine opens once the new id comes. A renewal asked for after the window was already let go just finds nothing to destroy.
 
 ---
 
@@ -192,7 +205,9 @@ A flag, wanted or not. The player wants it while a video stream is opening or pl
 | **Home** (`home.rs`) | Unrequested → Requesting(`key`) → Loaded(`specs`, `all`) or Failed(`failures`, `retry_at`) → Requesting | Rows from an old `key` are dropped. After a settings change, the rows are rebuilt only if the visible order or the hidden set changed |
 | **Feed row** (`feed.rs`) | Unrequested → Requested → Loaded, or Failed(`retry_at`) → Unrequested | Only rows near the one in view are asked for. A row that has loaded never goes back to Failed |
 | **Show page** (`show.rs`) | the series: Loading → Loaded or Failed; a season list: unrequested / requested / loaded / retrying (`list_retry`); the shelf: none / Similar / Cast / Extras / Collection, each Loading(`key`) or Loaded | The shelf's key is its own. Cast and Extras arrive with the page, so they never wait. Pressing the open shelf again goes back to the episodes (a series) or to More like this (a film) |
-| **Grid** (`grid.rs`) | pages by `key`; a new query replaces the key. Focus zones: `Header(i)` and `Pills` make up the side bar (one list, top to bottom), and `Grid` | Left from the grid's first column goes to the side bar from any row, to the place it was left from (`side_return`). Up from the first row goes to the top bar. Up from the top of the side bar goes to the top bar; Right, or Down past its end, goes back to the grid |
+| **Grid** (`grid.rs`) | pages by `key`; a new query replaces the key. Focus zones: `Header(i)` and `Pills` make up the side bar, and `Grid`. **View**: Grid, Sections, Pages, Shelves or List, saved per kind of library (`settings.views`), re-applied on `shown` only when the saved one changed (`view_loaded`); See all from a shelf shows Grid until changed back. **Sections**: asked for once a grid key (`sections_for`), 2 × 27 letter counts (`letter_keys`), placed once every count **and** the list's length are known (`place_sections`) | Left from the grid's first column goes to the side bar from any row (`side_return`). Up from the first row, or the top of the side bar, goes to the top bar. Counts for an old key are ignored (new `letter_keys`). Sections never end with letters after the last name (H2) |
+| **Shelves** (`shelves.rs`) | made for (genres, filters) (`made_for`): one shelf a genre, each with its own key, asked for when near the view; Loaded or failed (shown empty) | The same genres and filters keep the shelves as they are |
+| **Text caches** (`gfx/text.rs`) | glyphs, lines and wraps, cleared together whenever the atlas starts over (full, or a new scale); `resets` counts them | A line kept in the cache never points at a part of the atlas since wiped (H3). Lines already drawn in the frame the atlas fills are wrong for that one frame |
 | **Settings** | browsing, or a row's options open (`open: Some((row, focus, scroll))`) | Home rows are listed by their place in the order chosen |
 | **Picture** (`images.rs`) | absent → `Pending{tries}` → `Ready` or `Failed{at, tries}` → `Pending` (backoff 2 s × 2^tries, 3 tries at most) | Ready pictures are evicted least-recently-used |
 | **Collections cache** (`jf/api.rs`) | empty → filled for one server address | Filled once per session per address |
@@ -214,15 +229,20 @@ The issues below are grouped by the fix they share. GitHub issues couldn't be op
 | **C2** | Medium | The server ends up with a different favourite or watched state from the screen. A Progress report lands after Stopped and the item looks still playing | Every command was its own task, so two quick toggles, or a Progress and a Stopped close together, could reach the server in either order | Fixed: ordered lane | `worker::tests::writes_to_the_server_run_in_the_order_asked`, `…reports_toggles_and_signing_out_take_the_ordered_lane` |
 | **D1** | Low | The last episode in the queue closes the player even though another episode follows | The episode ends (a short one, or a slow server) before `NextEpisode` answers. `tick` saw no `next_card` and closed | Fixed: waits up to 15 s while `next_asked` | `player::tests::an_episode_that_ends_before_the_next_is_known_waits_for_it` |
 | **E1** | Low | Quick Connect signs in after the person left the code screen | The approval was noticed, then `authenticate_with_quick_connect` was awaited without checking the generation again | Fixed by inspection: the generation is checked before signing in | none (needs an HTTP server; noted) |
-| **F1** | Medium | A direct-played file whose seek the TV refuses slowly (more than 10 s, as with a large AV1 MKV over the network) shows "-1 unknown error" instead of going server-side | The fallback only covered failures within 10 s of a seek | Fixed: any failure of a direct play goes server-side once, from the seek target if one is within 30 s | `player::tests::a_direct_play_the_tv_gives_up_on_goes_server_side_from_the_seek` |
+| **F1** | Medium | A direct-played file whose seek the TV refuses slowly (more than 10 s, as with a large AV1 MKV over the network) shows "-1 unknown error" instead of going server-side | The fallback only covered failures within 10 s of a seek | Fixed: any failure of a direct play goes server-side once, from the seek target if one is within 30 s | `player::tests::a_stream_the_tv_gives_up_on_is_copied_by_the_server_then_converted` (which took it over) |
 | **F2** | Medium | Skip intro and Skip credits never show | A segment whose `Type` came as a number failed to parse, and the whole reply was silently dropped. Files with only chapter names had nothing to go on | Fixed: types read as names or numbers; chapter names as a fallback; the count is logged | `playback::tests::segments_are_read_with_their_type_as_a_name_or_a_number`, `…chapter_names_mark_openings_and_credits` |
 | **G1** | High | Every other song fails with -1; skipping the credits into the next episode fails with Media Not Found (202); the server fallback for a refused seek fails too | A new `UriPlayer` registered as `com.webos.media.client.kipper` and called `load` while the one just dropped was still unloading and still registered. The early-fetched next song hit this every time (no network round trip to hide it); so did a restart or the next episode | Fixed: U1 | `uri::tests::a_new_player_waits_for_the_last_to_let_go_of_the_pipeline` |
 | **G3** | High | Server-side streams (the fallback for a refused seek, every seek after it, a resume) fail with Media Not Found (202): the subtitles show for a moment, then the feed closes | The load sent no `mediaTransportType`, so the pipeline took the server's HLS playlist for a plain file. A resume also loaded from the top and then seeked, which some files refuse | Fixed: `.m3u8` loads as HLS; a start part-way goes in the load as `transmission.playTime.start`, with a seek only if the pipeline ignored it | `uri::tests::a_server_stream_is_loaded_as_hls_and_a_resume_starts_where_it_left_off` |
 | **G2** | Low | The next or previous episode asks for the last episode's audio track by number | `next()` kept `audio` (and the skipped list) from the item before | Fixed: `load_current` starts every item afresh | `player::tests::the_previous_episode_plays_in_this_ones_place_with_nothing_carried_over` |
-| **G4** | High | An AV1/Opus MKV the TV plays but won't resume or seek in (702, 700) can't be resumed, scrubbed or skipped: the server's HLS answers its first segment with 40400, then 202 | The only fallback was the server converting to HLS, which fails on this server for reasons only it knows | Fixed around it: the server first **copies** the file (video and audio as they are, into Matroska, from the time wanted; every seek is a new copy), converting only if that fails; files the TV refused go straight to the copy for the rest of the session; a failing HLS stream is probed and the server's answers logged | `player::tests::a_stream_the_tv_gives_up_on_is_copied_by_the_server_then_converted`, `…a_file_the_tv_wont_seek_in_resumes_and_seeks_through_the_server_from_then_on`, `playback::tests::a_remux_copies_the_files_own_codecs_from_the_start_asked` |
+| **G4** | High | An AV1/Opus MKV the TV plays but won't resume or seek in (702, 700) can't be resumed, scrubbed or skipped: the server's HLS answers its first segment with 40400, then 202 | The only fallback was the server converting to HLS, which fails on this server for reasons only it knows | Fixed around it: the server first **copies** the file (video and audio as they are, into Matroska, from the time wanted; every seek is a new copy), converting only if that fails; files the TV refused go straight to the copy for the rest of the session; a failing HLS stream is probed and the server's answers logged. **Since replaced**: copies and conversions both go as progressive MPEG-TS, AV1/VP9 is converted rather than copied, and the HLS probe is gone | `player::tests::a_stream_the_tv_gives_up_on_is_copied_by_the_server_then_converted`, `…a_file_the_tv_wont_seek_in_resumes_and_seeks_through_the_server_from_then_on`, `playback::tests::a_remux_copies_the_video_into_mp4_from_the_start_asked` |
 | **G5** | Medium | A refused resume plays from 0:00 with no fallback | The service sent "Resume error (702)" then "playing" a moment later; the error lasted less than a frame and was never seen | Fixed: U2 | `uri::tests::a_refused_resume_stays_a_failure_when_the_tv_plays_on_from_the_top` |
 | **G6** | Low | "giving up" logged on every frame after a failure | The failed state was acted on every frame | Fixed: acted on once, while no error is shown | (by inspection) |
 | **E2** | Low | The code shown belongs to a cancelled attempt, so approving it does nothing | Leave the code screen and come back quickly on a slow server. The first attempt's `Code` event could arrive after the second's | Fixed by inspection: stale generations don't send `Code` | none (as E1) |
+| **H1** | High | No Next episode, no Up next at the end (the player just closes), or no Skip intro, for an episode that restarted early | Segments and NextEpisode were asked with the stream's `key` and asked again only when both were still empty. A restart (a seek in a server stream, a refused resume, an AV1 resume) gave a new `key`, so an answer still on its way was dropped; if the other had arrived, neither was asked again | Fixed: an item's own answers have `item_key`, kept through restarts, and are asked once an item (`item_asked`) | `player::tests::a_restart_doesnt_lose_the_episodes_segments_or_neighbours` |
+| **H2** | Medium | The Sections view ends with an empty section (the letter after the last name), never corrected | The 54 one-item letter counts run alongside the list's first page and often all finish first; `grid.total` was None then, so the end was taken as unbounded | Fixed: `place_sections` waits for both, and runs again when the first page comes | `grid::tests::sections_wait_for_the_lists_length_when_the_counts_come_first` |
+| **H3** | Low | A line of text shows blank or wrong letters until the atlas next fills (most likely with lots of CJK or large text) | The atlas filling part-way through laying out a line started over, wiping the cells of the letters before; the line cache then kept the line with those stale cells | Fixed: a line laid out across a reset is laid out again | `gfx::text::tests::a_line_laid_out_as_the_atlas_fills_is_kept_with_its_glyphs_where_they_are_now` |
+| **H4** | Low | The seek spinner shows over the next episode's first seconds | `load_current` didn't clear `seeking`; a seek just before Next, or an item ending mid-seek, left it until it timed out (10 s) or landed by chance | Fixed: V5 | `player::tests::the_next_item_doesnt_inherit_a_seek_spinner` |
+| **H5** | High | A seek in an AV1 file made the server copy AV1 into MPEG-TS, which plays as a black picture | `seek_to` sent every file the TV won't seek in to the copy, whatever its codec | Fixed (during the MPEG-TS work): `to_server(copyable)`, V4 | `player::tests::a_seek_in_av1_goes_to_the_server_converting_it_never_a_copy` |
 
 ### Known and not fixed (yet)
 

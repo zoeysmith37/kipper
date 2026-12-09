@@ -77,6 +77,8 @@ pub struct TextAtlas {
     /// rows of the atlas changed since the last upload
     dirty: Option<(u32, u32)>,
     scale: f32,
+    /// times the atlas was started over (a line laid out across one is laid out again)
+    resets: u32,
     /// found the first time Inter lacks a character
     fallback: Option<Fallback>,
 }
@@ -113,6 +115,7 @@ impl TextAtlas {
             shelf_h: 0,
             dirty: None,
             scale: 1.0,
+            resets: 0,
             fallback: None,
         })
     }
@@ -140,6 +143,7 @@ impl TextAtlas {
     }
 
     fn reset(&mut self) {
+        self.resets += 1;
         self.glyphs.clear();
         self.icons.clear();
         self.wraps.clear();
@@ -278,7 +282,12 @@ impl TextAtlas {
         {
             return line.placed.clone();
         }
-        let placed: Rc<[Placed]> = self.layout_now(font, size, text, max_width).into();
+        let resets = self.resets;
+        let mut placed: Rc<[Placed]> = self.layout_now(font, size, text, max_width).into();
+        if self.resets != resets {
+            // the atlas filled part-way through: the letters placed before it started over point at wiped places
+            placed = self.layout_now(font, size, text, max_width).into();
+        }
         // a bound on it: lines that change every frame (a clock, a position) don't pile up
         if self.lines.len() >= 4096 {
             self.lines.clear();
@@ -391,6 +400,52 @@ impl TextAtlas {
                 glow::UNSIGNED_BYTE,
                 glow::PixelUnpackData::Slice(Some(&self.pixels[start..end])),
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An atlas with no GL behind it, `size` pixels a side.
+    fn headless(size: u32) -> TextAtlas {
+        let load = |bytes: &[u8]| FontFace::from_bytes(bytes, FontSettings::default()).unwrap();
+        TextAtlas {
+            faces: [
+                load(include_bytes!("../../../../assets/fonts/Inter-Regular.ttf")),
+                load(include_bytes!("../../../../assets/fonts/Inter-SemiBold.ttf")),
+                load(include_bytes!("../../../../assets/fonts/Inter-ExtraBold.ttf")),
+            ],
+            texture: Texture { id: glow::NativeTexture(std::num::NonZeroU32::new(1).unwrap()), width: size, height: size },
+            pixels: vec![0u8; (size * size * 4) as usize],
+            size,
+            glyphs: HashMap::new(),
+            icons: HashMap::new(),
+            wraps: HashMap::new(),
+            lines: HashMap::new(),
+            shelf_x: 0,
+            shelf_y: 0,
+            shelf_h: 0,
+            dirty: None,
+            scale: 1.0,
+            resets: 0,
+            fallback: None,
+        }
+    }
+
+    /// The atlas filling up part-way through a line starts it over: the line kept for later frames is laid out
+    /// in the new atlas, not with the first letters pointing at places since wiped.
+    #[test]
+    fn a_line_laid_out_as_the_atlas_fills_is_kept_with_its_glyphs_where_they_are_now() {
+        let mut atlas = headless(128);
+        atlas.layout_line(Font::Bold, 40.0, "QWERTYUIOP", None);
+        let placed = atlas.layout_line(Font::Regular, 40.0, "ASDFGHJKLZXCVBNM", None);
+        assert!(atlas.resets > 0, "the test needs the atlas to fill part-way through the line");
+        let px = atlas.px(40.0);
+        for (placed, ch) in placed.iter().zip("ASDFGHJKLZXCVBNM".chars()) {
+            let now = atlas.glyphs.get(&(Font::Regular, ch, px)).and_then(|g| g.cell).map(|c| c.uv);
+            assert_eq!(placed.cell.map(|c| c.uv), now, "{ch} points where it is in the atlas now");
         }
     }
 }
