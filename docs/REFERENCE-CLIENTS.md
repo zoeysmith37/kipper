@@ -34,9 +34,8 @@ the server can't be made to stream what the TV won't seek in.
   `videoInfo` once pictures decode. Kipper treats sound with no `videoInfo` as a failure (see the player's
   no-picture check).
 - **AV1 direct play only where the TV's codec table lists an AV1 decoder** (2022 and later sets).
-- **The browser clients' advice is to turn fMP4 off on webOS:** HLS in fMP4 and remuxes into MP4 have been reported
-  to seek badly and to put subtitles out of time. Kipper's server copy is MP4 (it fixed a black picture with a live MKV
-  copy of an AV1 file); if seeking or subtitle timing in that copy goes wrong, MPEG-TS is the next container to try.
+- **The browser clients' advice is to turn fMP4 off on webOS,** and Kipper found out why the hard way (below). The
+  server's streams to the TV are MPEG-TS, as Plex sends LG sets.
 
 ## The AV1 file behind all this
 
@@ -44,10 +43,17 @@ the server can't be made to stream what the TV won't seek in.
 answers a resume with `702 Resume error` and every seek, even 11 s in, with `700 seek Failure`. That's the TV's
 reader failing on this file, not how Kipper asks, so the fix is the server streaming it from where it's wanted.
 
-### Sound over black after a copy
+### Sound over black from the server, and what fixed it
 
-With the copy in MP4, the TV reports `videoInfo` (its decoder started) within two seconds every time, plays sound and
-reports no error, yet the picture stays black for seconds or for good. Starting the copy at a true key frame (read
-from the file's Cues) made no difference. So AV1 isn't copied any more: when the TV won't seek or resume an AV1 file,
-the server converts it, through its own HLS, as Jellyfin's other clients have it do (H.264 first, which every server
-can encode).
+Every stream the server made, copied or converted, played its sound and subtitles over a black screen while the TV
+reported its decoder running (`videoInfo`) and no error. What didn't help, in order:
+
+- a live MKV copy, then a fragmented MP4 copy (the MP4 sometimes showed after a few seconds);
+- starting the copy at a true key frame, read from the file's Cues;
+- the server's own HLS (the TV's HLS player failed on Jellyfin's playlists with `40400`, an HTTP 404 inside it);
+- converting to H.264 in fragmented MP4 (black, so not an AV1 matter);
+- a fresh video window for each stream.
+
+What fixed it: **MPEG-TS**. The server's streams (`/Videos/{id}/stream.ts?static=false…`) copy H.264, HEVC and MPEG-2
+and convert anything else (AV1, VP9) to H.264; the TV's TS reader starts from whatever timestamps it's given. Direct
+play from the file is untouched; a file the TV refuses a seek or resume in goes to the server from then on.

@@ -380,50 +380,6 @@ impl Client {
     }
 
     /// A server path with the token on it, as a full URL.
-    /// For the log, when an HLS stream fails on the TV: fetches it the way the TV does (the playlist, its first
-    /// variant, the first segment's opening bytes) and says what the server answered at each step.
-    pub async fn probe_hls(&self, url: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut at = url.to_string();
-        for step in ["playlist", "variant", "segment"] {
-            let request = self.http.get(&at).header("Range", "bytes=0-4095");
-            match request.send().await {
-                Err(error) => {
-                    out.push(format!("{step}: no answer ({error})"));
-                    break;
-                }
-                Ok(response) => {
-                    let status = response.status();
-                    let kind = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("?").to_string();
-                    let body = response.bytes().await.unwrap_or_default();
-                    // all of it, to find the next URL (a playlist's lines run long); the start of it for the log
-                    let text = String::from_utf8_lossy(&body).to_string();
-                    let shown: String = text.chars().take(600).collect();
-                    out.push(format!("{step}: {status} {kind}, {} bytes", body.len()));
-                    if !status.is_success() || step == "segment" {
-                        if !status.is_success() {
-                            out.push(format!("{step} said: {}", shown.replace('\n', " | ")));
-                        }
-                        break;
-                    }
-                    // the next URL: the first line that isn't a tag, relative to this one
-                    let Some(next) = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')) else {
-                        out.push(format!("{step} has no entries: {}", shown.replace('\n', " | ")));
-                        break;
-                    };
-                    at = if next.starts_with("http") {
-                        next.to_string()
-                    } else {
-                        let dir = at.split('?').next().unwrap_or(&at);
-                        let dir = &dir[..dir.rfind('/').map_or(dir.len(), |i| i + 1)];
-                        format!("{dir}{next}")
-                    };
-                }
-            }
-        }
-        out
-    }
-
     pub fn media_url(&self, path: &str) -> Result<String> {
         let sep = if path.contains('?') { '&' } else { '?' };
         let mut url = format!("{}{}", self.base, path);

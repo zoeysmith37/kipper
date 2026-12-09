@@ -77,8 +77,6 @@ pub enum Command {
     Stream { key: u64, item_id: String, options: kipper_jf::playback::StreamOptions },
     /// songs like this one (a song, album or artist), to play
     InstantMix(String),
-    /// for the log: what the server answers for an HLS stream the TV couldn't play
-    ProbeHls(String),
     /// the user's music playlists
     Playlists { key: u64 },
     AddToPlaylist { playlist_id: String, name: String, item_id: String },
@@ -641,13 +639,6 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
                 let _ = shared.events.send(Event::Info(Text::Key("Nothing to mix from here.")));
             } else {
                 let _ = shared.events.send(Event::InstantMix(cards));
-            }
-        }
-        Command::ProbeHls(url) => {
-            if let Backend::Server(client) = backend(shared).await? {
-                for line in client.probe_hls(&url).await {
-                    eprintln!("probe: {}", kipper_jf::playback::redact(&line));
-                }
             }
         }
         Command::Playlists { key } => {

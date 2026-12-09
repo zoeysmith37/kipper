@@ -281,8 +281,6 @@ pub struct PlayerPage {
     started: bool,
     /// the server copies the file into a fresh stream from where it's wanted (the TV won't seek in it)
     remux: bool,
-    /// the server's HLS stream for this item was looked into for the log already
-    probed: bool,
     /// when the episode after this one was asked for, until the answer comes
     next_asked: Option<Instant>,
     /// the last scrub step, to speed up held arrows
@@ -336,7 +334,6 @@ impl PlayerPage {
             seek_retry: None,
             started: false,
             remux: false,
-            probed: false,
             next_asked: None,
             scrub_step: None,
             segments: Vec::new(),
@@ -611,7 +608,6 @@ impl PlayerPage {
         self.audio = None;
         self.server_side = false;
         self.remux = false;
-        self.probed = false;
         self.skipped.clear();
         self.ask(env.worker, None);
     }
@@ -1069,11 +1065,6 @@ impl Page for PlayerPage {
                     }
                     None => {
                         eprintln!("player: giving up ({message}): remux {}, server-side {}, transcoded {}", self.remux, self.server_side, self.transcoded());
-                        // the server's HLS failing: what the server says goes in the log, once
-                        if let Some(stream) = self.stream.as_ref().filter(|s| s.url.contains(".m3u8") && !self.probed) {
-                            ui.worker.send(Command::ProbeHls(stream.url.clone()));
-                            self.probed = true;
-                        }
                         self.error = Some(Text::Plain(message));
                     }
                 }
