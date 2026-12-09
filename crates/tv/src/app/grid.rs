@@ -645,15 +645,20 @@ fn list_row(ui: &mut Ui, card: Option<&Card>, r: Rect, focused: bool, stripe: bo
 
 /// The sections from each letter's count of the names before it ("#" first, at 0): (first card, letter), for the
 /// letters that have something.
-fn sections_of(before: &[usize]) -> Vec<(usize, &'static str)> {
+fn sections_of(before: &[usize], total: usize) -> Vec<(usize, &'static str)> {
     let mut sections = Vec::new();
     for (index, start) in before.iter().enumerate() {
-        let end = before.get(index + 1).copied().unwrap_or(usize::MAX);
+        let end = before.get(index + 1).copied().unwrap_or(total);
         if end > *start {
             sections.push((*start, LETTERS[index]));
         }
     }
     sections
+}
+
+/// How many places the counts split a list at (counts asked in the wrong case all come back the same).
+fn splits(before: &[usize]) -> usize {
+    before.windows(2).filter(|pair| pair[1] != pair[0]).count()
 }
 
 /// What a grid page is.
@@ -701,6 +706,8 @@ pub struct GridPage {
     /// how many of the catalog are unwatched, and for which query
     unwatched_key: u64,
     unwatched_count: Option<usize>,
+    /// the count last shown, kept while a new filter's is on its way (so the side bar doesn't jump)
+    shown_count: Option<usize>,
     counted: Option<Query>,
     started: bool,
     /// focus moves into the grid once the first page arrives
@@ -716,10 +723,13 @@ pub struct GridPage {
     view_menu: Dropdown,
     view_loaded: Option<View>,
     shelves: Shelves,
-    /// the Sections view's letters: a count of the names before each, for the query they were asked for
+    /// the Sections view's letters: a count of the names before each (as capitals, then small letters), for the
+    /// list they were asked for (its key: a list made again, even with the same filters, asks again)
     letter_keys: Vec<u64>,
     letter_counts: Vec<Option<usize>>,
-    sections_for: Option<Query>,
+    sections_for: Option<u64>,
+    /// the server's sort names compare as small letters (learnt from the counts): the rail asks that way too
+    small_names: bool,
 }
 
 const SORTS: [(Text, Sort); 4] = [
@@ -777,6 +787,7 @@ impl GridPage {
             genres_for: None,
             unwatched_key: super::worker::next_key(),
             unwatched_count: None,
+            shown_count: None,
             counted: None,
             started: false,
             grab: true,
@@ -788,6 +799,7 @@ impl GridPage {
             letter_keys: Vec::new(),
             letter_counts: Vec::new(),
             sections_for: None,
+            small_names: false,
         };
         if let Some(kind) = page.view_kind() {
             page.views = View::offered(kind).to_vec();
@@ -918,18 +930,23 @@ impl GridPage {
 
     /// The Sections view's letters, asked for again when the list changes: how many names come before each.
     fn ask_letters(&mut self, worker: &super::worker::Worker) {
-        if self.view != View::Sections || !self.rail_shown() || self.sections_for.as_ref() == Some(&self.grid.query) {
+        if self.view != View::Sections || !self.rail_shown() || self.sections_for == Some(self.grid.key) {
             return;
         }
-        let query = self.grid.query.clone();
-        self.sections_for = Some(query.clone());
-        self.letter_keys = LETTERS.iter().map(|_| next_key()).collect();
-        self.letter_counts = vec![None; LETTERS.len()];
+        self.sections_for = Some(self.grid.key);
+        let letters = LETTERS.len();
+        self.letter_keys = (0..letters * 2).map(|_| next_key()).collect();
+        self.letter_counts = vec![None; letters * 2];
         self.letter_counts[0] = Some(0);
-        if let Query::Browse(browse) = query {
+        self.letter_counts[letters] = Some(0);
+        // Jellyfin keeps sort names in small letters, and a server may compare them by case: both are asked, and the
+        // counts that split the list are the ones kept
+        if let Query::Browse(browse) = self.grid.query.clone() {
             for (index, letter) in LETTERS.iter().enumerate().skip(1) {
-                let counting = Browse { name_before: Some(letter.to_string()), ..browse.clone() };
-                worker.send(Command::Grid { key: self.letter_keys[index], query: Query::Browse(counting), start: 0, count: 1 });
+                for (at, name) in [(index, letter.to_string()), (letters + index, letter.to_lowercase())] {
+                    let counting = Browse { name_before: Some(name), ..browse.clone() };
+                    worker.send(Command::Grid { key: self.letter_keys[at], query: Query::Browse(counting), start: 0, count: 1 });
+                }
             }
         }
     }
@@ -938,7 +955,9 @@ impl GridPage {
     fn letter_counted(&mut self, index: usize, before: usize) {
         self.letter_counts[index] = Some(before);
         if let Some(counts) = self.letter_counts.iter().copied().collect::<Option<Vec<usize>>>() {
-            self.grid.sections = sections_of(&counts);
+            let (capitals, small) = counts.split_at(LETTERS.len());
+            self.small_names = splits(small) > splits(capitals);
+            self.grid.sections = sections_of(if self.small_names { small } else { capitals }, self.grid.total.unwrap_or(usize::MAX));
         }
     }
 
@@ -997,7 +1016,9 @@ impl GridPage {
         }
         if let (Query::Browse(browse), _) = self.query() {
             self.rail_key = super::worker::next_key();
-            let counting = Browse { name_before: Some(LETTERS[index.min(26)].to_string()), ..browse };
+            let letter = LETTERS[index.min(26)];
+            let letter = if self.small_names { letter.to_lowercase() } else { letter.to_string() };
+            let counting = Browse { name_before: Some(letter), ..browse };
             worker.send(Command::Grid { key: self.rail_key, query: Query::Browse(counting), start: 0, count: 1 });
         }
     }
@@ -1392,8 +1413,8 @@ impl Page for GridPage {
                 let query = Query::Browse(counting.clone());
                 if self.started && self.counted.as_ref() != Some(&query) {
                     self.counted = Some(query.clone());
+                    // the old count stays up until the new one comes: the side bar keeps its shape
                     self.unwatched_key = super::worker::next_key();
-                    self.unwatched_count = None;
                     ui.worker.send(Command::Grid { key: self.unwatched_key, query, start: 0, count: 1 });
                 }
             }
@@ -1430,7 +1451,10 @@ impl Page for GridPage {
                 summary.push(library.title.clone());
             }
             if self.grid.arrived {
-                summary.push(titles_text(self.grid.len()));
+                self.shown_count = Some(self.grid.len());
+            }
+            if let Some(count) = self.shown_count {
+                summary.push(titles_text(count));
             }
             if let Some(count) = self.unwatched_count.filter(|_| matches!(self.kind, Kind2::Catalog { .. })) {
                 summary.push(tr!("{} unwatched", count));
@@ -1644,7 +1668,7 @@ mod tests {
         // 3 names before A ("#"), A has 9, B none, C has 2, the rest nothing: 14 in all
         let mut before = vec![0, 3, 12, 12];
         before.extend(std::iter::repeat_n(14, 23));
-        let sections = sections_of(&before);
+        let sections = sections_of(&before, 14);
         assert_eq!(sections[..3], [(0, "#"), (3, "A"), (12, "C")], "a letter with nothing has no heading");
         let mut grid = grid(14);
         grid.set_view(View::Sections);
@@ -1692,6 +1716,48 @@ mod tests {
         assert!(matches!(grid.key(Key::Left), GridNav::Left));
         grid.key(Key::Down);
         assert_eq!(grid.focus, 6);
+    }
+
+    /// Answers every letter count asked, as a server that keeps sort names in small letters and compares by case
+    /// would: names before "x" (small) are those that start before it; before "X" (a capital) there are none.
+    fn answer_letters(page: &mut GridPage, commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>, names: &[&str]) -> usize {
+        let (worker, _commands, _events) = Worker::detached();
+        let mut state = crate::app::testing::state();
+        let mut env = Env { worker: &worker, state: &mut state };
+        let mut asked = 0;
+        while let Ok(command) = commands.try_recv() {
+            let Command::Grid { key, query: Query::Browse(browse), .. } = command else { continue };
+            let Some(before) = browse.name_before else { continue };
+            asked += 1;
+            let total = names.iter().filter(|name| name.to_lowercase().as_str() < before.as_str()).count();
+            page.event(&Event::Grid { key, start: 0, page: kipper_jf::api::Page { total, cards: Vec::new() } }, &mut env);
+        }
+        asked
+    }
+
+    #[test]
+    fn sections_come_back_after_the_filters_change_and_back() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let names = ["apple", "avocado", "banana", "cherry", "date"];
+        let mut page = GridPage::tab(Tab::Movies);
+        page.apply_view(View::Sections);
+        page.grid.event(&Event::Grid { key: page.grid.key, start: 0, page: kipper_jf::api::Page { total: 5, cards: Vec::new() } });
+        page.ask_letters(&worker);
+        assert_eq!(answer_letters(&mut page, &mut commands, &names), 52, "every letter, both ways");
+        assert!(page.small_names, "the capitals' counts never split the list: the small letters' are kept");
+        assert_eq!(page.grid.sections, [(0, "A"), (2, "B"), (3, "C"), (4, "D")]);
+        // another sort (no sections), then A–Z again: the same filters as before, but a new list
+        let name_sort = page.sort.selected;
+        page.sort.selected = (name_sort + 1) % SORTS.len();
+        page.refresh();
+        page.ask_letters(&worker);
+        page.sort.selected = name_sort;
+        page.refresh();
+        assert!(page.grid.sections.is_empty());
+        page.grid.event(&Event::Grid { key: page.grid.key, start: 0, page: kipper_jf::api::Page { total: 5, cards: Vec::new() } });
+        page.ask_letters(&worker);
+        assert!(answer_letters(&mut page, &mut commands, &names) > 0, "the new list asks for its letters again");
+        assert_eq!(page.grid.sections.len(), 4, "and splits into sections again");
     }
 
     #[test]
