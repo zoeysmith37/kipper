@@ -346,6 +346,7 @@ fn run(load: &str, controls: Receiver<Control>, status: &Mutex<Status>, from: Du
     // a video window: pictures are expected
     let video = serde_json::from_str::<serde_json::Value>(load).ok().and_then(|v| v.pointer("/payload/option/windowId").cloned()).is_some();
     let (mut picture, mut found_tracks, mut first_position) = (false, None::<u64>, None::<i64>);
+    let mut positions_logged = 0;
     let waited = Instant::now();
     let _pipeline = take_pipeline(Duration::from_secs(3));
     if waited.elapsed() > Duration::from_millis(20) {
@@ -482,6 +483,13 @@ fn run(load: &str, controls: Receiver<Control>, status: &Mutex<Status>, from: Du
                     eprintln!("player: {} s of sound and no picture", (ms - first) / 1000);
                     set(State::Failed("No picture: the TV couldn't decode the video".into()));
                 }
+            }
+            // the first positions, in the log: where the TV's clock starts tells a stream whose video waits on timestamps
+            if let Some(ms) = message.position_ms
+                && positions_logged < 3
+            {
+                positions_logged += 1;
+                eprintln!("player: position {ms} ms");
             }
             if let Some(ms) = message.position_ms {
                 let mut s = status.lock().unwrap();

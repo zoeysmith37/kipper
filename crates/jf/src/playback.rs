@@ -198,7 +198,8 @@ pub struct Stream {
     pub subtitles: Vec<SubtitleTrack>,
     pub audio: Vec<AudioTrack>,
     pub video: bool,
-    /// the server can copy its video into a fresh stream that the TV starts cleanly (AV1's can't be counted on:
+    /// the server can copy its video into a fresh stream the TV starts cleanly (H.264, HEVC, MPEG-2 into TS; AV1's
+    /// copies played sound over black, and TS carries no AV1 or VP9:
     /// copies of it played sound over black), so it's copied before it's converted
     pub copyable: bool,
     /// the subtitle track the user's preferences pick (index into `subtitles`), when the server said:
@@ -271,13 +272,13 @@ fn remux_url(item_id: &str, source: &Source, session: &str, device_id: &str, aud
     server_stream_url(item_id, source, session, device_id, audio_index, start_ticks, None)
 }
 
-/// The server converting the video to H.264 at up to `bitrate`, in the same progressive MP4 as a copy. Not the
+/// The server converting the video to H.264 at up to `bitrate`, in the same progressive stream as a copy. Not the
 /// server's HLS: the TV's own HLS player fails on Jellyfin's playlists (a 404, error 40400, on every try).
 fn convert_url(item_id: &str, source: &Source, session: &str, device_id: &str, audio_index: Option<i32>, start_ticks: i64, bitrate: u64) -> String {
     server_stream_url(item_id, source, session, device_id, audio_index, start_ticks, Some(bitrate))
 }
 
-/// A progressive MP4 stream from the server from `start_ticks`: the video copied, or converted to H.264 at up to
+/// A progressive MPEG-TS stream from the server from `start_ticks`: the video copied, or converted to H.264 at up to
 /// `convert` bits a second.
 fn server_stream_url(item_id: &str, source: &Source, session: &str, device_id: &str, audio_index: Option<i32>, start_ticks: i64, convert: Option<u64>) -> String {
     let video = match convert {
@@ -288,15 +289,16 @@ fn server_stream_url(item_id: &str, source: &Source, session: &str, device_id: &
         .or(source.default_audio_stream_index)
         .and_then(|i| source.media_streams.iter().find(|s| s.kind == "Audio" && s.index == i))
         .or_else(|| source.media_streams.iter().find(|s| s.kind == "Audio"));
-    // into MP4 (fragmented, as the server streams it): the TV's own home for AV1, where a live MKV copy played sound
-    // over a black screen. Sound MP4 holds well is copied; the rest (Opus, FLAC, DTS…) becomes AAC.
+    // into MPEG-TS, the broadcast stream a TV starts from whatever timestamps it's given (as Plex streams to LG sets):
+    // a fragmented MP4 from the server played sound over a black screen, converted to H.264 or copied. Sound TS
+    // carries well is copied; the rest (Opus, FLAC, DTS…) becomes AAC.
     let audio = audio_stream.and_then(|s| s.codec.clone()).unwrap_or_else(|| "aac".into()).to_lowercase();
     let (audio, copy_audio) = match audio.as_str() {
         "aac" | "ac3" | "eac3" | "mp3" => (audio.clone(), true),
         _ => ("aac".to_string(), false),
     };
     let mut url = format!(
-        "/Videos/{item_id}/stream.mp4?static=false&mediaSourceId={}&playSessionId={session}&deviceId={device_id}&VideoCodec={video}&AudioCodec={audio}&AllowVideoStreamCopy={}&AllowAudioStreamCopy={copy_audio}&BreakOnNonKeyFrames=false",
+        "/Videos/{item_id}/stream.ts?static=false&mediaSourceId={}&playSessionId={session}&deviceId={device_id}&VideoCodec={video}&AudioCodec={audio}&AllowVideoStreamCopy={}&AllowAudioStreamCopy={copy_audio}&BreakOnNonKeyFrames=false",
         source.id,
         convert.is_none()
     );
@@ -618,7 +620,10 @@ impl Client {
             subtitles,
             audio,
             video,
-            copyable: !source.media_streams.iter().any(|s| s.kind == "Video" && s.codec.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("av1"))),
+            // the copy is MPEG-TS, which carries H.264, HEVC and MPEG-2 (not AV1 or VP9: those are converted)
+            copyable: source.media_streams.iter().filter(|s| s.kind == "Video").all(|s| {
+                s.codec.as_deref().is_some_and(|c| ["h264", "hevc", "h265", "mpeg2video"].contains(&c.to_ascii_lowercase().as_str()))
+            }),
         })
     }
 
@@ -833,7 +838,7 @@ mod tests {
             ..Default::default()
         };
         let url = remux_url("item", &source, "ps", "dev", None, 4_550_000_000);
-        assert!(url.starts_with("/Videos/item/stream.mp4?static=false"));
+        assert!(url.starts_with("/Videos/item/stream.ts?static=false"));
         for part in ["VideoCodec=av1", "AllowVideoStreamCopy=true", "AudioCodec=aac", "AllowAudioStreamCopy=false", "AudioStreamIndex=1", "StartTimeTicks=4550000000", "playSessionId=ps", "mediaSourceId=src"] {
             assert!(url.contains(part), "{part} in {url}");
         }
@@ -841,7 +846,7 @@ mod tests {
         assert!(english.contains("AudioCodec=aac") && english.contains("AllowAudioStreamCopy=true"), "AAC goes as it is");
         assert!(english.contains("AudioStreamIndex=2") && !english.contains("StartTimeTicks"));
         let converted = convert_url("item", &source, "ps", "dev", None, 4_550_000_000, 8_000_000);
-        assert!(converted.starts_with("/Videos/item/stream.mp4?static=false"), "progressive, not the server's HLS: {converted}");
+        assert!(converted.starts_with("/Videos/item/stream.ts?static=false"), "progressive TS, not the server's HLS: {converted}");
         for part in ["VideoCodec=h264", "AllowVideoStreamCopy=false", "VideoBitrate=7808000", "AudioCodec=aac", "StartTimeTicks=4550000000"] {
             assert!(converted.contains(part), "{part} in {converted}");
         }
