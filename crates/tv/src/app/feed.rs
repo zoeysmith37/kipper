@@ -75,10 +75,11 @@ const HOME_CARD_H: f32 = 169.0;
 const HOME_STEP: f32 = 328.0;
 /// Where the row's cards start under its title.
 const CARDS_BELOW_TITLE: f32 = 46.0;
-/// The rows stop here, short of the lane on the right where the track shows where on the page they are; the cards
-/// fade out from FADE_FROM as they near it (so nothing slides under the track).
+/// The rows stop here, short of the lane on the right where the track shows where on the page they are; the pictures
+/// fade to nothing over their last stretch, from FADE_FROM (so nothing slides under the track, and a card running
+/// off the row dissolves rather than being cut).
 const ROWS_RIGHT: f32 = 1800.0;
-const FADE_FROM: f32 = 1450.0;
+const FADE_FROM: f32 = 1680.0;
 const TRACK_W: f32 = 6.0;
 const TRACK_X: f32 = 1920.0 - PAD - TRACK_W;
 
@@ -277,6 +278,7 @@ impl Feed {
         // the shelf: two rows in view, the focused one on top
         self.row_pos = approach(self.row_pos, self.row as f32, ui.dt, 14.0);
         ui.gfx.clip(Some(Rect::new(0.0, SHELF_TOP, ROWS_RIGHT, ROW_H * ROWS_SHOWN)));
+        ui.gfx.fade_right(Some((FADE_FROM, ROWS_RIGHT)));
         for (index, row) in self.rows.iter_mut().enumerate() {
             let y = SHELF_TOP + (index as f32 - self.row_pos) * ROW_H;
             if y <= SHELF_TOP - ROW_H || y >= SHELF_TOP + ROW_H * ROWS_SHOWN {
@@ -306,7 +308,7 @@ impl Feed {
                         if index == self.row || index == self.row + 1 {
                             ui.hit(Rect::new(x, cards_y, HOME_CARD_W, HOME_CARD_H + 84.0), Spot::new(0, index, slot));
                         }
-                        ui.card(card, Rect::new(x, cards_y, HOME_CARD_W, HOME_CARD_H), is_focus, fade_toward_lane(x));
+                        ui.card(card, Rect::new(x, cards_y, HOME_CARD_W, HOME_CARD_H), is_focus, 1.0);
                     }
                     // pictures a card ahead load before they slide in
                     for card in cards.iter().skip(first + 6).take(2) {
@@ -318,6 +320,7 @@ impl Feed {
                 }
             }
         }
+        ui.gfx.fade_right(None);
         ui.gfx.clip(None);
         if let Some(row) = self.rows.get(self.row)
             && let Some(cards) = &row.cards
@@ -428,11 +431,6 @@ fn track_thumb(row_pos: f32, rows: usize, track_h: f32) -> (f32, f32) {
     (y, h)
 }
 
-/// A card's opacity by where its middle is: whole until FADE_FROM, gone by ROWS_RIGHT (so a card is invisible by the
-/// time the lane's edge would cut it).
-fn fade_toward_lane(x: f32) -> f32 {
-    ((ROWS_RIGHT - (x + HOME_CARD_W / 2.0)) / (ROWS_RIGHT - FADE_FROM)).clamp(0.0, 1.0)
-}
 
 /// The hero follows the focus once it rests this long, so moving along a row doesn't redraw it on every press.
 const HERO_SETTLE: Duration = Duration::from_millis(250);
@@ -512,11 +510,5 @@ mod tests {
         assert_eq!(track_thumb(9.0, 10, 500.0), (400.0, 100.0));
     }
 
-    #[test]
-    fn cards_fade_as_they_near_the_lane() {
-        assert!(fade_toward_lane(1300.0) >= 1.0, "the fifth card across, whole");
-        assert!((fade_toward_lane(1475.0) - 0.5).abs() < 1e-3, "half gone with its middle halfway through the fade");
-        assert_eq!(fade_toward_lane(1650.0), 0.0, "gone before the edge cuts it");
-    }
 }
 

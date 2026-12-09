@@ -187,12 +187,14 @@ attribute vec2 a_local;
 attribute vec2 a_size;
 attribute vec2 a_shape;
 uniform vec2 u_screen;
+varying vec2 v_pos;
 varying vec2 v_uv;
 varying vec4 v_color;
 varying vec2 v_local;
 varying vec2 v_size;
 varying vec2 v_shape;
 void main() {
+    v_pos = a_pos;
     v_uv = a_uv;
     v_color = a_color;
     v_local = a_local;
@@ -205,6 +207,9 @@ void main() {
 
 const FRAGMENT: &str = r#"
 uniform sampler2D u_tex;
+// a fade to nothing between these x positions (left to right); none when they're equal
+uniform vec2 u_fade;
+varying vec2 v_pos;
 varying vec2 v_uv;
 varying vec4 v_color;
 varying vec2 v_local;
@@ -228,6 +233,9 @@ void main() {
             c.a *= clamp(0.5 + d + (mode - 3.0), 0.0, 1.0);
         }
     }
+    if (u_fade.y > u_fade.x) {
+        c.a *= clamp((u_fade.y - v_pos.x) / (u_fade.y - u_fade.x), 0.0, 1.0);
+    }
     gl_FragColor = c;
 }
 "#;
@@ -237,6 +245,8 @@ void main() {
 enum Step {
     Draw { texture: glow::NativeTexture, first: i32, count: i32 },
     Clip(Option<[i32; 4]>),
+    /// what's drawn from here fades out between these x positions (UI coordinates); `None` ends it
+    Fade(Option<[f32; 2]>),
 }
 
 pub struct Renderer {
@@ -244,6 +254,7 @@ pub struct Renderer {
     program: glow::NativeProgram,
     vbo: glow::NativeBuffer,
     u_screen: glow::NativeUniformLocation,
+    u_fade: Option<glow::NativeUniformLocation>,
     white: Texture,
     current: Option<glow::NativeTexture>,
     /// the frame being recorded: its quads, what draws them, and the colour it starts from
@@ -315,6 +326,7 @@ impl Renderer {
             }
             gl.use_program(Some(program));
             let u_screen = gl.get_uniform_location(program, "u_screen").ok_or_else(|| anyhow!("u_screen"))?;
+            let u_fade = gl.get_uniform_location(program, "u_fade");
             if let Some(u_tex) = gl.get_uniform_location(program, "u_tex") {
                 gl.uniform_1_i32(Some(&u_tex), 0);
             }
@@ -343,6 +355,7 @@ impl Renderer {
                 program,
                 vbo,
                 u_screen,
+                u_fade,
                 white,
                 current: None,
                 vertices: Vec::with_capacity(STRIDE * 6 * 512),
@@ -422,6 +435,7 @@ impl Renderer {
             self.waited = started.elapsed();
             gl.use_program(Some(self.program));
             gl.uniform_2_f32(Some(&self.u_screen), SCREEN_W, SCREEN_H);
+            gl.uniform_2_f32(self.u_fade.as_ref(), 0.0, 0.0);
             gl.active_texture(glow::TEXTURE0);
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&self.vertices), glow::STREAM_DRAW);
@@ -436,6 +450,10 @@ impl Renderer {
                         gl.scissor(x, y, w, h);
                     }
                     Step::Clip(None) => gl.disable(glow::SCISSOR_TEST),
+                    Step::Fade(fade) => {
+                        let [from, to] = fade.unwrap_or([0.0, 0.0]);
+                        gl.uniform_2_f32(self.u_fade.as_ref(), from, to);
+                    }
                 }
             }
         }
@@ -467,6 +485,13 @@ impl Renderer {
             [x, y.max(0), w, h]
         });
         self.steps.push(Step::Clip(scissor));
+    }
+
+    /// What's drawn from here on fades out from `from` to nothing at `to` (UI x positions, left to right), pixel by
+    /// pixel, so a picture running into the edge dissolves; `None` ends it.
+    pub fn fade_right(&mut self, fade: Option<(f32, f32)>) {
+        self.flush();
+        self.steps.push(Step::Fade(fade.map(|(from, to)| [from, to])));
     }
 
     fn use_texture(&mut self, texture: glow::NativeTexture) {
