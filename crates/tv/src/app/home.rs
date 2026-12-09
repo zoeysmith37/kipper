@@ -130,7 +130,7 @@ impl Page for HomePage {
                 self.specs = specs.clone();
                 self.failures = 0;
                 let rows = specs.iter().map(|spec| FeedRow::new(row_title(spec))).collect();
-                self.feed = Some(Feed::new(rows, 170.0));
+                self.feed = Some(Feed::new(rows, 156.0));
             }
             Event::HomeFailed(key) if *key == self.key => {
                 self.failures += 1;
@@ -202,7 +202,7 @@ impl Page for HomePage {
                 feed.draw(ui, focused);
             }
             None => {
-                let mut feed = Feed::new(Vec::new(), 170.0);
+                let mut feed = Feed::new(Vec::new(), 156.0);
                 feed.draw(ui, false);
                 for slot in 0..5 {
                     let x = 48.0 + slot as f32 * super::theme::CARD_STEP;

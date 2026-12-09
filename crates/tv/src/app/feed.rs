@@ -64,9 +64,17 @@ pub struct Feed {
     hero_top: f32,
 }
 
-const SHELF_TOP: f32 = 680.0;
-const ROW_H: f32 = 400.0;
+/// Two rows in view under the hero: the focused one on top, the next below it.
+const SHELF_TOP: f32 = 470.0;
+const ROW_H: f32 = 302.0;
+const ROWS_SHOWN: f32 = 2.0;
 const CARD_X: f32 = 48.0;
+/// Home's cards: smaller than elsewhere, so two rows and five and a bit across fit under the hero.
+const HOME_CARD_W: f32 = 300.0;
+const HOME_CARD_H: f32 = 169.0;
+const HOME_STEP: f32 = 328.0;
+/// Where the row's cards start under its title.
+const CARDS_BELOW_TITLE: f32 = 46.0;
 
 impl Feed {
     pub fn new(mut rows: Vec<FeedRow>, hero_top: f32) -> Feed {
@@ -144,9 +152,11 @@ impl Feed {
 
     /// The pointer is on a card of the row in view (`spot.row`, `spot.index`).
     pub fn hover(&mut self, spot: Spot) {
-        if spot.row != self.row {
+        // the row below is in view too: the pointer on it moves there
+        if spot.row != self.row && spot.row != self.row + 1 {
             return;
         }
+        self.row = spot.row;
         if let Some(row) = self.rows.get_mut(spot.row) {
             let len = row.cards.as_ref().map_or(0, |cards| cards.len());
             row.focus = spot.index.min(len.saturating_sub(1));
@@ -174,10 +184,10 @@ impl Feed {
                     return FeedNav::Below;
                 }
                 // the card at the same place on screen in the other row
-                let slot = current.focus as f32 - current.scroll / CARD_STEP;
+                let slot = current.focus as f32 - current.scroll / HOME_STEP;
                 let other = &mut self.rows[target];
                 let other_len = other.cards.as_ref().map(|c| c.len()).unwrap_or(0);
-                let first = (other.scroll / CARD_STEP).round();
+                let first = (other.scroll / HOME_STEP).round();
                 other.focus = ((first + slot.round()).max(0.0) as usize).min(other_len.saturating_sub(1));
                 self.row = target;
             }
@@ -240,9 +250,10 @@ impl Feed {
                     logo: card.logo.as_deref(),
                     logo_known: true,
                     size: HeroSize::Home,
-                    lines: 3,
-                    width: 940.0,
-                    max_bottom: f32::MAX,
+                    lines: 2,
+                    width: 980.0,
+                    // the resume line and the rows keep their place under it
+                    max_bottom: SHELF_TOP - 64.0,
                 };
                 let bottom = ui.hero(PAD, self.hero_top, &view, 1.0);
                 ui.resume_line(card, PAD, bottom + 22.0, 220.0, 1.0);
@@ -257,42 +268,42 @@ impl Feed {
             }
         }
 
-        // the shelf: one row in view
+        // the shelf: two rows in view, the focused one on top
         self.row_pos = approach(self.row_pos, self.row as f32, ui.dt, 14.0);
-        ui.gfx.clip(Some(Rect::new(0.0, SHELF_TOP, 1920.0, ROW_H)));
+        ui.gfx.clip(Some(Rect::new(0.0, SHELF_TOP, 1920.0, ROW_H * ROWS_SHOWN)));
         for (index, row) in self.rows.iter_mut().enumerate() {
             let y = SHELF_TOP + (index as f32 - self.row_pos) * ROW_H;
-            if y <= SHELF_TOP - ROW_H || y >= SHELF_TOP + ROW_H {
+            if y <= SHELF_TOP - ROW_H || y >= SHELF_TOP + ROW_H * ROWS_SHOWN {
                 continue;
             }
             let title_color = Color(0.96, 0.96, 0.97, 0.92);
             ui.gfx.text(Font::SemiBold, 28.0, PAD, y, &row.title.get(), title_color, Some(1400.0));
-            let cards_y = y + 60.0;
-            row.scroll = row_scroll(row.scroll, row.focus, 3, CARD_STEP, ui.dt);
+            let cards_y = y + CARDS_BELOW_TITLE;
+            row.scroll = row_scroll(row.scroll, row.focus, 4, HOME_STEP, ui.dt);
             match &row.cards {
                 None => {
-                    for slot in 0..5 {
-                        let x = CARD_X + slot as f32 * CARD_STEP;
-                        ui.skeleton(Rect::new(x, cards_y, CARD_W, CARD_H), RADIUS);
-                        ui.skeleton(Rect::new(x, cards_y + CARD_H + 22.0, CARD_W * 0.72, 20.0), 6.0);
-                        ui.skeleton(Rect::new(x, cards_y + CARD_H + 54.0, CARD_W * 0.46, 16.0), 6.0);
+                    for slot in 0..6 {
+                        let x = CARD_X + slot as f32 * HOME_STEP;
+                        ui.skeleton(Rect::new(x, cards_y, HOME_CARD_W, HOME_CARD_H), RADIUS);
+                        ui.skeleton(Rect::new(x, cards_y + HOME_CARD_H + 22.0, HOME_CARD_W * 0.72, 20.0), 6.0);
+                        ui.skeleton(Rect::new(x, cards_y + HOME_CARD_H + 54.0, HOME_CARD_W * 0.46, 16.0), 6.0);
                     }
                 }
                 Some(cards) if cards.is_empty() => {
                     ui.gfx.text(Font::SemiBold, 28.0, PAD, cards_y + 80.0, t("Empty"), DIM, None);
                 }
                 Some(cards) => {
-                    let first = (row.scroll / CARD_STEP) as usize;
-                    for (slot, card) in cards.iter().enumerate().skip(first.saturating_sub(1)).take(7) {
-                        let x = CARD_X + slot as f32 * CARD_STEP - row.scroll;
+                    let first = (row.scroll / HOME_STEP) as usize;
+                    for (slot, card) in cards.iter().enumerate().skip(first.saturating_sub(1)).take(8) {
+                        let x = CARD_X + slot as f32 * HOME_STEP - row.scroll;
                         let is_focus = focused && index == self.row && slot == row.focus;
-                        if index == self.row {
-                            ui.hit(Rect::new(x, cards_y, CARD_W, CARD_H + 84.0), Spot::new(0, index, slot));
+                        if index == self.row || index == self.row + 1 {
+                            ui.hit(Rect::new(x, cards_y, HOME_CARD_W, HOME_CARD_H + 84.0), Spot::new(0, index, slot));
                         }
-                        ui.card(card, Rect::new(x, cards_y, CARD_W, CARD_H), is_focus, 1.0);
+                        ui.card(card, Rect::new(x, cards_y, HOME_CARD_W, HOME_CARD_H), is_focus, 1.0);
                     }
                     // pictures a card ahead load before they slide in
-                    for card in cards.iter().skip(first + 5).take(2) {
+                    for card in cards.iter().skip(first + 6).take(2) {
                         if let Some(url) = &card.image {
                             ui.images.prefetch(ui.worker, url, CARD_PICTURE);
                         }
@@ -306,13 +317,13 @@ impl Feed {
             && let Some(cards) = &row.cards
             && (self.row_pos - self.row as f32).abs() < 0.05
         {
-            let (left, right) = row_arrow_spots(cards.len(), row.scroll, CARD_STEP, 4, 3);
+            let (left, right) = row_arrow_spots(cards.len(), row.scroll, HOME_STEP, 5, 4);
             let spot = |index: usize| Spot::new(0, self.row, index);
-            ui.row_arrows(SHELF_TOP + 60.0 + CARD_H / 2.0, left.map(spot), right.map(spot));
+            ui.row_arrows(SHELF_TOP + CARDS_BELOW_TITLE + HOME_CARD_H / 2.0, left.map(spot), right.map(spot));
         }
         // the cards of the rows above and below, before Up or Down slides them in
-        for row in [self.row.checked_sub(1), Some(self.row + 1)].into_iter().flatten().filter_map(|i| self.rows.get(i)) {
-            let first = (row.scroll / CARD_STEP) as usize;
+        for row in [self.row.checked_sub(1), Some(self.row + 1), Some(self.row + 2)].into_iter().flatten().filter_map(|i| self.rows.get(i)) {
+            let first = (row.scroll / HOME_STEP) as usize;
             for card in row.cards.iter().flatten().skip(first.saturating_sub(1)).take(7) {
                 if let Some(url) = &card.image {
                     ui.images.prefetch(ui.worker, url, CARD_PICTURE);
@@ -333,8 +344,8 @@ impl Feed {
         // the column Up or Down lands on: the same place on screen
         let across = |row: usize| -> isize {
             let Some(other) = self.rows.get(row) else { return column };
-            let slot = current.focus as f32 - current.scroll / CARD_STEP;
-            ((other.scroll / CARD_STEP).round() + slot.round()).max(0.0) as isize
+            let slot = current.focus as f32 - current.scroll / HOME_STEP;
+            ((other.scroll / HOME_STEP).round() + slot.round()).max(0.0) as isize
         };
         let (below, above) = (self.row + 1, self.row.checked_sub(1));
         let len = current.cards.as_ref().map_or(0, |c| c.len()) as isize;
@@ -429,4 +440,17 @@ mod tests {
         assert_eq!(retry_delay(2), Duration::from_secs(6));
         assert_eq!(retry_delay(20), Duration::from_secs(60));
     }
+
+    #[test]
+    fn the_pointer_on_the_row_below_moves_the_focus_there() {
+        let mut feed = feed(3);
+        for row in 0..3 {
+            feed.loaded(row, (0..8).map(|i| Card { id: format!("{row}-{i}"), ..Default::default() }).collect());
+        }
+        feed.hover(Spot::new(0, 1, 3));
+        assert_eq!((feed.row, feed.rows[1].focus), (1, 3), "the second row in view answers the pointer");
+        feed.hover(Spot::new(0, 0, 2));
+        assert_eq!(feed.row, 1, "the row scrolled out above doesn't");
+    }
 }
+

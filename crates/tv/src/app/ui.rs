@@ -463,8 +463,9 @@ impl Ui<'_> {
             y += self.eyebrow(&text, x, y, alpha) - 6.0;
         }
         let (logo_h, logo_w) = match (view.size, episode_name.is_some()) {
-            (HeroSize::Home, true) => (130.0, 640.0),
-            (HeroSize::Home, false) => (170.0, 640.0),
+            // smaller on Home, where two rows sit under it
+            (HeroSize::Home, true) => (100.0, 560.0),
+            (HeroSize::Home, false) => (124.0, 600.0),
             (HeroSize::Detail, _) => (190.0, 720.0),
             (HeroSize::Compact, _) => (110.0, 440.0),
         };
