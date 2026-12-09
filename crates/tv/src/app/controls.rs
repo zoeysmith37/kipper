@@ -18,6 +18,8 @@ pub struct Dropdown {
     /// open, with the option focused
     pub open: Option<usize>,
     pub width: f32,
+    /// what it's for, on its left (the choice then sits right, by the chevron)
+    pub caption: Option<&'static str>,
 }
 
 pub enum DropNav {
@@ -40,7 +42,7 @@ pub const PILL_AREA: u8 = 23;
 
 impl Dropdown {
     pub fn new(options: Vec<Text>, selected: usize, width: f32) -> Dropdown {
-        Dropdown { options, selected, open: None, width }
+        Dropdown { options, selected, open: None, width, caption: None }
     }
 
     pub fn key(&mut self, key: Key) -> DropNav {
@@ -86,7 +88,17 @@ impl Dropdown {
             ui.gfx.rect(r, DROP_H / 2.0, Color::rgb(0x2c2c31));
         }
         let label = self.options.get(self.selected).map(Text::get).unwrap_or_default();
-        ui.gfx.text(Font::SemiBold, 28.0, r.x + 24.0, r.y + 13.0, &label, ink, Some(r.w - 80.0));
+        match self.caption {
+            Some(caption) => {
+                ui.gfx.text(Font::SemiBold, 28.0, r.x + 24.0, r.y + 13.0, caption, ink, Some(r.w * 0.45));
+                let soft = Color(ink.0, ink.1, ink.2, 0.68);
+                let w = ui.gfx.measure(Font::Regular, 26.0, &label).min(r.w * 0.45);
+                ui.gfx.text(Font::Regular, 26.0, r.x + r.w - 60.0 - w, r.y + 15.0, &label, soft, Some(r.w * 0.45));
+            }
+            None => {
+                ui.gfx.text(Font::SemiBold, 28.0, r.x + 24.0, r.y + 13.0, &label, ink, Some(r.w - 80.0));
+            }
+        }
         let icon = if self.open.is_some() { Icon::ChevronDown } else { Icon::ChevronDown };
         ui.gfx.icon(icon, r.x + r.w - 24.0 - 24.0, r.y + 18.0, 24.0, ink);
     }

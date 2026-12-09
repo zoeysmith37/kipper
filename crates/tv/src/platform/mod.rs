@@ -24,6 +24,9 @@ pub enum Key {
     Right,
     Ok,
     Back,
+    /// the channel buttons (P+ / P−), Page Up and Page Down: a page of a list at a time
+    PageUp,
+    PageDown,
     /// anything else, by its platform code (logged, to map later)
     Other(u32),
 }

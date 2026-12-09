@@ -15,7 +15,9 @@ use super::controls::{DROPDOWN_AREA, DropNav, Dropdown, FIELD_AREA, FieldNav, OP
 use super::i18n::{Text, t, tr};
 use super::keyboard::KEY_AREA;
 use super::pointer::{self, Spot};
+use super::shelves::{SHELF_AREA, ShelfNav, Shelves};
 use super::theme::*;
+use super::worker::next_key;
 use super::topbar::Tab;
 use super::ui::{Ui, poster_height};
 use super::worker::{Command, Event, Query};
@@ -23,8 +25,6 @@ use super::{Env, Nav, Page, State};
 
 /// Cards asked for at once.
 pub const PAGE: usize = 50;
-const COLS: usize = 6;
-const GAP: f32 = 32.0;
 /// The side bar: the page's title, its filters and its sort, always a Left away from the grid.
 pub const SIDE_W: f32 = 340.0;
 /// Where the grid starts, right of the side bar.
@@ -32,14 +32,26 @@ const GRID_X: f32 = PAD + SIDE_W + 36.0;
 /// The A–Z rail, right of the grid.
 const RAIL_W: f32 = 44.0;
 const GRID_RIGHT: f32 = 1920.0 - PAD - RAIL_W - 44.0;
-const ART_W: f32 = (GRID_RIGHT - GRID_X - (COLS as f32 - 1.0) * GAP) / COLS as f32;
 /// The pointer's area for a letter of the rail.
 const RAIL_AREA: u8 = 14;
+/// The pointer's area for a page number under the Pages view.
+const PAGER_AREA: u8 = 16;
 /// The side bar's controls: their height and the space between them.
 const SIDE_ROW: f32 = 56.0;
 const SIDE_GAP: f32 = 12.0;
 /// Room under the art for the title and its line.
 const TEXT_H: f32 = 84.0;
+/// Room under the art for the title alone (the Pages view, where the posters are small).
+const TITLE_H: f32 = 52.0;
+/// Room above the first row, for the focused poster's growth.
+const TOP_PAD: f32 = 24.0;
+/// A letter's heading in the Sections view, and the space after its last row.
+const SECTION_H: f32 = 76.0;
+const SECTION_GAP: f32 = 18.0;
+/// A row of the List view.
+const LIST_ROW: f32 = 72.0;
+/// Rows on a page of the Pages view.
+const PAGE_ROWS: usize = 3;
 
 /// The pointer's area for a grid's card.
 pub const CARD_AREA: u8 = 10;
@@ -52,17 +64,85 @@ pub enum Shape {
     Square,
 }
 
-impl Shape {
-    fn art_h(self) -> f32 {
+/// How a library is laid out: the side bar's View, remembered for each kind of library in the settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum View {
+    /// one long wall of posters
+    #[default]
+    Grid,
+    /// a heading for each letter (in A–Z order; otherwise a grid)
+    Sections,
+    /// three rows at a time, turned with P+ / P−
+    Pages,
+    /// a row for each genre (films and series)
+    Shelves,
+    /// compact rows with the details
+    List,
+}
+
+impl View {
+    pub const ALL: [View; 5] = [View::Grid, View::Sections, View::Pages, View::Shelves, View::List];
+
+    pub fn key(self) -> &'static str {
         match self {
-            Shape::Poster => ART_W * 1.5,
-            Shape::Square => ART_W,
+            View::Grid => "grid",
+            View::Sections => "sections",
+            View::Pages => "pages",
+            View::Shelves => "shelves",
+            View::List => "list",
         }
     }
 
-    fn cell_h(self) -> f32 {
-        self.art_h() + TEXT_H + 20.0
+    pub fn from_key(key: &str) -> View {
+        View::ALL.into_iter().find(|view| view.key() == key).unwrap_or_default()
     }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            View::Grid => t("Grid"),
+            View::Sections => t("Sections"),
+            View::Pages => t("Pages"),
+            View::Shelves => t("Shelves"),
+            View::List => t("List"),
+        }
+    }
+
+    /// The views a kind of library offers ("films", "series", "music"): shelves need genres, which music lacks.
+    pub fn offered(kind: &str) -> &'static [View] {
+        if kind == "music" { &[View::Grid, View::Sections, View::Pages, View::List] } else { &View::ALL }
+    }
+
+    fn cols(self) -> usize {
+        match self {
+            View::Sections => 7,
+            View::Pages => 9,
+            View::List => 1,
+            _ => 6,
+        }
+    }
+
+    fn gap(self) -> f32 {
+        match self {
+            View::Sections => 26.0,
+            View::Pages => 22.0,
+            _ => 32.0,
+        }
+    }
+
+    fn art_w(self) -> f32 {
+        let cols = self.cols() as f32;
+        (GRID_RIGHT - GRID_X - (cols - 1.0) * self.gap()) / cols
+    }
+}
+
+/// A row of the grid as laid out: its first card, how many, where it sits (from the top of the list), and the
+/// section it opens, if it opens one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Line {
+    start: usize,
+    len: usize,
+    y: f32,
+    opens: Option<usize>,
 }
 
 pub enum GridNav {
@@ -76,16 +156,21 @@ pub enum GridNav {
     Open(Card),
 }
 
-/// A grid of posters, filled a page at a time.
+/// A list of cards, filled a page at a time and laid out as the View says.
 pub struct CardGrid {
     key: u64,
     pub query: Query,
     shape: Shape,
+    pub view: View,
+    /// where each letter starts, in A–Z order (the Sections view): its first card and its letter
+    pub sections: Vec<(usize, &'static str)>,
     slots: Vec<Option<Card>>,
     total: Option<usize>,
     asked: HashSet<usize>,
     pub focus: usize,
     scroll: f32,
+    /// where the scroll is headed: it moves only as far as keeps the focus in view
+    target: f32,
     failed: bool,
     /// the first page arrived since the last reset
     pub arrived: bool,
@@ -99,20 +184,34 @@ impl CardGrid {
             key: super::worker::next_key(),
             query,
             shape,
+            view: View::Grid,
+            sections: Vec::new(),
             slots: Vec::new(),
             total: None,
             asked: HashSet::new(),
             focus: 0,
             scroll: 0.0,
+            target: 0.0,
             failed: false,
             arrived: false,
             visible_rows: 1,
         }
     }
 
-    /// Starts over with another query.
+    /// Starts over with another query (in the same view).
     pub fn reset(&mut self, query: Query, shape: Shape) {
+        let view = self.view;
         *self = CardGrid::new(query, shape);
+        self.view = view;
+    }
+
+    /// Lays the list out another way, the focus kept.
+    pub fn set_view(&mut self, view: View) {
+        if self.view != view {
+            self.view = view;
+            self.scroll = 0.0;
+            self.target = 0.0;
+        }
     }
 
     pub fn hover(&mut self, index: usize) {
@@ -121,27 +220,115 @@ impl CardGrid {
         }
     }
 
-    /// The wheel: a row further each notch, the focus on the row that comes into view (in the same column).
-    /// `None` going up from the top: the wheel is Up there.
-    pub fn wheel(&mut self, down: bool) -> Option<GridNav> {
+    fn cols(&self) -> usize {
+        self.view.cols()
+    }
+
+    fn art_h(&self) -> f32 {
+        let w = self.view.art_w();
+        match self.shape {
+            Shape::Poster => w * 1.5,
+            Shape::Square => w,
+        }
+    }
+
+    fn row_h(&self) -> f32 {
+        match self.view {
+            View::List => LIST_ROW,
+            View::Pages => self.art_h() + TITLE_H + 12.0,
+            _ => self.art_h() + TEXT_H + 20.0,
+        }
+    }
+
+    /// The sections laid out, if the view has them and they're known: (first card, end, letter).
+    fn runs(&self) -> Vec<(usize, usize, Option<usize>)> {
         let len = self.len();
-        if len == 0 {
+        if self.view != View::Sections || self.sections.first().is_none_or(|(start, _)| *start != 0) {
+            return vec![(0, len, None)];
+        }
+        let mut runs = Vec::new();
+        for (i, (start, _)) in self.sections.iter().enumerate() {
+            let end = self.sections.get(i + 1).map_or(len, |(next, _)| *next).min(len);
+            if end > *start {
+                runs.push((*start, end, Some(i)));
+            }
+        }
+        // the server's counts and its list can disagree for a moment (something added): the rest goes in the last
+        match runs.last_mut() {
+            Some(last) if last.1 < len => last.1 = len,
+            None => runs.push((0, len, None)),
+            _ => {}
+        }
+        runs
+    }
+
+    /// The rows, top to bottom.
+    fn lines(&self) -> Vec<Line> {
+        let (cols, row_h) = (self.cols(), self.row_h());
+        let mut lines = Vec::new();
+        let mut y = 0.0;
+        for (start, end, section) in self.runs() {
+            if section.is_some() {
+                y += SECTION_H;
+            }
+            let mut at = start;
+            while at < end {
+                let len = cols.min(end - at);
+                lines.push(Line { start: at, len, y, opens: if at == start { section } else { None } });
+                at += len;
+                y += row_h;
+            }
+            if section.is_some() {
+                y += SECTION_GAP;
+            }
+        }
+        lines
+    }
+
+    /// The row a card is on.
+    fn line_of(lines: &[Line], index: usize) -> usize {
+        lines.partition_point(|line| line.start + line.len <= index).min(lines.len().saturating_sub(1))
+    }
+
+    /// The focus is on the last row (Down goes on, to what's under the list).
+    pub fn on_last_line(&self) -> bool {
+        let lines = self.lines();
+        !lines.is_empty() && Self::line_of(&lines, self.focus) + 1 == lines.len()
+    }
+
+    /// The letter of the section the focus is in, if the list has sections.
+    pub fn letter(&self) -> Option<&'static str> {
+        if self.view != View::Sections {
             return None;
         }
-        let visible = self.visible_rows.max(1);
-        let first = (self.scroll / self.shape.cell_h()).round() as usize;
-        let last_row = (len - 1) / COLS;
-        let row = if down {
-            (first + visible).min(last_row)
-        } else if first == 0 {
-            if self.focus < COLS {
-                return None;
-            }
-            0
-        } else {
-            first - 1 + visible - 1
+        let at = self.sections.partition_point(|(start, _)| *start <= self.focus);
+        self.sections.get(at.checked_sub(1)?).map(|(_, letter)| *letter)
+    }
+
+    /// The focus to the same column of row `to` (as near as that row has).
+    fn go_to_line(&mut self, lines: &[Line], to: usize, col: usize) {
+        if let Some(line) = lines.get(to) {
+            self.focus = line.start + col.min(line.len - 1);
+        }
+    }
+
+    /// The wheel: a row each notch (a page in the Pages view). `None` going up from the top: the wheel is Up there.
+    pub fn wheel(&mut self, down: bool) -> Option<GridNav> {
+        if self.len() == 0 {
+            return None;
+        }
+        let lines = self.lines();
+        let at = Self::line_of(&lines, self.focus);
+        if !down && at == 0 {
+            return None;
+        }
+        let key = match (self.view, down) {
+            (View::Pages, true) => Key::PageDown,
+            (View::Pages, false) => Key::PageUp,
+            (_, true) => Key::Down,
+            (_, false) => Key::Up,
         };
-        self.focus = (row * COLS + self.focus % COLS).min(len - 1);
+        self.key(key);
         Some(GridNav::Stay)
     }
 
@@ -198,23 +385,29 @@ impl CardGrid {
         if len == 0 {
             return if key == Key::Up { GridNav::Up } else { GridNav::Stay };
         }
+        self.focus = self.focus.min(len - 1);
+        let lines = self.lines();
+        let at = Self::line_of(&lines, self.focus);
+        let line = lines[at];
+        let col = self.focus - line.start;
+        // a page: the Pages view's three rows, else the rows in view
+        let page = if self.view == View::Pages { PAGE_ROWS } else { self.visible_rows.max(1) };
         match key {
-            Key::Left if self.focus % COLS > 0 => self.focus -= 1,
+            Key::Left if col > 0 => self.focus -= 1,
             Key::Left => return GridNav::Left,
-            Key::Right if self.focus % COLS < COLS - 1 && self.focus + 1 < len => self.focus += 1,
-            Key::Right if self.focus % COLS == COLS - 1 => return GridNav::Right,
-            Key::Up => {
-                if self.focus < COLS {
-                    return GridNav::Up;
-                }
-                self.focus -= COLS;
+            Key::Right if col + 1 < line.len => self.focus += 1,
+            Key::Right if col + 1 == self.cols() => return GridNav::Right,
+            Key::Up if at == 0 => return GridNav::Up,
+            Key::Up => self.go_to_line(&lines, at - 1, col),
+            Key::Down if at + 1 < lines.len() => self.go_to_line(&lines, at + 1, col),
+            Key::PageDown => {
+                // a page on, onto the page's first row (the Pages view) or as many rows on; the last row from the last page
+                let to = if self.view == View::Pages { (at / page + 1) * page } else { at + page };
+                self.go_to_line(&lines, to.min(lines.len() - 1), col);
             }
-            Key::Down => {
-                if self.focus + COLS < len {
-                    self.focus += COLS;
-                } else if self.focus / COLS < (len - 1) / COLS {
-                    self.focus = len - 1;
-                }
+            Key::PageUp => {
+                let to = if self.view == View::Pages { (at / page).saturating_sub(1) * page } else { at.saturating_sub(page) };
+                self.go_to_line(&lines, to, col);
             }
             Key::Ok => {
                 if let Some(card) = self.focused() {
@@ -226,15 +419,22 @@ impl CardGrid {
         GridNav::Stay
     }
 
-    /// Draws the grid between `top` and `bottom`, with soft edges.
+    /// Draws the list between `top` and `bottom`.
     pub fn draw(&mut self, ui: &mut Ui, top: f32, bottom: f32, focused: bool) {
-        let cell_h = self.shape.cell_h();
-        let x_of = |col: usize| GRID_X + col as f32 * (ART_W + GAP);
+        let (cols, gap, art_w, art_h, row_h) = (self.cols(), self.view.gap(), self.view.art_w(), self.art_h(), self.row_h());
+        let x_of = |col: usize| GRID_X + col as f32 * (art_w + gap);
+        let list = self.view == View::List;
+        let view_top = top + TOP_PAD;
         if self.total.is_none() {
             self.ask(ui.worker, 0);
-            for row in 0..2 {
-                for col in 0..COLS {
-                    bone(ui, x_of(col), top + 24.0 + row as f32 * cell_h, self.shape.art_h());
+            for row in 0..(if list { 8 } else { 2 }) {
+                let y = view_top + row as f32 * row_h;
+                if list {
+                    ui.skeleton(Rect::new(GRID_X, y, GRID_RIGHT - GRID_X, LIST_ROW - 8.0), 14.0);
+                } else {
+                    for col in 0..cols {
+                        bone(ui, x_of(col), y, art_w, art_h);
+                    }
                 }
             }
             return;
@@ -246,54 +446,214 @@ impl CardGrid {
             return;
         }
         self.focus = self.focus.min(len - 1);
-        let height = bottom - top;
-        let visible_rows = ((height - 24.0) / cell_h).floor().max(1.0) as usize;
-        self.visible_rows = visible_rows;
-        let focus_row = self.focus / COLS;
-        let target = focus_row.saturating_sub(visible_rows.saturating_sub(1)) as f32 * cell_h;
+        let lines = self.lines();
+        let at = Self::line_of(&lines, self.focus);
+        let pages = self.view == View::Pages;
+        let view_h = if pages { PAGE_ROWS as f32 * row_h } else { bottom - view_top };
+        self.visible_rows = ((view_h / row_h).floor() as usize).max(1);
+        // the scroll moves only as far as keeps the focused row (and its heading) in view; a page at a time in Pages
+        let target = if pages {
+            lines[at / PAGE_ROWS * PAGE_ROWS].y
+        } else {
+            let line = lines[at];
+            let above = if line.opens.is_some() { SECTION_H } else { 0.0 };
+            let mut target = self.target;
+            if line.y - above < target {
+                target = line.y - above;
+            }
+            if line.y + row_h > target + view_h {
+                target = line.y + row_h - view_h;
+            }
+            target.max(0.0)
+        };
+        self.target = target;
         self.scroll = approach(self.scroll, pointer::follow(self.scroll, target), ui.dt, 14.0);
-        let first_row = (self.scroll / cell_h).floor() as usize;
-        ui.gfx.clip(Some(Rect::new(GRID_X - 24.0, top, GRID_RIGHT - GRID_X + 48.0, height)));
-        for row in first_row..=(first_row + visible_rows + 1) {
-            for col in 0..COLS {
-                let index = row * COLS + col;
-                if index >= len {
-                    break;
+        let clip_h = if pages { TOP_PAD + view_h } else { bottom - top };
+        ui.gfx.clip(Some(Rect::new(GRID_X - 24.0, top, GRID_RIGHT - GRID_X + 48.0, clip_h)));
+        let first = lines.partition_point(|line| line.y + row_h < self.scroll);
+        let mut last = first;
+        for (index_of_line, line) in lines.iter().enumerate().skip(first) {
+            let y = view_top + line.y - self.scroll;
+            if y - SECTION_H > top + clip_h {
+                break;
+            }
+            last = index_of_line;
+            if let Some(section) = line.opens {
+                self.draw_heading(ui, section, y - SECTION_H);
+            }
+            for col in 0..line.len {
+                let index = line.start + col;
+                let card = self.slots.get(index).and_then(|slot| slot.clone());
+                let is_focus = focused && index == self.focus;
+                if list {
+                    let r = Rect::new(GRID_X, y, GRID_RIGHT - GRID_X, LIST_ROW - 8.0);
+                    ui.hit(r, Spot::new(CARD_AREA, 0, index));
+                    list_row(ui, card.as_ref(), r, is_focus, index % 2 == 1, self.shape);
+                    if card.is_none() {
+                        self.ask(ui.worker, index / PAGE);
+                    }
+                    continue;
                 }
-                let (x, y) = (x_of(col), top + 24.0 + row as f32 * cell_h - self.scroll);
-                ui.hit(Rect::new(x, y, ART_W, cell_h - 20.0), Spot::new(CARD_AREA, 0, index));
-                match self.slots.get(index).and_then(|slot| slot.as_ref()) {
+                let x = x_of(col);
+                ui.hit(Rect::new(x, y, art_w, row_h - 20.0), Spot::new(CARD_AREA, 0, index));
+                match card {
                     Some(card) => {
-                        let h = if self.shape == Shape::Square { ART_W } else { poster_height(Some(card), ART_W) };
-                        ui.poster(card, Rect::new(x, y, ART_W, h), focused && index == self.focus, &card_subtitle(card));
+                        let h = if self.shape == Shape::Square { art_w } else { poster_height(Some(&card), art_w) };
+                        let subtitle = if pages { String::new() } else { card_subtitle(&card) };
+                        ui.poster(&card, Rect::new(x, y, art_w, h), is_focus, &subtitle);
                     }
                     None => {
                         self.ask(ui.worker, index / PAGE);
-                        bone(ui, x, y, self.shape.art_h());
+                        bone(ui, x, y, art_w, art_h);
                     }
                 }
             }
         }
         // the next page is asked for a few rows before it's needed, so scrolling never meets blank cards
-        let ahead = ((first_row + visible_rows + 4) * COLS).min(len - 1);
-        if self.slots.get(ahead).is_none_or(|slot| slot.is_none()) {
-            self.ask(ui.worker, ahead / PAGE);
+        if let Some(ahead) = lines.get((last + 4).min(lines.len() - 1)) {
+            let ahead = ahead.start + ahead.len - 1;
+            if self.slots.get(ahead).is_none_or(|slot| slot.is_none()) {
+                self.ask(ui.worker, ahead / PAGE);
+            }
         }
         // the next rows' pictures load before they scroll in
-        for card in self.slots.iter().skip((first_row + visible_rows + 1) * COLS).take(COLS * 2).flatten() {
+        let after = lines.get(last + 1).map_or(len, |line| line.start);
+        for card in self.slots.iter().skip(after).take(cols * 2).flatten() {
             if let Some(url) = card.poster.as_ref().or(card.image.as_ref()) {
                 ui.images.prefetch(ui.worker, url, kipper_jf::model::POSTER_WIDTH);
             }
         }
         ui.gfx.clip(None);
+        if pages {
+            self.draw_pager(ui, &lines, at, view_top + view_h + 8.0);
+        }
+    }
+
+    /// A letter's heading: the letter, how many start with it, and a rule across.
+    fn draw_heading(&self, ui: &mut Ui, section: usize, y: f32) {
+        let Some((start, letter)) = self.sections.get(section) else { return };
+        let end = self.sections.get(section + 1).map_or(self.len(), |(next, _)| *next);
+        ui.gfx.text(Font::Bold, 40.0, GRID_X, y + 6.0, letter, TEXT, None);
+        let w = ui.gfx.measure(Font::Bold, 40.0, letter);
+        ui.gfx.text(Font::Regular, 22.0, GRID_X + w + 18.0, y + 22.0, &titles_text(end.saturating_sub(*start)), MUTED, None);
+        ui.gfx.rect(Rect::new(GRID_X, y + 62.0, GRID_RIGHT - GRID_X, 1.5), 0.0, Color(1.0, 1.0, 1.0, 0.12));
+    }
+
+    /// Under the Pages view, apart from the posters by a rule: what's shown, the page numbers, and the keys to turn.
+    fn draw_pager(&self, ui: &mut Ui, lines: &[Line], at: usize, y: f32) {
+        let len = self.len();
+        let pages = lines.len().div_ceil(PAGE_ROWS);
+        let page = at / PAGE_ROWS;
+        ui.gfx.rect(Rect::new(GRID_X, y, GRID_RIGHT - GRID_X, 1.5), 0.0, Color(1.0, 1.0, 1.0, 0.14));
+        let mid = y + 20.0 + 22.0;
+        let first = lines[page * PAGE_ROWS].start;
+        let shown = lines.get((page + 1) * PAGE_ROWS).map_or(len, |line| line.start);
+        ui.gfx.text(Font::Regular, 22.0, GRID_X, mid - 14.0, &tr!("{}–{} of {}", first + 1, shown, len), MUTED, None);
+        // 1 … 4 5 [6] 7 8 … 18
+        let mut numbers: Vec<Option<usize>> = Vec::new();
+        for p in 0..pages {
+            let near = p + 2 >= page && p <= page + 2;
+            if p == 0 || p + 1 == pages || near {
+                numbers.push(Some(p));
+            } else if numbers.last().is_some_and(|n| n.is_some()) {
+                numbers.push(None);
+            }
+        }
+        let sizes: Vec<f32> = numbers.iter().map(|n| n.map_or(30.0, |p| (ui.gfx.measure(Font::SemiBold, 22.0, &(p + 1).to_string()) + 28.0).max(48.0))).collect();
+        let total: f32 = sizes.iter().sum::<f32>() + 6.0 * (sizes.len() as f32 - 1.0);
+        let mut x = GRID_X + (GRID_RIGHT - GRID_X - total) / 2.0;
+        for (number, w) in numbers.iter().zip(sizes) {
+            let r = Rect::new(x, mid - 24.0, w, 48.0);
+            match number {
+                Some(p) => {
+                    ui.hit(r, Spot::new(PAGER_AREA, 0, *p));
+                    let ink = if *p == page {
+                        ui.gfx.rect(r, 24.0, TEXT);
+                        BG
+                    } else {
+                        MUTED
+                    };
+                    ui.text_centered(Font::SemiBold, 22.0, r.x + w / 2.0, r.y + 12.0, &(p + 1).to_string(), ink);
+                }
+                None => ui.text_centered(Font::SemiBold, 22.0, r.x + w / 2.0, r.y + 10.0, "…", DIM),
+            }
+            x += w + 6.0;
+        }
+        // the keys that turn the page, as a keycap
+        let keys = if cfg!(webos) { "P+ / P−" } else { "PgUp / PgDn" };
+        let hint = t("turn the page");
+        let hint_w = ui.gfx.measure(Font::Regular, 22.0, hint);
+        let cap_w = ui.gfx.measure(Font::Bold, 20.0, keys) + 24.0;
+        let cap_x = GRID_RIGHT - hint_w - 12.0 - cap_w;
+        ui.gfx.ring(Rect::new(cap_x, mid - 18.0, cap_w, 36.0), 8.0, 1.5, Color(1.0, 1.0, 1.0, 0.4));
+        ui.gfx.text(Font::Bold, 20.0, cap_x + 12.0, mid - 12.0, keys, TEXT, None);
+        ui.gfx.text(Font::Regular, 22.0, GRID_RIGHT - hint_w, mid - 14.0, hint, MUTED, None);
+    }
+
+    /// Goes to the first card of a page of the Pages view.
+    pub fn go_to_page(&mut self, page: usize) {
+        let lines = self.lines();
+        if let Some(line) = lines.get(page * PAGE_ROWS) {
+            self.focus = line.start;
+        }
     }
 }
 
 /// A poster's place while it loads: the BlurHash isn't known yet, so a pulse.
-fn bone(ui: &mut Ui, x: f32, y: f32, art_h: f32) {
-    ui.skeleton(Rect::new(x, y, ART_W, art_h), RADIUS);
-    ui.skeleton(Rect::new(x, y + art_h + 22.0, ART_W * 0.72, 20.0), 6.0);
-    ui.skeleton(Rect::new(x, y + art_h + 52.0, ART_W * 0.46, 16.0), 6.0);
+fn bone(ui: &mut Ui, x: f32, y: f32, w: f32, art_h: f32) {
+    ui.skeleton(Rect::new(x, y, w, art_h), RADIUS);
+    ui.skeleton(Rect::new(x, y + art_h + 22.0, w * 0.72, 20.0), 6.0);
+    ui.skeleton(Rect::new(x, y + art_h + 52.0, w * 0.46, 16.0), 6.0);
+}
+
+/// A row of the List view: the art small, the title, who made it (or its genres), the year, and what's left to watch.
+fn list_row(ui: &mut Ui, card: Option<&Card>, r: Rect, focused: bool, stripe: bool, shape: Shape) {
+    if focused {
+        ui.gfx.rect(r, 14.0, TEXT);
+    } else if stripe {
+        ui.gfx.rect(r, 14.0, Color(1.0, 1.0, 1.0, 0.035));
+    }
+    let art_h = r.h - 12.0;
+    let art_w = if shape == Shape::Square { art_h } else { art_h / 1.5 };
+    let art = Rect::new(r.x + 14.0 + (art_h - art_w) / 2.0, r.y + 6.0, art_w, art_h);
+    let Some(card) = card else {
+        ui.skeleton(art, 8.0);
+        ui.skeleton(Rect::new(r.x + art_h + 40.0, r.y + r.h / 2.0 - 10.0, 360.0, 20.0), 6.0);
+        return;
+    };
+    ui.picture_blurred(card.poster.as_deref().or(card.image.as_deref()), card.blur.as_deref(), art, 8.0, 1.0, kipper_jf::model::POSTER_WIDTH);
+    let (ink, soft) = if focused { (BG, Color(BG.0, BG.1, BG.2, 0.7)) } else { (TEXT, MUTED) };
+    let x = r.x + 14.0 + art_h + 26.0;
+    let rest = r.x + r.w - 20.0 - x;
+    let (title_w, by_w, year_w) = (rest * 0.44, rest * 0.30, rest * 0.10);
+    let text_y = r.y + r.h / 2.0 - 14.0;
+    ui.gfx.text(Font::SemiBold, 25.0, x, text_y - 1.0, &card.title.replace('\n', " "), ink, Some(title_w - 24.0));
+    let by = card.artist.clone().unwrap_or_else(|| card.genres.iter().take(2).cloned().collect::<Vec<_>>().join(", "));
+    ui.gfx.text(Font::Regular, 22.0, x + title_w, text_y + 1.0, &by, soft, Some(by_w - 24.0));
+    if let Some(year) = card.year {
+        ui.gfx.text(Font::Regular, 22.0, x + title_w + by_w, text_y + 1.0, &year.to_string(), soft, None);
+    }
+    let end_x = x + title_w + by_w + year_w;
+    let end_w = rest - title_w - by_w - year_w;
+    if let Some(count) = card.unplayed.filter(|n| *n > 0) {
+        ui.gfx.text(Font::SemiBold, 22.0, end_x, text_y + 1.0, &tr!("{} unwatched", count), if focused { ink } else { ACCENT }, Some(end_w));
+    } else if card.watched {
+        ui.gfx.icon(Icon::Check, end_x, text_y + 1.0, 24.0, soft);
+        ui.gfx.text(Font::Regular, 22.0, end_x + 34.0, text_y + 1.0, t("Watched"), soft, Some(end_w - 34.0));
+    }
+}
+
+/// The sections from each letter's count of the names before it ("#" first, at 0): (first card, letter), for the
+/// letters that have something.
+fn sections_of(before: &[usize]) -> Vec<(usize, &'static str)> {
+    let mut sections = Vec::new();
+    for (index, start) in before.iter().enumerate() {
+        let end = before.get(index + 1).copied().unwrap_or(usize::MAX);
+        if end > *start {
+            sections.push((*start, LETTERS[index]));
+        }
+    }
+    sections
 }
 
 /// What a grid page is.
@@ -350,6 +710,16 @@ pub struct GridPage {
     /// the rail's letter last chosen, and the key of the count asked for it
     rail_focus: usize,
     rail_key: u64,
+    /// how the list is laid out, the choices this page offers, and the one the settings had when last looked at
+    view: View,
+    views: Vec<View>,
+    view_menu: Dropdown,
+    view_loaded: Option<View>,
+    shelves: Shelves,
+    /// the Sections view's letters: a count of the names before each, for the query they were asked for
+    letter_keys: Vec<u64>,
+    letter_counts: Vec<Option<usize>>,
+    sections_for: Option<Query>,
 }
 
 const SORTS: [(Text, Sort); 4] = [
@@ -373,6 +743,7 @@ enum HeaderItem {
     Sort,
     Unwatched,
     Genre,
+    View,
 }
 const MUSIC_PILLS: [(Text, &str); 3] =
     [(Text::Key("Albums"), "MusicAlbum"), (Text::Key("Artists"), "MusicArtist"), (Text::Key("Playlists"), "Playlist")];
@@ -409,7 +780,18 @@ impl GridPage {
             counted: None,
             started: false,
             grab: true,
+            view: View::Grid,
+            views: Vec::new(),
+            view_menu: Dropdown::new(Vec::new(), 0, 300.0),
+            view_loaded: None,
+            shelves: Shelves::default(),
+            letter_keys: Vec::new(),
+            letter_counts: Vec::new(),
+            sections_for: None,
         };
+        if let Some(kind) = page.view_kind() {
+            page.views = View::offered(kind).to_vec();
+        }
         let (query, shape) = page.query();
         page.grid = CardGrid::new(query, shape);
         page
@@ -492,6 +874,74 @@ impl GridPage {
         }
     }
 
+    /// The kind of library this is, for the layout remembered for it: films, series or music.
+    fn view_kind(&self) -> Option<&'static str> {
+        let types = match &self.kind {
+            Kind2::Catalog { types, .. } => *types,
+            Kind2::Music => "MusicAlbum",
+            Kind2::Folder { browse, .. } => browse.types.as_str(),
+            _ => "",
+        };
+        match types {
+            "Movie" => Some("films"),
+            "Series" => Some("series"),
+            "MusicAlbum" => Some("music"),
+            _ => None,
+        }
+    }
+
+    /// Lays the list out another way.
+    fn apply_view(&mut self, view: View) {
+        self.view = view;
+        self.view_menu.selected = self.views.iter().position(|v| *v == view).unwrap_or(0);
+        self.grid.set_view(if view == View::Shelves { View::Grid } else { view });
+    }
+
+    /// The View list's choice, taken and remembered for this kind of library.
+    fn view_chosen(&mut self, env: &mut Env) {
+        let chosen = self.views.get(self.view_menu.selected).copied().unwrap_or_default();
+        if chosen == self.view {
+            return;
+        }
+        self.apply_view(chosen);
+        if let Some(kind) = self.view_kind() {
+            env.state.settings.set_view(kind, chosen);
+            env.state.settings.save();
+            self.view_loaded = Some(chosen);
+        }
+    }
+
+    /// The shelves are what's shown: the Shelves view, and genres to make them of (else it's the grid).
+    fn shelves_live(&self) -> bool {
+        self.view == View::Shelves && !self.genres.is_empty()
+    }
+
+    /// The Sections view's letters, asked for again when the list changes: how many names come before each.
+    fn ask_letters(&mut self, worker: &super::worker::Worker) {
+        if self.view != View::Sections || !self.rail_shown() || self.sections_for.as_ref() == Some(&self.grid.query) {
+            return;
+        }
+        let query = self.grid.query.clone();
+        self.sections_for = Some(query.clone());
+        self.letter_keys = LETTERS.iter().map(|_| next_key()).collect();
+        self.letter_counts = vec![None; LETTERS.len()];
+        self.letter_counts[0] = Some(0);
+        if let Query::Browse(browse) = query {
+            for (index, letter) in LETTERS.iter().enumerate().skip(1) {
+                let counting = Browse { name_before: Some(letter.to_string()), ..browse.clone() };
+                worker.send(Command::Grid { key: self.letter_keys[index], query: Query::Browse(counting), start: 0, count: 1 });
+            }
+        }
+    }
+
+    /// A letter's count came: once every letter's has, the sections are known.
+    fn letter_counted(&mut self, index: usize, before: usize) {
+        self.letter_counts[index] = Some(before);
+        if let Some(counts) = self.letter_counts.iter().copied().collect::<Option<Vec<usize>>>() {
+            self.grid.sections = sections_of(&counts);
+        }
+    }
+
     /// The A–Z rail down the right: "#" then the letters, the focused one lit.
     fn draw_rail(&self, ui: &mut Ui, focused: bool) {
         let (top, bottom) = (140.0, 1060.0);
@@ -502,15 +952,20 @@ impl GridPage {
             _ => None,
         };
         ui.gfx.rect(Rect::new(x, top - 8.0, RAIL_W, bottom - top + 16.0), RAIL_W / 2.0, Color(1.0, 1.0, 1.0, if in_rail.is_some() { 0.08 } else { 0.04 }));
+        // the Sections view's letter in view, softly
+        let current = self.grid.letter().and_then(|letter| LETTERS.iter().position(|l| *l == letter));
         for (index, letter) in LETTERS.iter().enumerate() {
             let cy = top + step * (index as f32 + 0.5);
             let r = Rect::new(x, cy - step / 2.0, RAIL_W, step);
             ui.hit(r, Spot::new(RAIL_AREA, 0, index));
             let lit = in_rail == Some(index);
+            let soft = in_rail.is_none() && current == Some(index);
             if lit {
                 ui.gfx.rect(Rect::new(x + 4.0, cy - 16.0, RAIL_W - 8.0, 32.0), 16.0, TEXT);
+            } else if soft {
+                ui.gfx.rect(Rect::new(x + 4.0, cy - 16.0, RAIL_W - 8.0, 32.0), 16.0, Color(1.0, 1.0, 1.0, 0.18));
             }
-            let ink = if lit { BG } else if in_rail.is_some() { TEXT } else { MUTED };
+            let ink = if lit { BG } else if in_rail.is_some() || soft { TEXT } else { MUTED };
             ui.text_centered(Font::SemiBold, 19.0, x + RAIL_W / 2.0, cy - 12.0, letter, ink);
         }
     }
@@ -522,7 +977,7 @@ impl GridPage {
 
     /// The rail shows while the list is in name order (where "the first one starting with M" means something).
     fn rail_shown(&self) -> bool {
-        self.kind != Kind2::Search && SORTS[self.sort.selected.min(SORTS.len() - 1)].1 == Sort::Name
+        self.kind != Kind2::Search && self.view != View::Shelves && SORTS[self.sort.selected.min(SORTS.len() - 1)].1 == Sort::Name
     }
 
     /// Goes to the first item starting with the rail's letter `index` ("#" is the top): the server counts the
@@ -530,6 +985,13 @@ impl GridPage {
     fn jump_to_letter(&mut self, index: usize, worker: &super::worker::Worker) {
         if index == 0 {
             self.grid.focus = 0;
+            self.zone = Zone::Grid;
+            return;
+        }
+        if !self.grid.sections.is_empty() && self.grid.view == View::Sections {
+            // the sections are known: straight there (or to the next letter that has something)
+            let starts = self.grid.sections.iter().find(|(_, letter)| LETTERS.iter().position(|l| l == letter) >= Some(index));
+            self.grid.focus = starts.map_or(self.grid.len().saturating_sub(1), |(start, _)| *start);
             self.zone = Zone::Grid;
             return;
         }
@@ -568,10 +1030,12 @@ impl GridPage {
                     items.push(HeaderItem::Genre);
                 }
                 items.insert(0, HeaderItem::Field);
+                items.insert(1, HeaderItem::View);
                 items
             }
             Kind2::Search => vec![HeaderItem::Field],
             Kind2::Artist { .. } => vec![HeaderItem::Field, HeaderItem::PlayAll, HeaderItem::Shuffle, HeaderItem::Mix, HeaderItem::Sort],
+            _ if self.view_kind().is_some() => vec![HeaderItem::Field, HeaderItem::View, HeaderItem::Sort],
             _ => vec![HeaderItem::Field, HeaderItem::Sort],
         }
     }
@@ -585,13 +1049,14 @@ impl GridPage {
             HeaderItem::Library => Some(&mut self.library),
             HeaderItem::Sort => Some(&mut self.sort),
             HeaderItem::Genre => Some(&mut self.genre),
+            HeaderItem::View => Some(&mut self.view_menu),
             _ => None,
         }
     }
 
     /// The dropdown that's open, if one is.
     fn open_dropdown(&mut self) -> Option<&mut Dropdown> {
-        [&mut self.sort, &mut self.library, &mut self.genre].into_iter().find(|d| d.open.is_some())
+        [&mut self.sort, &mut self.library, &mut self.genre, &mut self.view_menu].into_iter().find(|d| d.open.is_some())
     }
 
     /// Up and Down along the side bar (Up from the top to the bar), Right to the grid.
@@ -672,6 +1137,15 @@ impl Page for GridPage {
             let (query, shape) = self.query();
             self.grid.reset(query, shape);
         }
+        // the layout remembered for this kind of library (changed here, or in the settings since)
+        if let Some(kind) = self.view_kind() {
+            let saved = env.state.settings.view(kind);
+            let saved = if self.views.contains(&saved) { saved } else { View::Grid };
+            if self.view_loaded != Some(saved) {
+                self.view_loaded = Some(saved);
+                self.apply_view(saved);
+            }
+        }
         self.grab = self.kind != Kind2::Search;
     }
 
@@ -699,12 +1173,22 @@ impl Page for GridPage {
                 self.genre.selected = 0;
             }
             Event::Grid { key, page, .. } if *key == self.unwatched_key => self.unwatched_count = Some(page.total),
-            other => self.grid.event(other),
+            Event::Grid { key, page, .. } if self.letter_keys.contains(key) => {
+                if let Some(index) = self.letter_keys.iter().position(|k| k == key) {
+                    self.letter_counted(index, page.total);
+                }
+            }
+            other => {
+                if !self.shelves.event(other) {
+                    self.grid.event(other);
+                }
+            }
         }
     }
 
     fn take_focus(&mut self) -> bool {
-        if self.grab && self.grid.arrived && self.grid.len() > 0 {
+        let ready = if self.shelves_live() { self.shelves.focused().is_some() } else { self.grid.arrived && self.grid.len() > 0 };
+        if self.grab && ready {
             self.grab = false;
             self.zone = Zone::Grid;
             return true;
@@ -731,6 +1215,10 @@ impl Page for GridPage {
                 self.zone = Zone::Grid;
                 self.grid.hover(spot.index);
             }
+            SHELF_AREA => {
+                self.zone = Zone::Grid;
+                self.shelves.hover(spot.row, spot.index);
+            }
             FIELD_AREA => self.zone = Zone::Header(0),
             RAIL_AREA => self.zone = Zone::Rail(spot.index),
             DROPDOWN_AREA => self.zone = Zone::Header(spot.row),
@@ -743,6 +1231,11 @@ impl Page for GridPage {
     }
 
     fn click(&mut self, spot: Spot, _at: (f32, f32), env: &mut Env) -> Option<Nav> {
+        if spot.area == PAGER_AREA && self.field.keyboard.is_none() && self.open_dropdown().is_none() {
+            self.grid.go_to_page(spot.index);
+            self.zone = Zone::Grid;
+            return Some(Nav::Stay);
+        }
         // a click away from an open keyboard or list closes it (as Back does)
         let keyboard = self.field.keyboard.is_some() && spot.area != KEY_AREA;
         let list = self.open_dropdown().is_some() && spot.area != OPTION_AREA;
@@ -752,6 +1245,13 @@ impl Page for GridPage {
     fn wheel(&mut self, down: bool, _env: &mut Env) -> Option<Nav> {
         if self.zone != Zone::Grid || self.field.keyboard.is_some() || self.open_dropdown().is_some() {
             return None;
+        }
+        if self.shelves_live() {
+            if !down && self.shelves.row == 0 {
+                return None;
+            }
+            self.shelves.key(if down { Key::Down } else { Key::Up });
+            return Some(Nav::Stay);
         }
         self.grid.wheel(down).map(|_| Nav::Stay)
     }
@@ -773,6 +1273,7 @@ impl Page for GridPage {
         }
         if let Some(dropdown) = self.open_dropdown() {
             if let DropNav::Changed = dropdown.key(key) {
+                self.view_chosen(env);
                 self.refresh();
             }
             return Nav::Stay;
@@ -830,7 +1331,26 @@ impl Page for GridPage {
                 Key::Back => return Nav::Back,
                 _ => {}
             },
-            Zone::Grid if key == Key::Down && self.grid.len() > 0 && self.grid.focus / COLS == (self.grid.len() - 1) / COLS => return Nav::Below,
+            Zone::Grid if self.shelves_live() => match self.shelves.key(key) {
+                ShelfNav::Left => self.zone = self.side_zone(self.side_return.min(self.side_len().saturating_sub(1))),
+                ShelfNav::Up => return Nav::Bar,
+                ShelfNav::Below => return Nav::Below,
+                ShelfNav::Open(card) => return Nav::Open(card),
+                ShelfNav::SeeAll(genre) => {
+                    // the whole genre, as a grid (the View list says Grid until it's changed back)
+                    if let Some(at) = self.genres.iter().position(|g| *g == genre) {
+                        self.genre.selected = at + 1;
+                    }
+                    self.apply_view(View::Grid);
+                    self.refresh();
+                }
+                ShelfNav::Stay => {
+                    if key == Key::Back {
+                        return Nav::Back;
+                    }
+                }
+            },
+            Zone::Grid if key == Key::Down && self.grid.len() > 0 && self.grid.on_last_line() => return Nav::Below,
             Zone::Grid => match self.grid.key(key) {
                 // the side bar is a Left away from anywhere in the grid's first column, however far down
                 GridNav::Left => self.zone = self.side_zone(self.side_return.min(self.side_len().saturating_sub(1))),
@@ -878,13 +1398,16 @@ impl Page for GridPage {
                 }
             }
             // the focused title's backdrop, top right, fading into the page
-            if let Some(card) = self.grid.focused() {
+            let focused_card = if self.shelves_live() { self.shelves.focused() } else { self.grid.focused() };
+            if let Some(card) = focused_card {
                 let r = Rect::new(740.0, 0.0, 1180.0, 520.0);
                 ui.picture_blurred(card.backdrop.as_deref(), card.blur.as_deref(), r, 0.0, 1.0, 1280);
                 ui.gfx.gradient(r, BG, Color(BG.0, BG.1, BG.2, 0.45), false);
                 ui.gfx.gradient(Rect::new(0.0, 200.0, 1920.0, 320.0), Color(BG.0, BG.1, BG.2, 0.0), BG, true);
             }
         }
+        self.view_menu.caption = Some(t("View"));
+        self.view_menu.options = self.views.iter().map(|view| Text::Plain(view.label().to_string())).collect();
         // the side bar: title and count, then the controls, one under the other
         let x = PAD;
         let mut y = 136.0;
@@ -907,7 +1430,7 @@ impl Page for GridPage {
                 summary.push(library.title.clone());
             }
             if self.grid.arrived {
-                summary.push(tr!("{} titles", self.grid.len()));
+                summary.push(titles_text(self.grid.len()));
             }
             if let Some(count) = self.unwatched_count.filter(|_| matches!(self.kind, Kind2::Catalog { .. })) {
                 summary.push(tr!("{} unwatched", count));
@@ -959,6 +1482,7 @@ impl Page for GridPage {
                         let dropdown = match other {
                             HeaderItem::Library => &mut self.library,
                             HeaderItem::Genre => &mut self.genre,
+                            HeaderItem::View => &mut self.view_menu,
                             _ => &mut self.sort,
                         };
                         dropdown.width = SIDE_W;
@@ -992,8 +1516,24 @@ impl Page for GridPage {
             let mid = GRID_X + (1920.0 - GRID_X - PAD) / 2.0;
             ui.text_centered(Font::SemiBold, 30.0, mid, top + 160.0, t("Films, series, episodes, albums, artists and songs"), DIM);
             ui.text_centered(Font::Regular, 24.0, mid, top + 210.0, t("Press OK on the field, or just start typing."), DIM);
+        } else if self.shelves_live() {
+            // a shelf for each genre (or the one chosen), filtered as the side bar says
+            if let (Query::Browse(base), _) = self.query() {
+                let genres = match self.genre.selected.checked_sub(1).and_then(|i| self.genres.get(i)) {
+                    Some(genre) => vec![genre.clone()],
+                    None => self.genres.clone(),
+                };
+                self.shelves.set(&genres, &Browse { genre: None, ..base });
+            }
+            // the grid's first page still comes, for the side bar's count
+            if self.grid.total.is_none() {
+                self.grid.ask(ui.worker, 0);
+            }
+            self.shelves.draw(ui, GRID_X, top, focus(Zone::Grid));
         } else {
-            self.grid.draw(ui, top, 1080.0, focus(Zone::Grid));
+            let in_grid = focus(Zone::Grid);
+            self.ask_letters(ui.worker);
+            self.grid.draw(ui, top, 1080.0, in_grid);
         }
         if self.rail_shown() && self.grid.len() > 0 {
             self.draw_rail(ui, focused);
@@ -1002,6 +1542,7 @@ impl Page for GridPage {
             let dropdown = match item {
                 HeaderItem::Library => &self.library,
                 HeaderItem::Genre => &self.genre,
+                HeaderItem::View => &self.view_menu,
                 _ => &self.sort,
             };
             dropdown.draw_list_beside(ui, x + SIDE_W + 16.0, y, which);
@@ -1027,15 +1568,15 @@ mod tests {
     #[test]
     fn arrows_move_across_the_rows() {
         // two full rows and a short third
-        let len = 2 * COLS + 3;
+        let len = 2 * 6 + 3;
         let mut grid = grid(len);
         assert!(matches!(grid.key(Key::Up), GridNav::Up), "up from the top row leaves the grid");
         grid.key(Key::Down);
-        assert_eq!(grid.focus, COLS);
-        for _ in 0..COLS {
+        assert_eq!(grid.focus, 6);
+        for _ in 0..6 {
             grid.key(Key::Right);
         }
-        assert_eq!(grid.focus, 2 * COLS - 1, "right stops at the row's end");
+        assert_eq!(grid.focus, 2 * 6 - 1, "right stops at the row's end");
         grid.key(Key::Down);
         assert_eq!(grid.focus, len - 1, "down onto a short last row lands on its last card");
         grid.key(Key::Down);
@@ -1071,12 +1612,12 @@ mod tests {
 
     #[test]
     fn left_from_the_first_column_reaches_the_side_bar_from_any_row() {
-        let mut grid = grid(COLS * 40);
-        grid.focus = COLS * 30;
+        let mut grid = grid(6 * 40);
+        grid.focus = 6 * 30;
         assert!(matches!(grid.key(Key::Left), GridNav::Left), "a long way down, the filters are one press away");
-        grid.focus = COLS * 30 + 2;
+        grid.focus = 6 * 30 + 2;
         assert!(matches!(grid.key(Key::Left), GridNav::Stay));
-        assert_eq!(grid.focus, COLS * 30 + 1);
+        assert_eq!(grid.focus, 6 * 30 + 1);
     }
 
     #[test]
@@ -1096,6 +1637,81 @@ mod tests {
         page.event(&Event::Grid { key: rail_key, start: 0, page: CardPage { total: 23, cards: Vec::new() } }, &mut env);
         assert_eq!(page.grid.focus, 23, "the first name from M is the 24th");
         assert!(page.zone == Zone::Grid);
+    }
+
+    #[test]
+    fn sections_start_each_letter_on_its_own_row() {
+        // 3 names before A ("#"), A has 9, B none, C has 2, the rest nothing: 14 in all
+        let mut before = vec![0, 3, 12, 12];
+        before.extend(std::iter::repeat_n(14, 23));
+        let sections = sections_of(&before);
+        assert_eq!(sections[..3], [(0, "#"), (3, "A"), (12, "C")], "a letter with nothing has no heading");
+        let mut grid = grid(14);
+        grid.set_view(View::Sections);
+        grid.sections = sections;
+        let lines = grid.lines();
+        let starts: Vec<(usize, usize)> = lines.iter().map(|line| (line.start, line.len)).collect();
+        assert_eq!(starts, [(0, 3), (3, 7), (10, 2), (12, 2)], "seven across, a short row where a letter ends");
+        assert_eq!(lines.iter().filter(|line| line.opens.is_some()).count(), 3);
+        grid.focus = 2;
+        grid.key(Key::Down);
+        assert_eq!(grid.focus, 5, "down into A's first row, same column");
+        grid.key(Key::Down);
+        assert_eq!(grid.focus, 11, "onto A's short last row: as near as it has");
+        assert_eq!(grid.letter(), Some("A"));
+        grid.key(Key::Down);
+        assert_eq!((grid.focus, grid.letter()), (13, Some("C")));
+        assert!(grid.on_last_line());
+    }
+
+    #[test]
+    fn pages_turn_three_rows_at_a_time() {
+        let mut grid = grid(9 * 3 * 4 + 5);
+        grid.set_view(View::Pages);
+        grid.focus = 4;
+        grid.key(Key::PageDown);
+        assert_eq!(grid.focus, 27 + 4, "onto the next page's first row, same column");
+        grid.key(Key::PageDown);
+        grid.key(Key::PageDown);
+        grid.key(Key::PageDown);
+        assert_eq!(grid.focus, 108 + 4, "the last page");
+        grid.key(Key::PageDown);
+        assert_eq!(grid.focus, 112, "no further");
+        grid.key(Key::PageUp);
+        assert_eq!(grid.focus, 81 + 4);
+        grid.go_to_page(1);
+        assert_eq!(grid.focus, 27);
+    }
+
+    #[test]
+    fn the_list_is_one_column_with_the_rail_a_right_away() {
+        let mut grid = grid(20);
+        grid.set_view(View::List);
+        grid.focus = 5;
+        assert!(matches!(grid.key(Key::Right), GridNav::Right));
+        assert!(matches!(grid.key(Key::Left), GridNav::Left));
+        grid.key(Key::Down);
+        assert_eq!(grid.focus, 6);
+    }
+
+    #[test]
+    fn the_view_is_remembered_for_the_kind_of_library() {
+        let (worker, _commands, _events) = Worker::detached();
+        let mut state = crate::app::testing::state();
+        let mut page = GridPage::tab(Tab::Series);
+        {
+            let mut env = Env { worker: &worker, state: &mut state };
+            page.shown(&mut env);
+            assert!(page.view == View::Grid, "a grid until something else is chosen");
+            page.view_menu.selected = page.views.iter().position(|v| *v == View::List).unwrap();
+            page.view_chosen(&mut env);
+        }
+        assert!(page.grid.view == View::List);
+        assert!(state.settings.view("series") == View::List);
+        assert!(state.settings.view("films") == View::Grid, "each kind has its own");
+        let mut again = GridPage::tab(Tab::Series);
+        again.shown(&mut Env { worker: &worker, state: &mut state });
+        assert!(again.view == View::List, "a new Series page lays itself out the same way");
     }
 }
 

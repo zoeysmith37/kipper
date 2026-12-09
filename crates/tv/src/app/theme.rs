@@ -89,6 +89,11 @@ pub fn seasons_text(count: u32) -> String {
     if singular(count) { tr!("{} season", count) } else { tr!("{} seasons", count) }
 }
 
+/// "1 title", "12 titles".
+pub fn titles_text(count: usize) -> String {
+    if singular(count as u32) { tr!("{} title", count) } else { tr!("{} titles", count) }
+}
+
 pub fn episodes_text(count: u32) -> String {
     if singular(count) { tr!("{} episode", count) } else { tr!("{} episodes", count) }
 }

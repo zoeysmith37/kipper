@@ -381,6 +381,8 @@ fn map_key(code: u32) -> Key {
         106 => Key::Right,
         28 | 96 | 352 => Key::Ok,
         1 | 14 | 158 | 412 => Key::Back,
+        104 | 402 => Key::PageUp,
+        109 | 403 => Key::PageDown,
         other => Key::Other(other),
     }
 }

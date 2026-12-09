@@ -10,6 +10,7 @@ use crate::gfx::{Color, Font, Icon, Rect};
 use crate::platform::Key;
 
 use super::alert::{Alert, AlertAction};
+use super::grid::View;
 use super::i18n::{self, Lang, Text, t, tr};
 use super::pointer::{self, Spot};
 use super::theme::*;
@@ -114,6 +115,8 @@ pub struct Settings {
     pub open_last_profile: bool,
     /// the interface's language: "auto" (the TV's), or en, es, pt, fr, de or it
     pub ui_language: String,
+    /// how each kind of library is laid out ("films", "series", "music" → "grid", "sections", "pages", "shelves", "list")
+    pub views: std::collections::BTreeMap<String, String>,
     /// which of the one-time changes to saved settings ([`Settings::migrate`]) were made
     pub version: u32,
 }
@@ -144,6 +147,7 @@ impl Default for Settings {
             last_profile: None,
             open_last_profile: false,
             ui_language: "auto".into(),
+            views: Default::default(),
             version: 0,
         }
     }
@@ -200,6 +204,15 @@ impl Settings {
         out
     }
 
+    /// How a kind of library ("films", "series", "music") is laid out.
+    pub fn view(&self, kind: &str) -> View {
+        self.views.get(kind).map_or(View::Grid, |key| View::from_key(key))
+    }
+
+    pub fn set_view(&mut self, kind: &str, view: View) {
+        self.views.insert(kind.to_string(), view.key().to_string());
+    }
+
     pub fn row_hidden(&self, key: &str) -> bool {
         self.hidden_rows.iter().any(|k| k == key)
     }
@@ -238,6 +251,8 @@ enum Row {
     Pinned(u8),
     /// a home row, by its place in the order chosen
     HomeRow(u8),
+    /// a kind of library's layout, by its place in [`VIEW_KINDS`]
+    View(u8),
     UiLanguage,
     /// where the log goes, to send when something goes wrong
     LogFile,
@@ -265,6 +280,9 @@ impl Row {
             Row::TabShown(tab) => tab.label(),
             Row::Pinned(i) => library(i).map_or("", |(_, name, _)| name),
             Row::HomeRow(i) => super::home::row_label(i as usize),
+            Row::View(0) => t("Films"),
+            Row::View(1) => t("Series"),
+            Row::View(_) => t("Music"),
             Row::UiLanguage => t("Interface language"),
             Row::Account => t("Signed in"),
             Row::SignOut => t("Sign Out"),
@@ -299,6 +317,7 @@ impl Row {
             Row::TabShown(_) => Icon::Film,
             Row::Pinned(_) => Icon::Film,
             Row::HomeRow(_) => Icon::Rows,
+            Row::View(_) => Icon::Rows,
             Row::UiLanguage => Icon::Tv,
             Row::SignOut => Icon::Logout,
             Row::AutoSkip | Row::AutoNext => Icon::Skip,
@@ -309,6 +328,9 @@ impl Row {
         }
     }
 }
+
+/// The kinds of library with a layout to choose, as stored.
+const VIEW_KINDS: [&str; 3] = ["films", "series", "music"];
 
 /// Subtitle timing's steps, in milliseconds: earlier (negative) or later.
 const SUBTITLE_DELAYS: [i32; 13] = [-1000, -750, -500, -300, -200, -100, 0, 100, 200, 300, 500, 750, 1000];
@@ -375,6 +397,7 @@ fn sections() -> Vec<(&'static str, Vec<Row>)> {
         }),
         (t("HOME"), vec![Row::Clock]),
         (t("HOME ROWS"), (0..super::home::row_count().min(40) as u8).map(Row::HomeRow).collect()),
+        (t("LIBRARY VIEWS"), (0..VIEW_KINDS.len() as u8).map(Row::View).collect()),
         (t("DISPLAY"), vec![Row::Resolution]),
         (t("TOP BAR"), vec![Tab::Movies, Tab::Series, Tab::Music, Tab::Favourites].into_iter().map(Row::TabShown).collect()),
         (t("PIN LIBRARIES TO THE TOP BAR"), (0..LIBRARIES.lock().map_or(0, |l| l.len().min(24)) as u8).map(Row::Pinned).collect()),
@@ -414,6 +437,10 @@ fn options(row: Row, _state: &State) -> Vec<(String, String)> {
         Row::Resolution => pairs(&[("1080p", t("1080p (recommended)")), ("1440p", "1440p"), ("2160p", "4K (2160p)")]),
         Row::TabShown(_) => pairs(&[("show", t("Show")), ("hide", t("Hide"))]),
         Row::Pinned(_) => pairs(&[("pin", t("Pinned")), ("unpin", t("Not pinned"))]),
+        Row::View(i) => {
+            let kind = VIEW_KINDS.get(i as usize).copied().unwrap_or_default();
+            View::offered(kind).iter().map(|view| (view.key().to_string(), view.label().to_string())).collect()
+        }
         Row::HomeRow(_) => pairs(&[("show", t("Show")), ("hide", t("Hide")), ("up", t("Move up")), ("down", t("Move down"))]),
         // the TV's language first, then each by its own name
         Row::UiLanguage => std::iter::once(("auto".to_string(), tr!("TV language ({})", i18n::tv_lang().endonym())))
@@ -452,6 +479,7 @@ fn value(row: Row, state: &State) -> Option<String> {
             if s.pinned.iter().any(|pin| pin.id == id) { "pin" } else { "unpin" }.into()
         }
         Row::UiLanguage => Lang::from_code(&s.ui_language).map_or("auto", Lang::code).into(),
+        Row::View(i) => s.view(VIEW_KINDS.get(i as usize)?).key().to_string(),
         Row::HomeRow(i) => if s.row_hidden(super::home::row_keys().get(i as usize)?) { "hide" } else { "show" }.into(),
         Row::Account => state.account.as_ref().map(|a| tr!("{} on {}", a.user_name, a.server_name))?,
         Row::LogFile => {
@@ -543,6 +571,10 @@ impl SettingsPage {
                 if chosen == "pin" {
                     s.pinned.push(Pin { id, name: name.to_string(), collection });
                 }
+            }
+            Row::View(i) => {
+                let Some(kind) = VIEW_KINDS.get(i as usize) else { return Nav::Stay };
+                s.set_view(kind, View::from_key(chosen));
             }
             Row::HomeRow(i) => {
                 let mut keys = super::home::row_keys();

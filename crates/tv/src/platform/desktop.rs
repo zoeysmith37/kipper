@@ -138,6 +138,8 @@ impl<A: App> Simulator<A> {
                 "right" => Input::Key(Key::Right),
                 "ok" => Input::Key(Key::Ok),
                 "back" => Input::Key(Key::Back),
+                "pgup" => Input::Key(Key::PageUp),
+                "pgdn" => Input::Key(Key::PageDown),
                 "click" => Input::Click,
                 typed if typed.starts_with("t:") => {
                     self.input.extend(typed[2..].chars().map(Input::Text));
@@ -221,6 +223,8 @@ impl<A: App> ApplicationHandler for Simulator<A> {
                     WinitKey::Named(NamedKey::ArrowRight) => Key::Right,
                     WinitKey::Named(NamedKey::Enter) => Key::Ok,
                     WinitKey::Named(NamedKey::Escape) => Key::Back,
+                    WinitKey::Named(NamedKey::PageUp) => Key::PageUp,
+                    WinitKey::Named(NamedKey::PageDown) => Key::PageDown,
                     WinitKey::Named(NamedKey::Backspace) => {
                         self.input.push(Input::Text('\u{8}'));
                         return;

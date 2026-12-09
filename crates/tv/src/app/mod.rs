@@ -19,6 +19,7 @@ pub mod music;
 mod player;
 pub mod pointer;
 mod settings;
+mod shelves;
 mod show;
 mod signin;
 mod theme;

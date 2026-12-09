@@ -91,6 +91,7 @@ impl Keyboard {
                     self.move_row(&layout, self.row + 1);
                 }
             }
+            Key::PageUp | Key::PageDown => {}
             Key::Ok => {
                 let (cap, _) = layout[self.row][self.col.min(layout[self.row].len() - 1)];
                 match cap {
