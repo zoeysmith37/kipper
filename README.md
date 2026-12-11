@@ -90,12 +90,6 @@ and the watched marks right.
   up. Seeking in a server stream starts it again from the new time, the same as Jellyfin's own clients do.
 - **Previous and next episode** buttons are right there in the player.
 
-## Coming next
-
-- Getting rid of the odd short hitch when browsing big libraries.
-- Proper desktop touches: back buttons, no on-screen keyboard, copy and paste, and desktop settings.
-- A Flatpak.
-
 ## Putting it on the telly
 
 Kipper is a developer-mode IPK. Grab `org.kipper.tv_<version>_arm.ipk` from the latest
