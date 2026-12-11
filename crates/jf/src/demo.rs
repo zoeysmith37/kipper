@@ -1,4 +1,5 @@
-//! The built-in demo library: a few made-up films, series, anime and albums, answering the same calls a server
+//! The built-in demo library: a few of the Blender Foundation's open films (CC BY) and made-up titles, series,
+//! anime and albums, answering the same calls a server
 //! would. Its pictures are `demo:` addresses that the worker paints itself (a soft two-tone field per title), so
 //! every screen can be seen, screenshotted and measured with no server and no network.
 
@@ -25,27 +26,27 @@ struct Title {
 }
 
 const FILMS: &[Title] = &[
-    Title { id: "f-harbour", name: "Harbour Lights", year: 2021, rating: 7.8, maturity: "12A", genres: &["Drama", "Mystery"], size: 118,
-        overview: "A retired lifeboat coxswain takes one last job on the night the Cornish coast loses power, and finds the village has been keeping a secret about the wreck that made his name." },
-    Title { id: "f-copper", name: "Copper & Smoke", year: 2019, rating: 7.1, maturity: "15", genres: &["Thriller"], size: 104,
-        overview: "Two rival distillers in a Speyside glen discover their feud was started by the same man, who is about to buy them both out." },
-    Title { id: "f-fogline", name: "The Fog Line", year: 2023, rating: 6.9, maturity: "12A", genres: &["Science Fiction"], size: 97,
-        overview: "A shipping-forecast reader notices the sea areas she reads out each night no longer match the sea." },
+    Title { id: "f-sintel", name: "Sintel", year: 2010, rating: 7.4, maturity: "12A", genres: &["Animation", "Fantasy"], size: 15,
+        overview: "A lone young woman crosses a frozen, hostile world in search of the baby dragon she raised, and finds more than she bargained for." },
+    Title { id: "f-bunny", name: "Big Buck Bunny", year: 2008, rating: 6.5, maturity: "U", genres: &["Animation", "Comedy"], size: 10,
+        overview: "A gentle giant of a rabbit has his quiet day in the meadow wrecked by three bullying rodents, and decides to get his own back." },
+    Title { id: "f-elephants", name: "Elephants Dream", year: 2006, rating: 6.0, maturity: "PG", genres: &["Animation", "Science Fiction"], size: 11,
+        overview: "Old Proog leads young Emo through an endless, shifting machine, and the two of them see it very differently." },
     Title { id: "f-weekend", name: "The Long Weekend", year: 2018, rating: 7.4, maturity: "PG", genres: &["Comedy"], size: 92,
         overview: "Four friends, one caravan and a bank holiday that refuses to end." },
     Title { id: "f-accord", name: "The Lighthouse Accord", year: 2022, rating: 7.6, maturity: "12A", genres: &["Drama", "History"], size: 126,
         overview: "In 1919 three keepers on a rock in the Irish Sea have to decide whose side they're on." },
     Title { id: "f-slate", name: "Slate & Sea", year: 2020, rating: 6.8, maturity: "PG", genres: &["Documentary"], size: 84,
         overview: "The last working slate quarry in Snowdonia, filmed across a single year." },
-    Title { id: "f-orbit", name: "Low Orbit", year: 2024, rating: 7.9, maturity: "12A", genres: &["Science Fiction", "Drama"], size: 133,
-        overview: "A satellite engineer in Goonhilly hears a voice on a channel nobody has used since 1962." },
+    Title { id: "f-tears", name: "Tears of Steel", year: 2012, rating: 6.1, maturity: "12A", genres: &["Science Fiction"], size: 12,
+        overview: "In a future Amsterdam, a band of scientists tries to save the world from rogue robots by replaying the break-up that started it all." },
     Title { id: "f-tram", name: "Last Tram to Ashton", year: 2017, rating: 7.0, maturity: "15", genres: &["Crime"], size: 101,
         overview: "One night on the Metrolink, six passengers and a ticket inspector who knows more than he lets on." },
 ];
 
 const SERIES: &[Title] = &[
-    Title { id: "s-lowtide", name: "Low Tide", year: 2022, rating: 8.1, maturity: "15", genres: &["Drama"], size: 2,
-        overview: "A Norfolk village where the causeway only shows itself twice a day, and so does the truth." },
+    Title { id: "s-caminandes", name: "Caminandes", year: 2013, rating: 7.6, maturity: "U", genres: &["Animation", "Comedy"], size: 1,
+        overview: "Koro the llama, somewhere in Patagonia, against one very long fence and whatever else stands between him and the other side." },
     Title { id: "s-engineers", name: "The Quiet Engineers", year: 2019, rating: 7.7, maturity: "12", genres: &["Comedy", "Drama"], size: 3,
         overview: "The people who keep a branch railway running, mostly out of spite." },
     Title { id: "s-slowtrain", name: "Slow Train North", year: 2021, rating: 7.5, maturity: "PG", genres: &["Documentary", "Travel"], size: 3,
@@ -82,10 +83,9 @@ struct AlbumDef {
 }
 
 const ALBUMS: &[AlbumDef] = &[
-    AlbumDef { id: "al-tidewater", name: "Tidewater Hymns", artist: "The Marram Collective", year: 2019, tracks: &[
-        ("Marram Grass", 238), ("Lanterns on the Shingle", 267), ("Fog Over Marazion", 312), ("The Keeper Sleeps", 221),
-        ("Saltwater Choir", 245), ("Low Water, High Hopes", 289), ("Mackerel Sky", 198), ("St Michael's Way", 334),
-        ("Pilchard Moon", 207), ("Undertow", 276), ("Home Before the Tide", 301)] },
+    AlbumDef { id: "al-elephants", name: "Elephants Dream (Original Film Score)", artist: "Jan Morgenstern", year: 2006, tracks: &[
+        ("The Wires", 75), ("Typewriter Dance", 71), ("The Safest Place", 45), ("Emo Creates", 60), ("End Title", 91),
+        ("Teaser Music", 75), ("Ambience", 110)] },
     AlbumDef { id: "al-signal", name: "Signal Box Sessions", artist: "The Marram Collective", year: 2016, tracks: &[
         ("Down Line", 212), ("Token Exchange", 244), ("Level Crossing", 199), ("Last Train Out", 287), ("Lamp Room", 263)] },
     AlbumDef { id: "al-copper", name: "Copper Kettle", artist: "Hollin & Reed", year: 2021, tracks: &[
@@ -125,12 +125,12 @@ fn library_of(id: &str) -> &'static str {
 
 /// A few titles are favourites, a few half watched: the filters and badges have something to show.
 fn favourite(id: &str) -> bool {
-    matches!(id, "f-harbour" | "a-kitsune" | "a-static" | "s-lowtide" | "al-tidewater" | "f-orbit")
+    matches!(id, "f-sintel" | "a-kitsune" | "a-static" | "s-caminandes" | "al-elephants" | "f-tears")
 }
 
 fn title_card(title: &Title, kind: Kind) -> Card {
     let seasons = (kind == Kind::Series).then_some(title.size);
-    let episodes = seasons.map(|s| s * 10);
+    let episodes = seasons.map(|s| if title.id == "s-caminandes" { 3 } else { s * 10 });
     let unplayed = match title.id {
         "a-kitsune" => Some(3),
         "a-postman" => Some(12),
@@ -196,7 +196,13 @@ fn series_def(id: &str) -> Option<&'static Title> {
 }
 
 fn episode_card(series: &Title, season: u32, number: u32, progress: Option<f32>) -> Card {
-    let word = EPISODE_WORDS[((season * 7 + number * 3 + series.name.len() as u32) as usize) % EPISODE_WORDS.len()];
+    let word = match (series.id, season, number) {
+        // the real ones, for the one real series
+        ("s-caminandes", 1, 1) => "Llama Drama",
+        ("s-caminandes", 1, 2) => "Gran Dillama",
+        ("s-caminandes", 1, 3) => "Llamigos",
+        _ => EPISODE_WORDS[((season * 7 + number * 3 + series.name.len() as u32) as usize) % EPISODE_WORDS.len()],
+    };
     let id = format!("{}-s{season}e{number}", series.id);
     let watched = progress == Some(1.0);
     Card {
@@ -209,10 +215,15 @@ fn episode_card(series: &Title, season: u32, number: u32, progress: Option<f32>)
             season_id: format!("{}-s{season}", series.id),
             number: number.to_string(),
             name: word.into(),
-            duration_secs: if series.id.starts_with("a-") { 24 * 60 } else { 48 * 60 },
+            duration_secs: if series.id == "s-caminandes" { 150 } else if series.id.starts_with("a-") { 24 * 60 } else { 48 * 60 },
         }),
         year: Some(series.year + season - 1),
-        description: format!("{} {}", word, "takes the story somewhere new, and someone in the village notices."),
+        description: match (series.id, season, number) {
+            ("s-caminandes", 1, 1) => "Koro the llama needs to get across a road, and the road isn't making it easy.".into(),
+            ("s-caminandes", 1, 2) => "The grass is greener on the far side of an electric fence. Koro has a plan, and an armadillo.".into(),
+            ("s-caminandes", 1, 3) => "Winter, one bush of berries, and a penguin who wants them as much as Koro does.".into(),
+            _ => format!("{} {}", word, "takes the story somewhere new, and someone in the village notices."),
+        },
         image: Some(art("wide", &id)),
         backdrop: Some(art("backdrop", series.id)),
         poster: Some(art("poster", series.id)),
@@ -226,6 +237,10 @@ fn episode_card(series: &Title, season: u32, number: u32, progress: Option<f32>)
 }
 
 pub fn libraries() -> Vec<Card> {
+    only_illustrated(all_libraries())
+}
+
+fn all_libraries() -> Vec<Card> {
     LIBRARIES
         .iter()
         .map(|(id, name, kind)| Card {
@@ -240,21 +255,41 @@ pub fn libraries() -> Vec<Card> {
         .collect()
 }
 
+/// With `KIPPER_DEMO_ART` set (screenshots), only the titles it has real pictures for: no painted stand-ins.
+fn illustrated(card: &Card) -> bool {
+    let Some(folder) = std::env::var_os("KIPPER_DEMO_ART") else { return true };
+    let id = if card.kind == Kind::Episode { card.series_id.as_deref().unwrap_or(&card.id) } else { &card.id };
+    let folder = std::path::Path::new(&folder);
+    ["poster", "square", "wide"].iter().any(|shape| folder.join(format!("{id}-{shape}.jpg")).is_file())
+}
+
+fn only_illustrated(mut cards: Vec<Card>) -> Vec<Card> {
+    cards.retain(illustrated);
+    cards
+}
+
 pub fn row(spec: &RowSpec) -> Vec<Card> {
+    only_illustrated(row_of(spec))
+}
+
+fn row_of(spec: &RowSpec) -> Vec<Card> {
     match spec {
         RowSpec::ContinueWatching => {
             let mut films = title_card(&FILMS[0], Kind::Movie);
             films.progress = Some(0.6);
             let mut orbit = title_card(&FILMS[6], Kind::Movie);
             orbit.progress = Some(0.25);
+            let mut dream = title_card(&FILMS[2], Kind::Movie);
+            dream.progress = Some(0.45);
             vec![
                 films,
-                episode_card(&SERIES[0], 1, 4, Some(0.78)),
+                episode_card(&SERIES[0], 1, 3, Some(0.4)),
                 episode_card(&ANIME[0], 2, 3, Some(0.4)),
                 episode_card(&SERIES[1], 2, 1, Some(0.3)),
                 orbit,
                 episode_card(&ANIME[6], 1, 5, Some(0.12)),
                 episode_card(&SERIES[2], 3, 7, Some(0.55)),
+                dream,
             ]
         }
         RowSpec::NextUp => vec![
@@ -262,7 +297,6 @@ pub fn row(spec: &RowSpec) -> Vec<Card> {
             episode_card(&SERIES[3], 1, 5, None),
             episode_card(&ANIME[3], 1, 9, None),
             episode_card(&ANIME[4], 4, 1, None),
-            episode_card(&SERIES[0], 2, 1, None),
             episode_card(&ANIME[5], 2, 6, None),
         ],
         RowSpec::Libraries => libraries(),
@@ -276,6 +310,10 @@ pub fn row(spec: &RowSpec) -> Vec<Card> {
 }
 
 fn everything() -> Vec<Card> {
+    only_illustrated(everything_painted())
+}
+
+fn everything_painted() -> Vec<Card> {
     FILMS
         .iter()
         .map(|t| title_card(t, Kind::Movie))
@@ -382,7 +420,7 @@ fn demo_people() -> Vec<Card> {
 pub fn episodes(series_id: &str, season_id: &str) -> Vec<Card> {
     let Some(series) = series_def(series_id) else { return Vec::new() };
     let season: u32 = season_id.rsplit("-s").next().and_then(|n| n.parse().ok()).unwrap_or(1);
-    let count = if series.id.starts_with("a-") { 12 } else { 8 };
+    let count = if series.id == "s-caminandes" { 3 } else if series.id.starts_with("a-") { 12 } else { 8 };
     let watched_through = if season < series.size.min(2) { count } else { 2 };
     (1..=count)
         .map(|n| {
@@ -453,8 +491,8 @@ mod tests {
         assert_eq!(all_series.total, SERIES.len() + ANIME.len());
         let anime = grid(&Browse { types: "Series".into(), parent: Some("lib-anime".into()), ..Default::default() }, 0, 3);
         assert_eq!((anime.total, anime.cards.len()), (ANIME.len(), 3));
-        let found = grid(&Browse { search: Some("harbour".into()), ..Default::default() }, 0, 10);
-        assert_eq!(found.cards[0].title, "Harbour Lights");
+        let found = grid(&Browse { search: Some("sintel".into()), ..Default::default() }, 0, 10);
+        assert_eq!(found.cards[0].title, "Sintel");
         let favs = grid(&Browse { favourites_only: true, ..Default::default() }, 0, 50);
         assert!(favs.cards.iter().all(|c| c.favourite) && favs.total >= 4);
     }
@@ -471,14 +509,14 @@ mod tests {
     #[test]
     fn the_same_seed_paints_the_same_art() {
         assert_eq!(palette("a-kitsune"), palette("a-kitsune"));
-        assert_ne!(palette("a-kitsune"), palette("f-harbour"));
+        assert_ne!(palette("a-kitsune"), palette("f-sintel"));
     }
 
     #[test]
     fn search_finds_every_kind() {
-        let browse = Browse { types: "Movie,Series,MusicAlbum,MusicArtist".into(), search: Some("low".into()), recursive: true, ..Default::default() };
+        let browse = Browse { types: "Movie,Series,MusicAlbum,MusicArtist".into(), search: Some("an".into()), recursive: true, ..Default::default() };
         let titles: Vec<String> = grid(&browse, 0, 50).cards.into_iter().map(|c| c.title).collect();
-        assert!(titles.iter().any(|t| t == "Low Orbit"), "{titles:?}");
-        assert!(titles.iter().any(|t| t == "Low Tide"), "{titles:?}");
+        assert!(titles.iter().any(|t| t == "Elephants Dream"), "{titles:?}");
+        assert!(titles.iter().any(|t| t == "Caminandes"), "{titles:?}");
     }
 }

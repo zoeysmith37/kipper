@@ -727,7 +727,7 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
                 // for trying the players out: a local file stands in for every demo item
                 Backend::Demo => match std::env::var("KIPPER_DEMO_AUDIO") {
                     Ok(path) => Ok(Box::new(kipper_jf::playback::Stream {
-            copyable: true,
+                        copyable: true,
                         trickplay: None,
                         default_subtitle: None,
                         fonts: Vec::new(),
@@ -972,15 +972,38 @@ fn narrower(url: &str, width: u32) -> String {
     }
 }
 
+/// A real picture for a demo one, if `KIPPER_DEMO_ART` names a folder holding `<seed>-<shape>.jpg` (or `.png`):
+/// screenshots with proper artwork, still with no server.
+fn demo_art_file(spec: &str) -> Option<std::path::PathBuf> {
+    let folder = std::path::PathBuf::from(std::env::var_os("KIPPER_DEMO_ART")?);
+    let (shape, seed) = spec.split_once(':')?;
+    // a wide picture stands in for a backdrop and the other way round
+    let other = match shape {
+        "wide" => "backdrop",
+        "backdrop" => "wide",
+        _ => shape,
+    };
+    [shape, other]
+        .iter()
+        .flat_map(|shape| ["jpg", "png"].map(|ext| folder.join(format!("{seed}-{shape}.{ext}"))))
+        .find(|path| path.is_file())
+}
+
 /// A picture from the disk cache or the network (or painted, for the demo), decoded and shrunk to `max_width`.
 async fn picture(shared: &Shared, url: &str, max_width: u32, soon: bool) -> Result<(u32, u32, PixelFormat, Vec<u8>)> {
-    if let Some(spec) = url.strip_prefix("demo:") {
-        let spec = spec.to_string();
-        return tokio::task::spawn_blocking(move || demo_picture(&spec, max_width)).await?;
-    }
     let started = std::time::Instant::now();
-    // the server makes it the size it's drawn: a smaller decode (a 1920 backdrop took the TV most of a second)
-    let (bytes, cached) = picture_bytes(shared, &narrower(url, max_width)).await?;
+    let (bytes, cached) = if let Some(spec) = url.strip_prefix("demo:") {
+        match demo_art_file(spec) {
+            Some(path) => (tokio::fs::read(&path).await.with_context(|| format!("reading {}", path.display()))?.into(), true),
+            None => {
+                let spec = spec.to_string();
+                return tokio::task::spawn_blocking(move || demo_picture(&spec, max_width)).await?;
+            }
+        }
+    } else {
+        // the server makes it the size it's drawn: a smaller decode (a 1920 backdrop took the TV most of a second)
+        picture_bytes(shared, &narrower(url, max_width)).await?
+    };
     let fetched = started.elapsed();
     // wide pictures (backdrops) decode in a lane of their own: posters coming into view never wait behind them
     let _permit = match (soon, max_width >= WIDE) {

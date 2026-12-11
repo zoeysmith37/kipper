@@ -9,19 +9,22 @@ surface on the TV, or in a plain window on the desktop.
 </p>
 
 > [!IMPORTANT]
-> **Iteration 2: playback is new.** Films, episodes and music play: on the TV through LG's own media pipeline, on
-> the desktop through mpv. Intro skipping, trickplay thumbnails and a music queue that keeps playing while you
-> browse are still to come.
+> **Iteration 2.** Films, episodes and music play: on the TV through LG's own media pipeline, on the desktop
+> through mpv. Intro skipping, trickplay thumbnails while you scrub, and a music queue that keeps playing while
+> you browse all work. Still rough in places: see *Coming next*.
 
 ![Home](docs/screenshots/home.jpg)
+
+| Film grid | Film page |
+|---|---|
+| ![Films](docs/screenshots/films.jpg) | ![Film](docs/screenshots/film.jpg) |
 
 | Series page | Album page |
 |---|---|
 | ![Series](docs/screenshots/show.jpg) | ![Album](docs/screenshots/album.jpg) |
 
-| Series grid | Now playing |
-|---|---|
-| ![Series](docs/screenshots/series.jpg) | ![Now playing](docs/screenshots/now-playing.jpg) |
+<sub>The screenshots use Kipper's built-in demo library with artwork from the Blender Foundation's open films
+(see *Demo artwork* below).</sub>
 
 ## Why
 
@@ -30,17 +33,21 @@ and sluggish to move around. Kipper is one small Rust process that draws its own
 point of it. It's forked from [Crunchy for webOS](https://github.com/zoeysmith37/crunchyroll-native-rust), whose
 renderer, input handling and look it keeps, with the Crunchyroll parts swapped out for a Jellyfin client.
 
-## What works (iteration 1)
+## What works
 
 - **Connecting:** servers found on your network (Jellyfin's UDP discovery), or typed in by address; the server's
   user list; password sign-in; **Quick Connect** (approve a code from your phone). The session is remembered, and
   an expired one sends you back to sign in.
 - **Home:** Continue watching, Next up, your libraries, and the latest in each library, with the focused title's
   backdrop, logo, rating and progress behind the rows.
-- **Films, Series, Music and Favourites tabs:** grids with sorting (A–Z, recently added, release date, rating),
-  an Unwatched filter, and per-library pills. Music browses albums, artists and playlists.
+- **Films, Series, Music and Favourites tabs:** a side bar with search, sorting (A–Z, recently added, release
+  date, rating), an Unwatched filter, genres and libraries, and an A–Z rail to jump with. Five ways to lay a
+  library out (Grid, Sections by letter, Pages, Shelves by genre, List), remembered for each kind of library.
+  Music browses albums, artists and playlists.
 - **Series pages:** seasons, episodes with progress and watched marks, mark a season watched or unwatched, and
-  sort order. **Film pages** have More like this. **Album pages** have the track list.
+  sort order. **Film pages** have More like this, cast, extras and collections, and an About panel with the full
+  synopsis. **Album pages** have the track list.
+- **Home rows** can be reordered and hidden in Settings.
 - **Favourite and watched** toggles, saved to the server.
 - **Search** across films, series, episodes, albums, artists, songs, collections and playlists. Start typing
   anywhere to search.
@@ -56,7 +63,9 @@ newer `/UserItems` and `/UserViews` endpoints.
 ## Playback
 
 The server decides how each file plays (`PlaybackInfo` against a profile of what the player takes). Most files
-play as they are, and anything else is transcoded to HLS. Playback picks up where you left off, and progress goes
+play as they are. Anything the TV refuses, and AV1 or VP9 files it can play but not seek in, go through the
+server as a progressive MPEG-TS stream: the video copied as it is where it can be (H.264, HEVC, MPEG-2),
+converted to H.264 where it can't. Playback picks up where you left off, and progress goes
 back to the server, so Continue Watching and watched marks keep up.
 
 - **TV:** the TV's media service (`com.webos.media`) is handed the stream URL and plays it into a video window under the app. Subtitles
@@ -67,11 +76,13 @@ back to the server, so Continue Watching and watched marks keep up.
 - **Music:** Play, Shuffle or a track on an album page plays the album in turn.
 - **Skipping:** where the server knows an episode's intro, recap or credits (Jellyfin 10.10's media segments, or
   the intro-skipper plugin), a button offers to skip them. The next episode follows after a 10 s "Up next".
-- **Seeking a transcode** starts it again at the new time, as Jellyfin's own clients do.
+- **Seeking** shows trickplay thumbnails where the server has made them, and a spinner while the picture catches
+  up. Seeking a server stream starts it again at the new time, as Jellyfin's own clients do.
+- **Previous and next episode** buttons in the player.
 
 ## Coming next
 
-- Trickplay thumbnails while seeking, and ASS styling drawn on the TV (libass).
+- Occasional short hitches while browsing big libraries.
 - The desktop's own touches: back buttons, no on-screen keyboard, copy and paste, desktop settings.
 - A Flatpak.
 
@@ -88,7 +99,8 @@ newer (glibc 2.28); it's being built against an OLED B3 on webOS 24.
 cargo run -p kipper --release
 ```
 
-`KIPPER_DEMO=1` skips sign-in and uses the built-in demo library. `KIPPER_WINDOW=1920x1080` sets the window size
+`KIPPER_DEMO=1` skips sign-in and uses the built-in demo library. Add `KIPPER_DEMO_ART=docs/demo-art` for real
+artwork, which also limits the library to the titles it has pictures for. `KIPPER_WINDOW=1920x1080` sets the window size
 (F11 toggles fullscreen). Escape and Backspace are Back, arrows and Enter move and choose, and typing searches.
 
 ## Building the IPK
@@ -111,8 +123,19 @@ CI (`.github/workflows/build.yml`) runs the tests and builds the IPK and the Lin
 |---|---|
 | `crates/jf` | The Jellyfin client: HTTP API, sign-in, discovery, DTOs, the card model the screens draw, the demo library, and the ASS/VTT subtitle parser |
 | `crates/tv` | The app: renderer (`gfx`), platforms (`platform/webos.rs`, `platform/desktop.rs`), screens (`app/`) |
-| `crates/player` | The TV's media pipeline glue from the fork, kept for iteration 2 (outside the workspace for now) |
+| `crates/player` | The TV's media pipeline (`com.webos.media` over luna) and subtitle drawing |
 | `docs/architecture.md` | How the pieces fit |
+
+## Demo artwork
+
+`docs/demo-art` holds stills and posters from the Blender Foundation's open films. They are used under
+[Creative Commons Attribution](https://creativecommons.org/licenses/by/3.0/), cropped and resized:
+
+- *Big Buck Bunny* (2008), *Elephants Dream* (2006), *Sintel* (2010), *Tears of Steel* (2012) and *Caminandes*
+  (2013): © copyright Blender Foundation, [studio.blender.org](https://studio.blender.org)
+- The *Elephants Dream* film score cover: Jan Morgenstern, © Blender Foundation
+
+Their logos are not covered by the licence. The ratings and some details in the demo library are made up.
 
 ## Licence
 
