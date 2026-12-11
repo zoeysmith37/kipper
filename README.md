@@ -8,11 +8,6 @@ There's no browser engine, no web view and no JavaScript. Kipper draws its own i
 straight onto a Wayland surface on the telly or into a plain window on the desktop.
 </p>
 
-> [!IMPORTANT]
-> **Iteration 2.** Films, episodes and music all play. The telly uses LG's own media pipeline and the desktop
-> uses mpv. Intro skipping works, trickplay thumbnails show up when you scrub, and music keeps going while you
-> have a nosey round the rest of the library. It's still a bit rough round the edges in places, so have a look
-> at *Coming next*.
 
 ![Home](docs/screenshots/home.jpg)
 
